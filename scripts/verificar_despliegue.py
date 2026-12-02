@@ -23,6 +23,8 @@ Qué comprueba:
     haya reiniciado después de estar listo (AVISO), réplicas deseadas = listas y RabbitMQ (abajo).
     Los reinicios acumulados desde que se creó cada pod se muestran solo como dato ([INFO]).
   - Compose (con --compose): todos los contenedores en marcha y sanos, y RabbitMQ.
+  - Redis (en el clúster o en compose): es solo caché, sin RDB, sin AOF y sin volumen (FALLA si persiste: al reiniciarse
+    podría devolver una versión de credencial vieja y aceptar un token revocado).
   - RabbitMQ: todas las colas durables, cada una con consumidores y con su policy de fallidos, y fallidos.sin_ruta como
     alternate exchange de fallidos (FALLA); <cola>.fallidos y fallidos.sin_ruta vacías (AVISO si no).
   - Conciliación (scripts/conciliacion.py, en el clúster o en compose): pagos, pedidos, envíos y recojos coinciden entre
@@ -267,6 +269,23 @@ def comprobar_claves_de_firma(contexto_k):
     comprobar("Clave privada de firma: el archivo solo existe en los pods de Usuarios, y en ningún entorno",
               con_el_archivo == ["usuarios"] and not en_el_entorno, "solo en usuarios",
               f"archivo en: {', '.join(con_el_archivo) or 'ninguno'}; en variables de entorno: {', '.join(en_el_entorno) or 'ninguno'}")
+
+
+def comprobar_redis_sin_persistencia(ejecutar, donde, volumenes=None):
+    """Redis es solo caché (k8s/redis.yaml): sin instantáneas RDB (save vacío), sin AOF y sin volumen. Si persistiera,
+    al reiniciarse podría devolver una versión de credencial vieja y aceptar un token ya revocado. `ejecutar(args)` corre
+    redis-cli donde está Redis y devuelve (salida, error); `volumenes`, los del Deployment (None si no aplica)."""
+    salidas = {}
+    for opcion in ("save", "appendonly"):
+        salida, error = ejecutar(["redis-cli", "config", "get", opcion])
+        if salida is None:
+            registrar("FALLA", f"{donde}: Redis sin persistencia (leer su configuración)", error)
+            return
+        salidas[opcion] = (salida.splitlines()[1:] or [""])[0].strip()
+    bien = salidas["save"] == "" and salidas["appendonly"] == "no" and not volumenes
+    comprobar(f"{donde}: Redis es solo caché, sin persistencia (ni RDB ni AOF, sin volumen)", bien,
+              "save vacío, appendonly no", f"save {salidas['save']!r}, appendonly {salidas['appendonly']!r}, "
+                                          f"volúmenes {[v.get('name') for v in volumenes or []]}")
 
 
 def comprobar_tokens_forjados(base, contexto_k, timeout, tls):
@@ -585,9 +604,13 @@ def main():
                       f"{r['total']} (solo un dato: cada reinicio de Docker Desktop suma uno por contenedor)")
         salida, error = kubectl(["get", "deploy", "-o", "json"], contexto_k)
         if salida is not None:
+            deploys = json.loads(salida)["items"]
             malos = [f"{d['metadata']['name']} {d['status'].get('readyReplicas', 0)}/{d['spec']['replicas']}"
-                     for d in json.loads(salida)["items"] if d["status"].get("readyReplicas", 0) != d["spec"]["replicas"]]
+                     for d in deploys if d["status"].get("readyReplicas", 0) != d["spec"]["replicas"]]
             comprobar("Kubernetes: réplicas listas = réplicas deseadas en todos los Deployment", not malos, "", ", ".join(malos))
+            redis = next((d for d in deploys if d["metadata"]["name"] == "redis"), {})
+            comprobar_redis_sin_persistencia(lambda args: kubectl(["exec", "deploy/redis", "--"] + args, contexto_k),
+                                             "Kubernetes", redis.get("spec", {}).get("template", {}).get("spec", {}).get("volumes") or [])
         salida, error = kubectl(["get", "ingressroutes.traefik.io", "-o", "json"], contexto_k)
         if salida is None:
             registrar("FALLA", "Gateway: leer las rutas (IngressRoute)", error)
@@ -631,6 +654,14 @@ def main():
                                        cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
                     salidas.append(leer_json(r.stdout) if r.returncode == 0 else [])
                 comprobar_colas(*salidas)
+
+                def en_redis(args):
+                    r = subprocess.run(["docker", "compose", "exec", "-T", "redis"] + args, capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=60,
+                                       cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+                    return (r.stdout, None) if r.returncode == 0 else (None, (r.stderr.strip() or "no respondió")[:120])
+
+                comprobar_redis_sin_persistencia(en_redis, "Compose")
                 comprobar_conciliacion(conciliacion.consultar_en_compose(), "Compose", "compose")
                 comprobar_indices(conciliacion.consultar_en_compose(), "Compose")
 

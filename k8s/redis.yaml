@@ -1,6 +1,10 @@
-# Redis como caché distribuida para el catálogo de Productos (ver productos/cache.py).
-# Es solo caché, no almacenamiento primario — si este Pod se pierde, el servicio de Productos
-# sigue funcionando normal contra PostgreSQL (ver manejo de fallos en productos/cache.py).
+# Redis: SOLO caché, nunca la fuente de verdad. Lo que guarda (todo con vencimiento):
+#   - Productos (productos/cache.py): el catálogo y el detalle de cada producto, 60 s; se invalida al escribir.
+#   - Usuarios (usuarios/sesiones.py): la versión de credencial de cada cuenta, 30 s.
+# SIN PERSISTENCIA (ni RDB ni AOF, y sin volumen): un reinicio empieza vacío y todo se vuelve a leer de las bases. Además
+# de innecesaria, la persistencia era un riesgo: un Redis que vuelve con una versión de credencial vieja guardada en disco
+# aceptaría un token ya revocado hasta que venciera. scripts/verificar_despliegue.py da FALLA si vuelve a persistir.
+# Si este Pod se pierde, los servicios siguen contra PostgreSQL (ver el manejo de fallos de cada módulo).
 #
 # SIN CONTRASEÑA: solo queda expuesto vía Service ClusterIP (jamás sale del clúster, no hay
 # LoadBalancer ni NodePort acá), así que hoy solo es alcanzable por Pods dentro del mismo
@@ -10,31 +14,16 @@
 # tener varios namespaces o cargas de terceros corriendo dentro, considerar además una
 # NetworkPolicy que restrinja quién puede hablarle a este Pod en el puerto 6379.
 
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: redis-datos
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      # Es solo caché (claves con TTL corto, catálogo de productos) — 1Gi es de sobra incluso
-      # con margen para crecer el catálogo bastante. Súbelo solo si empieza a haber evicciones
-      # por memoria/disco en la práctica.
-      storage: 1Gi
-
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: redis
 spec:
   replicas: 1
-  # Recreate (no RollingUpdate): el volumen es ReadWriteOnce, así que un segundo Pod no puede
-  # montarlo mientras el primero sigue vivo — con RollingUpdate el rollout se quedaría colgado
-  # esperando un volumen que ya está en uso. Con Recreate, k8s apaga el Pod viejo antes de
-  # levantar el nuevo. Implica un pequeño corte del caché en cada redeploy de Redis (no de
-  # Productos) — aceptable porque es solo caché, nunca la fuente de verdad.
+  # Recreate (no RollingUpdate): una sola instancia a la vez. Con RollingUpdate habría unos segundos dos Redis, cada uno
+  # con su caché: una versión de credencial subida en uno no se vería en el otro, que podría aceptar un token revocado
+  # hasta que venciera su clave. Con Recreate, k8s apaga el Pod viejo antes de levantar el nuevo (que empieza vacío).
+  # Implica un pequeño corte del caché en cada redeploy de Redis: aceptable, los servicios leen la base mientras tanto.
   strategy:
     type: Recreate
   selector:
@@ -48,11 +37,10 @@ spec:
       containers:
         - name: redis
           image: redis:7-alpine
+          # --save "": sin instantáneas RDB; --appendonly no: sin AOF. Nada va a disco.
+          args: ["redis-server", "--save", "", "--appendonly", "no"]
           ports:
             - containerPort: 6379
-          volumeMounts:
-            - name: datos
-              mountPath: /data
           readinessProbe:
             exec:
               command: ["redis-cli", "ping"]
@@ -70,10 +58,6 @@ spec:
             limits:
               cpu: 250m
               memory: 256Mi
-      volumes:
-        - name: datos
-          persistentVolumeClaim:
-            claimName: redis-datos
 
 ---
 apiVersion: v1

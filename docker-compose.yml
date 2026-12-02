@@ -30,10 +30,15 @@ services:
     image: redis:7-alpine
     container_name: redis
     restart: unless-stopped
+    # Solo caché (catálogo de Productos y versiones de credencial de Usuarios): sin RDB ni AOF y sin volumen, un reinicio
+    # empieza vacío y todo se lee de las bases (ver k8s/redis.yaml). /data en memoria (tmpfs): la imagen declara VOLUME
+    # /data, y sin esto compose le volvía a montar el volumen redis_data de antes, con un dump.rdb que Redis cargaría al
+    # arrancar.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
     ports:
       - "127.0.0.1:6379:6379"
-    volumes:
-      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -588,7 +593,6 @@ services:
       retries: 5
 
 volumes:
-  redis_data:
   rabbitmq_data:
   minio_data:
   productores_data:

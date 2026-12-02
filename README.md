@@ -148,6 +148,9 @@ Un cambio en `comun/` cambia todos los servicios que lo llevan: se reconstruyen 
 - **Caché:** Usuarios guarda la versión de cada cuenta en Redis 30 s. Con un acierto no consulta la base. Al subirla
   borra la clave y escribe la nueva; si Redis no responde en ese momento, reintenta borrarla hasta que vuelva. Si Redis
   no responde al validar, consulta la base: la comprobación nunca se salta.
+- **Redis es solo caché:** el catálogo de Productos (60 s) y las versiones de credencial (30 s). No guarda nada en disco
+  (ni RDB ni AOF, sin volumen): un reinicio empieza vacío y todo se lee de las bases. Una versión vieja recuperada de
+  disco aceptaría un token revocado, por eso `verificar_despliegue.py` da FALLA si Redis vuelve a persistir.
 - **Disponibilidad:** como Usuarios está en el camino de todas las peticiones, va con 3 réplicas y un
   PodDisruptionBudget (`minAvailable: 2`). Si se cae, cae toda la API, incluido el catálogo.
 

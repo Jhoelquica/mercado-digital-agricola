@@ -11,8 +11,9 @@ validar-sesion en main.py), que corre en todas las rutas de /api. Los demás ser
 Caché en Redis: la versión de cada cuenta, CACHE_SEGUNDOS (30) como máximo. Con un acierto no se consulta la base.
 - Al subir la versión se borra la clave y se escribe la nueva en la misma operación. La caché se llena solo si la
   clave no existe (SET NX): una petición que leyó la versión vieja de la base justo antes de subirla no puede volver a
-  dejarla. Si Redis no responde en ese momento, un hilo reintenta borrar la clave hasta que responda (Redis guarda su
-  contenido en un volumen: al reiniciarse podría devolver la versión vieja antes de que venza).
+  dejarla. Si Redis no responde en ese momento, un hilo reintenta borrar la clave hasta que responda: si Redis solo no
+  se alcanzaba (sin reiniciarse), la versión vieja seguiría ahí hasta vencer. Un reinicio, en cambio, lo deja vacío:
+  Redis no guarda nada en disco (k8s/redis.yaml).
 - Si Redis no responde (o tarda más de LIMITE_ESPERA_SEGUNDOS), se consulta la base: la comprobación nunca se salta.
   Tras 3 fallos seguidos, el circuito deja de intentar con Redis durante 30 s y se va directo a la base (el mismo
   patrón que productos/cache.py, con el mismo hallazgo: los timeouts de redis-py no acotan un DNS que no resuelve).
@@ -131,10 +132,10 @@ def revocar_sesiones(db: Session, usuario) -> int:
 
 
 def _borrar_cuando_responda(clave) -> None:
-    """Si Redis no respondió al subir la versión, la versión vieja puede seguir en la caché: Redis solo no se alcanzaba,
-    o se reinició y la recuperó de su volumen antes de que venciera. Un hilo reintenta BORRAR la clave (sin pasar por el
-    circuito, que estaría abierto) hasta lograrlo o hasta que ya habría vencido sola. Borrar nunca deja un valor viejo: la
-    siguiente petición la vuelve a leer de la base."""
+    """Si Redis no respondió al subir la versión, la versión vieja puede seguir en la caché: Redis solo no se alcanzaba
+    (un corte de red, o un Redis que se colgó y vuelve sin reiniciarse). Un hilo reintenta BORRAR la clave (sin pasar por
+    el circuito, que estaría abierto) hasta lograrlo o hasta que ya habría vencido sola. Borrar nunca deja un valor viejo:
+    la siguiente petición la vuelve a leer de la base."""
     def reintentar():
         fin = time.monotonic() + CACHE_SEGUNDOS + 1
         while time.monotonic() < fin:
