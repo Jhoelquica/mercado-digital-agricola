@@ -23,6 +23,7 @@ Requiere una base de datos Postgres real accesible según comun/database.py (tip
 create_all() al importar main) — no se puede sustituir por SQLite, mismo criterio que el resto de
 los servicios de este proyecto.
 """
+import re
 import uuid
 from unittest.mock import MagicMock
 
@@ -962,6 +963,60 @@ def _sin_sesion():
     main.app.dependency_overrides.pop(security, None)
 
 
+# ---- El PIN de entrega en las respuestas ----
+# Antes se buscaba el PIN como texto en toda la respuesta (en resp.text): fallaba por casualidad cuando esos 4
+# dígitos aparecían dentro de otra cosa (una fecha con microsegundos, un UUID). Ahora se mira la estructura: ningún objeto
+# trae un campo de PIN, con ningún nombre (pin, pin_entrega, pinEntrega, PIN...), y ningún campo vale exactamente el PIN.
+def _claves_y_valores(dato):
+    """(claves, valores escalares) de una respuesta JSON, a cualquier profundidad."""
+    claves, valores = [], []
+    pendientes = [dato]
+    while pendientes:
+        actual = pendientes.pop()
+        if isinstance(actual, dict):
+            claves.extend(actual.keys())
+            pendientes.extend(actual.values())
+        elif isinstance(actual, list):
+            pendientes.extend(actual)
+        else:
+            valores.append(actual)
+    return claves, valores
+
+
+def _es_campo_de_pin(clave) -> bool:
+    """La palabra "pin" en el nombre del campo, en snake_case o camelCase (pin_entrega, pinEntrega, codigo_pin, PIN), sin
+    confundirla con otras palabras que la contienen (opinion, spinner)."""
+    palabras = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(clave)).lower())
+    return "pin" in palabras
+
+
+def _sin_pin(resp, *pines):
+    try:
+        cuerpo = resp.json()
+    except ValueError:
+        cuerpo = resp.text  # una respuesta sin JSON: el texto entero es su único valor
+    claves, valores = _claves_y_valores(cuerpo)
+    con_pin = [clave for clave in claves if _es_campo_de_pin(clave)]
+    exactos = [valor for valor in valores if valor is not None and str(valor).strip() in pines]
+    assert not con_pin and not exactos, f"campos de PIN: {con_pin}; valores iguales al PIN: {exactos}"
+
+
+def test_la_comprobacion_del_pin_lo_detecta_con_cualquier_nombre_y_no_falla_por_casualidad():
+    class Respuesta:
+        def __init__(self, cuerpo):
+            self.cuerpo = cuerpo
+
+        def json(self):
+            return self.cuerpo
+
+    _sin_pin(Respuesta({"id": "a7391b00-0000-4000-8000-000000007391", "fecha": "2026-11-22T23:16:41.739123",
+                        "lista": [{"monto": 17391, "opinion": "7391 kg", "spinner": None}]}), "7391")
+    for con_pin in ({"pin_entrega": None}, {"envio": {"pinEntrega": "1"}}, [{"PIN": "x"}], {"codigo_pin": "x"},
+                    {"codigo": "7391"}, {"envios": [{"codigo": 7391}]}, {"codigo": " 7391 "}):
+        with pytest.raises(AssertionError):
+            _sin_pin(Respuesta(con_pin), "7391")
+
+
 def test_un_envio_no_se_puede_leer_sin_sesion():
     envio = _crear_envio_directo(_crear_repartidor_directo().id, estado="en_camino", pin_entrega="7391")
     _sin_sesion()
@@ -969,7 +1024,7 @@ def test_un_envio_no_se_puede_leer_sin_sesion():
         for ruta in (f"/envios/{envio.pedido_id}", f"/envios/{envio.id}/ruta"):
             resp = client.get(ruta)
             assert resp.status_code in (401, 403), (ruta, resp.status_code)
-            assert "7391" not in resp.text
+            _sin_pin(resp, "7391")
     finally:
         _auth(str(uuid.uuid4()))
 
@@ -995,7 +1050,7 @@ def test_un_comprador_ajeno_no_ve_el_envio_ni_su_pin_ni_su_ruta(monkeypatch):
     for ruta in (f"/envios/{envio.pedido_id}", f"/envios/{envio.id}/ruta"):
         resp = client.get(ruta)
         assert resp.status_code == 403, (ruta, resp.text)
-        assert "7391" not in resp.text
+        _sin_pin(resp, "7391")
 
 
 def test_el_repartidor_asignado_ve_el_envio_pero_sin_el_pin():
@@ -1009,8 +1064,7 @@ def test_el_repartidor_asignado_ve_el_envio_pero_sin_el_pin():
     resp = client.get(f"/envios/{envio.pedido_id}")
 
     assert resp.status_code == 200, resp.text
-    assert "pin_entrega" not in resp.json()
-    assert "7391" not in resp.text
+    _sin_pin(resp, "7391")
 
 
 def test_otro_repartidor_no_ve_un_envio_que_no_es_suyo():
@@ -1023,7 +1077,7 @@ def test_otro_repartidor_no_ve_un_envio_que_no_es_suyo():
     for ruta in (f"/envios/{envio.pedido_id}", f"/envios/{envio.id}/ruta"):
         resp = client.get(ruta)
         assert resp.status_code == 403, (ruta, resp.text)
-        assert "7391" not in resp.text
+        _sin_pin(resp, "7391")
 
 
 def test_el_admin_ve_el_envio_con_el_pin_y_un_productor_no_lo_ve():
@@ -1135,8 +1189,7 @@ def test_un_repartidor_solo_lista_sus_propios_envios_y_sin_pin():
     ids = [e["id"] for e in resp.json()]
     assert ids == [str(mio.id)]
     assert str(ajeno.id) not in ids
-    assert "7391" not in resp.text and "5150" not in resp.text
-    assert all("pin_entrega" not in e for e in resp.json())
+    _sin_pin(resp, "7391", "5150")
 
 
 def test_un_usuario_repartidor_sin_perfil_lista_cero_envios():
@@ -1364,7 +1417,7 @@ def test_una_propuesta_trae_el_resumen_del_pedido_para_decidir(monkeypatch):
     [propuesta] = resp.json()
     assert propuesta["id"] == str(propuesto.id)
     assert propuesta["resumen"] == RESUMEN_DE_PRUEBA
-    assert "7391" not in resp.text  # el PIN sigue sin salir
+    _sin_pin(resp, "7391")  # el PIN sigue sin salir
     # se le pide a Pedidos por la ruta interna y con el secreto de servicio
     url, kwargs = llamadas[0]
     assert url.endswith(f"/pedidos/interno/{propuesto.pedido_id}/resumen-entrega")
