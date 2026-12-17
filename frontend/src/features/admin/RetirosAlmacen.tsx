@@ -78,7 +78,7 @@ function AccionesRetiro({ r }: { r: RetiroAlmacen }) {
   }
   return (
     <form className="retiro-form" noValidate onSubmit={entregar}>
-      <label htmlFor={`${id}-nota`}>Nota <span className="borrador-opcional">(opcional)</span>
+      <label htmlFor={`${id}-nota`}><span>Nota <span className="borrador-opcional">(opcional)</span></span>
         <input id={`${id}-nota`} type="text" maxLength={NOTA_MAXIMA} autoComplete="off" placeholder="Ej.: Lo recogió su hijo" disabled={enviando} value={nota} onChange={(e) => setNota(e.target.value)} />
       </label>
       <div className="retiro-form-acciones">

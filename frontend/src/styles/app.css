@@ -301,7 +301,7 @@ a.perfil-acceso { text-decoration: none; }
 .fuera-leyenda { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .fuera-leyenda li { display: flex; align-items: center; gap: 8px; font-size: 0.88rem; }
 .fuera-leyenda strong { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.fuera-leyenda-nombre { color: var(--texto); }
+.fuera-leyenda-nombre { color: var(--texto); min-width: 0; }
 .fuera-punto { flex: none; width: 10px; height: 10px; border-radius: 50%; }
 
 .fuera-aviso { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: #fff8e6; border: 1px solid rgba(161, 98, 7, 0.25); }
@@ -406,3 +406,10 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
 /* Mis productos: al abrir un panel (reseñas, fotos, unidades, venta fuera) en una tarjeta, las vecinas de su fila no se
    estiran hasta su alto con un espacio en blanco: cada tarjeta mide lo suyo. */
 #mis-productos-grid { align-items: start; }
+/* En el celular, una tarjeta por fila: con sus paneles (venta fuera, unidades, reseñas) dos columnas de 165 px no alcanzan
+   y los números se salen de la tarjeta. El catálogo del comprador sigue con dos por fila. */
+@media (max-width: 560px) {
+  #mis-productos-grid { grid-template-columns: 1fr; }
+  /* Dos botones por fila: con tres, "Certificación" y "Venta fuera" no entran y se cortan con "…". */
+  #mis-productos-grid .productor-card-acciones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
