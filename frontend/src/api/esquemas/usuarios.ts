@@ -25,6 +25,13 @@ export interface components {
             /** Foto Dni */
             foto_dni: string;
         };
+        /** CambioContrasena */
+        CambioContrasena: {
+            /** Actual */
+            actual: string;
+            /** Nueva */
+            nueva: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */

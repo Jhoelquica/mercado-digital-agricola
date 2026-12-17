@@ -65,6 +65,8 @@ export interface components {
             precio?: number | null;
             /** Descripcion */
             descripcion?: string | null;
+            /** Stock */
+            stock?: number | null;
         };
         /** ProductoCrearDesdeCosecha */
         ProductoCrearDesdeCosecha: {
@@ -81,6 +83,8 @@ export interface components {
             unidad_medida?: string;
             /** Stock */
             stock: number;
+            /** Cantidad Cosechada */
+            cantidad_cosechada?: number | null;
             /** Registro Produccion Id */
             registro_produccion_id: string;
             /** Equivalencia Kg */
@@ -112,6 +116,19 @@ export interface components {
             /** Unidad */
             unidad?: string | null;
         };
+        /** RetiroCrear */
+        RetiroCrear: {
+            /** Cantidad */
+            cantidad: number;
+        };
+        /**
+         * RetiroResolver
+         * @description Lo que anota quien cierra el retiro: el admin al entregarlo (opcional) o por qué se cancela.
+         */
+        RetiroResolver: {
+            /** Nota */
+            nota?: string | null;
+        };
         /** UnidadAlternativaActualizar */
         UnidadAlternativaActualizar: {
             /** Precio */
@@ -140,6 +157,18 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /**
+         * VentaFueraCrear
+         * @description Una venta fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué día.
+         */
+        VentaFueraCrear: {
+            /** Cantidad */
+            cantidad: number;
+            /** Precio Unitario */
+            precio_unitario?: number | null;
+            /** Fecha Venta */
+            fecha_venta?: string | null;
         };
     };
     responses: never;

@@ -1,0 +1,389 @@
+// ---- Fuera de ChakraShop (decisiones del 2026-12-12): lo que el agricultor vende por su cuenta (en la feria, a sus
+// vecinos o a sus clientes) y los retiros del almacén, para que lo que no se vende aquí no se malogre esperando.
+// Es el panel "Venta fuera" de cada tarjeta de Mis productos. Los topes los cuida el servidor (productos/main.py): nunca
+// se vende fuera más de lo que queda, y el retiro aparta el stock en el acto. Aquí se adelantan para avisar junto al campo.
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { productos, type EstadoRetiro, type FueraDeProducto, type ProductoMio, type ResumenFuera } from '../../../api/productos';
+import { SkeletonFilas } from '../../../components/SkeletonFilas';
+import { manejarError, toast } from '../../../components/Toast';
+import { formatearFechaCortaServidor, formatearMoneda } from '../../../lib/formato';
+import { unidadPlural } from '../../../lib/productos';
+import { fechaIso, formatearFechaCorta, sumarDias } from '../comun';
+
+// Mismo tope que el servidor (VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS).
+const ANTIGUEDAD_MAXIMA_DIAS = 366;
+
+const numero = (n: number) => n.toLocaleString('es-PE', { maximumFractionDigits: 2 });
+export const cantidadCon = (n: number, unidad: string | null | undefined) => `${numero(n)} ${unidadPlural(unidad, n)}`;
+const leerNumero = (texto: string) => (texto.trim() === '' ? NaN : Number(texto.replace(',', '.')));
+
+const ESTADO_RETIRO: Record<EstadoRetiro, string> = { pendiente: 'Por recoger', entregado: 'Entregado', cancelado: 'Cancelado' };
+
+export interface Segmento { clave: 'chakrashop' | 'retiro' | 'vendido' | 'queda'; etiqueta: string; valor: number }
+
+// En qué quedó la cosecha: lo que sigue en ChakraShop (vendido aquí o a la venta), lo que espera ser recogido del almacén,
+// lo vendido por su cuenta y lo que le queda por vender. Suman lo cosechado. null en los productos de antes del cambio
+// (no guardan cuánto se cosechó).
+export function segmentosDeCosecha(p: ProductoMio, r: ResumenFuera): Segmento[] | null {
+  if (p.cantidad_cosechada == null) return null;
+  const pendiente = r.retiro_pendiente?.cantidad ?? 0;
+  const puesta = p.estado === 'borrador' ? Number(p.stock ?? 0) : Number(p.cantidad_publicada ?? p.cantidad_cosechada);
+  return [
+    { clave: 'chakrashop', etiqueta: 'En ChakraShop', valor: Math.max(0, puesta - r.retirado - pendiente) },
+    { clave: 'retiro', etiqueta: 'Por recoger en el almacén', valor: pendiente },
+    { clave: 'vendido', etiqueta: 'Vendido por tu cuenta', valor: r.vendido },
+    { clave: 'queda', etiqueta: 'Te queda por vender', valor: r.disponible },
+  ];
+}
+
+// La barra es decorativa: la leyenda (o el texto de al lado) dice lo mismo con números.
+export function BarraReparto({ segmentos, grande = false }: { segmentos: Pick<Segmento, 'clave' | 'valor'>[]; grande?: boolean }) {
+  const total = segmentos.reduce((suma, s) => suma + Math.max(0, s.valor), 0);
+  return (
+    <div className={`fuera-barra${grande ? ' grande' : ''}`} aria-hidden="true">
+      {total > 0 && segmentos.filter((s) => s.valor > 0).map((s) => <span key={s.clave} className={`fuera-seg ${s.clave}`} style={{ width: `${(s.valor / total) * 100}%` }} />)}
+    </div>
+  );
+}
+
+// En la tarjeta, a la vista sin abrir nada: lo que espera en el almacén y lo que le queda por vender fuera.
+export function ChipsFuera({ p }: { p: ProductoMio }) {
+  const r = p.fuera;
+  if (!r || (!r.retiro_pendiente && r.disponible <= 0)) return null;
+  return (
+    <div className="fuera-chips">
+      {r.retiro_pendiente && <span className="fuera-chip pendiente"><i className="ti ti-building-warehouse" aria-hidden="true" /> Por recoger: {cantidadCon(r.retiro_pendiente.cantidad, p.unidad_medida)}</span>}
+      {r.disponible > 0 && <span className="fuera-chip"><i className="ti ti-building-store" aria-hidden="true" /> Te quedan {cantidadCon(r.disponible, p.unidad_medida)} fuera</span>}
+    </div>
+  );
+}
+
+// Primer toque: pregunta en el mismo lugar (No / Sí); segundo: lo hace. Igual que al eliminar una chacra.
+function ConfirmarEnLinea({ texto, pregunta, si, alConfirmar }: { texto: ReactNode; pregunta: string; si: string; alConfirmar: () => Promise<boolean> }) {
+  const [confirmando, setConfirmando] = useState(false);
+  const [haciendo, setHaciendo] = useState(false);
+  const no = useRef<HTMLButtonElement>(null);
+  if (!confirmando) {
+    return <button type="button" className="btn btn-ghost btn-sm fuera-btn-chico" onClick={() => { setConfirmando(true); requestAnimationFrame(() => no.current?.focus()); }}>{texto}</button>;
+  }
+  return (
+    <span className="fuera-confirmar" role="group" aria-label={pregunta}>
+      <span>{pregunta}</span>
+      <button ref={no} type="button" className="btn btn-ghost btn-sm fuera-btn-chico" disabled={haciendo} onClick={() => setConfirmando(false)}>No</button>
+      <button type="button" className="btn btn-danger btn-sm fuera-btn-chico" disabled={haciendo}
+        onClick={() => { setHaciendo(true); void alConfirmar().then((ok) => { if (!ok) { setHaciendo(false); setConfirmando(false); } }); }}>{si}</button>
+    </span>
+  );
+}
+
+function FormVenta({ p, disponible, alTerminar }: { p: ProductoMio; disponible: number; alTerminar: (guardada: boolean) => void }) {
+  const id = useId();
+  const unidad = p.unidad_medida || 'kg';
+  const hoy = fechaIso(new Date());
+  const [cantidad, setCantidad] = useState('');
+  const [precio, setPrecio] = useState('');
+  const [fecha, setFecha] = useState(hoy);
+  const [error, setError] = useState<string | null>(null);
+  const [enviando, setEnviando] = useState(false);
+  const campoCantidad = useRef<HTMLInputElement>(null);
+  const campoPrecio = useRef<HTMLInputElement>(null);
+
+  const n = leerNumero(cantidad);
+  const errorCantidad = cantidad.trim() === '' ? null
+    : !(n > 0) ? 'Escribe cuánto vendiste: más de 0.'
+    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender fuera.` : null;
+  const precioNumero = leerNumero(precio);
+  const conPrecio = precio.trim() !== '';
+  const errorPrecio = conPrecio && !(precioNumero > 0) ? 'El precio debe ser mayor a 0, o déjalo vacío.' : null;
+  const total = conPrecio && !errorPrecio && n > 0 ? Math.round(n * precioNumero * 100) / 100 : null;
+
+  async function guardar(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!(n > 0) || errorCantidad) { campoCantidad.current?.focus(); return; }
+    if (errorPrecio) { campoPrecio.current?.focus(); return; }
+    setEnviando(true);
+    setError(null);
+    try {
+      await productos.fuera.registrarVenta(p.id, {
+        cantidad: Math.round(n * 100) / 100,
+        precio_unitario: conPrecio ? Math.round(precioNumero * 100) / 100 : null,
+        fecha_venta: fecha || null,
+      });
+      toast(`Venta anotada: ${cantidadCon(n, unidad)} vendidos por tu cuenta`);
+      alTerminar(true);
+    } catch (err) {
+      // Lo escrito se queda: solo se muestra por qué no se pudo.
+      setError((err as Error).message || 'No se pudo anotar la venta.');
+      setEnviando(false);
+    }
+  }
+
+  return (
+    <form className="fuera-form" id={`${id}-form`} noValidate onSubmit={(e) => { void guardar(e); }} aria-labelledby={`${id}-titulo`}>
+      <h6 id={`${id}-titulo`}><i className="ti ti-receipt" aria-hidden="true" /> Anotar una venta por tu cuenta</h6>
+      <label htmlFor={`${id}-cantidad`}>¿Cuánto vendiste? ({unidad})
+        <input ref={campoCantidad} id={`${id}-cantidad`} type="number" inputMode="decimal" min="0.01" max={disponible} step="0.01" required autoFocus
+          aria-invalid={Boolean(errorCantidad)} aria-describedby={`${id}-cantidad-ayuda`} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
+        <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{errorCantidad ?? `Te quedan ${cantidadCon(disponible, unidad)} por vender fuera.`}</span>
+      </label>
+      <label htmlFor={`${id}-precio`}><span>¿A cuánto cada {unidadPlural(unidad, 1)}? <span className="borrador-opcional">(opcional)</span></span>
+        <input ref={campoPrecio} id={`${id}-precio`} type="number" inputMode="decimal" min="0.01" step="0.01" placeholder="S/ 0.00"
+          aria-invalid={Boolean(errorPrecio)} aria-describedby={`${id}-precio-ayuda`} disabled={enviando} value={precio} onChange={(e) => setPrecio(e.target.value)} />
+        <span className={`fuera-ayuda${errorPrecio ? ' error' : ''}`} id={`${id}-precio-ayuda`} aria-live="polite">
+          {errorPrecio ?? (total != null ? <>Total de la venta: <strong>{formatearMoneda(total)}</strong></> : 'Con el precio sabrás cuánto ganaste de verdad con tu cosecha.')}
+        </span>
+      </label>
+      <label htmlFor={`${id}-fecha`}>¿Qué día la vendiste?
+        <input id={`${id}-fecha`} type="date" max={hoy} min={fechaIso(sumarDias(new Date(), -ANTIGUEDAD_MAXIMA_DIAS))} disabled={enviando} value={fecha} onChange={(e) => setFecha(e.target.value)} />
+      </label>
+      {error && <p className="fuera-error" role="alert">{error}</p>}
+      <div className="fuera-form-acciones">
+        <button type="button" className="btn btn-ghost fuera-btn" disabled={enviando} onClick={() => alTerminar(false)}>Cancelar</button>
+        <button type="submit" className="btn btn-primary fuera-btn" disabled={enviando || Boolean(errorCantidad) || Boolean(errorPrecio)}>
+          <i className="ti ti-check" aria-hidden="true" /> {enviando ? 'Guardando…' : 'Guardar venta'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function FormRetiro({ p, alTerminar }: { p: ProductoMio; alTerminar: (pedido: boolean) => void }) {
+  const id = useId();
+  const unidad = p.unidad_medida || 'kg';
+  const stock = Math.max(0, Number(p.stock ?? 0));
+  const [cantidad, setCantidad] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [enviando, setEnviando] = useState(false);
+  const campo = useRef<HTMLInputElement>(null);
+  const n = leerNumero(cantidad);
+  const errorCantidad = cantidad.trim() === '' ? null
+    : !Number.isInteger(n) || n < 1 ? `Escribe una cantidad entera, desde 1 ${unidadPlural(unidad, 1)}.`
+    : n > stock ? `En el almacén hay ${cantidadCon(stock, unidad)} a la venta: retira esa cantidad o menos.` : null;
+
+  async function pedir(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!Number.isInteger(n) || errorCantidad) { campo.current?.focus(); return; }
+    setEnviando(true);
+    setError(null);
+    try {
+      await productos.fuera.pedirRetiro(p.id, n);
+      toast(`Retiro pedido: recoge ${cantidadCon(n, unidad)} en el almacén`);
+      alTerminar(true);
+    } catch (err) {
+      setError((err as Error).message || 'No se pudo pedir el retiro.');
+      setEnviando(false);
+    }
+  }
+
+  return (
+    <form className="fuera-form" noValidate onSubmit={(e) => { void pedir(e); }} aria-labelledby={`${id}-titulo`}>
+      <h6 id={`${id}-titulo`}><i className="ti ti-building-warehouse" aria-hidden="true" /> Retirar del almacén</h6>
+      <p className="fuera-form-intro">Si no se vende y temes que se malogre, sácalo y véndelo tú. Lo que retires deja de venderse en ChakraShop en el acto, y lo recoges en el almacén.</p>
+      <label htmlFor={`${id}-cantidad`}>¿Cuánto quieres sacar? ({unidad})
+        <input ref={campo} id={`${id}-cantidad`} type="number" inputMode="numeric" min="1" max={stock} step="1" required autoFocus
+          aria-invalid={Boolean(errorCantidad)} aria-describedby={`${id}-cantidad-ayuda`} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
+        <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{errorCantidad ?? `Hay ${cantidadCon(stock, unidad)} a la venta en el almacén.`}</span>
+      </label>
+      {error && <p className="fuera-error" role="alert">{error}</p>}
+      <div className="fuera-form-acciones">
+        <button type="button" className="btn btn-ghost fuera-btn" disabled={enviando} onClick={() => alTerminar(false)}>Cancelar</button>
+        <button type="submit" className="btn btn-primary fuera-btn" disabled={enviando || Boolean(errorCantidad)}>
+          <i className="ti ti-check" aria-hidden="true" /> {enviando ? 'Pidiendo…' : 'Pedir retiro'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad: string; alAnular: (ventaId: string) => Promise<boolean> }) {
+  const { ventas, retiros } = datos;
+  if (!ventas.length && !retiros.length) return <p className="muted fuera-vacio">Aún no anotaste ventas por tu cuenta ni retiros del almacén.</p>;
+  return (
+    <div className="fuera-historial">
+      {ventas.length > 0 && (
+        <section aria-label="Tus ventas por tu cuenta">
+          <h6>Tus ventas por tu cuenta</h6>
+          <ul>
+            {ventas.map((v) => (
+              <li key={v.id} className={v.anulada ? 'anulada' : ''}>
+                <div className="fuera-item-fila">
+                  <strong>{cantidadCon(v.cantidad, unidad)}</strong>
+                  <span className="fuera-item-monto">{v.precio_unitario != null ? formatearMoneda(v.cantidad * v.precio_unitario) : 'Sin precio'}</span>
+                </div>
+                <div className="fuera-item-fila fuera-item-pie">
+                  <span>{formatearFechaCorta(v.fecha_venta.slice(0, 10))}{v.precio_unitario != null && ` · ${formatearMoneda(v.precio_unitario)} c/u`}</span>
+                  {v.anulada
+                    ? <span className="pill pill-estado pill-cancelado">Anulada</span>
+                    : <ConfirmarEnLinea texto="Anular" pregunta="¿Anular esta venta?" si="Sí, anular" alConfirmar={() => alAnular(v.id)} />}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {retiros.length > 0 && (
+        <section aria-label="Tus retiros del almacén">
+          <h6>Tus retiros del almacén</h6>
+          <ul>
+            {retiros.map((r) => (
+              <li key={r.id}>
+                <div className="fuera-item-fila">
+                  <strong>{cantidadCon(r.cantidad, unidad)}</strong>
+                  <span className={`pill pill-estado pill-${r.estado}`}>{ESTADO_RETIRO[r.estado]}</span>
+                </div>
+                <div className="fuera-item-fila fuera-item-pie">
+                  <span>Pedido el {formatearFechaCortaServidor(r.fecha_solicitud)}{r.fecha_resolucion && ` · ${r.estado === 'entregado' ? 'entregado' : 'cancelado'} el ${formatearFechaCortaServidor(r.fecha_resolucion)}`}</span>
+                </div>
+                {r.nota && <p className="fuera-item-nota">{r.estado === 'cancelado' && r.resuelto_por_rol === 'admin' ? 'Motivo del almacén: ' : 'Nota: '}{r.nota}</p>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
+export function PanelFuera({ p }: { p: ProductoMio }) {
+  const queryClient = useQueryClient();
+  const id = useId();
+  const clave = ['productor', 'fuera', p.id];
+  const consulta = useQuery({ queryKey: clave, queryFn: () => productos.fuera.detalle(p.id) });
+  const [abierto, setAbierto] = useState<'venta' | 'retiro' | null>(null);
+  const unidad = p.unidad_medida || 'kg';
+
+  // Tras cada cambio se recarga el panel y la lista (el stock y los avisos de la tarjeta salen de ahí).
+  async function recargar() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: clave }),
+      queryClient.invalidateQueries({ queryKey: ['productor', 'mis-productos'] }),
+    ]);
+  }
+  async function anular(ventaId: string) {
+    try {
+      await productos.fuera.anularVenta(ventaId);
+      toast('Venta anulada: lo vendido vuelve a lo que te queda fuera');
+      await recargar();
+      return true;
+    } catch (err) {
+      manejarError(err, 'anular la venta');
+      return false;
+    }
+  }
+  async function cancelarRetiro(retiroId: string) {
+    try {
+      await productos.fuera.cancelarRetiro(retiroId);
+      toast('Retiro cancelado: vuelve a la venta en ChakraShop');
+      await recargar();
+      return true;
+    } catch (err) {
+      manejarError(err, 'cancelar el retiro');
+      return false;
+    }
+  }
+  function terminar(cambio: boolean) {
+    setAbierto(null);
+    if (cambio) void recargar();
+  }
+
+  let cuerpo: ReactNode;
+  if (consulta.isLoading) cuerpo = <SkeletonFilas cantidad={2} />;
+  else if (consulta.isError || !consulta.data) {
+    cuerpo = (
+      <p className="muted">No se pudo cargar lo de fuera de ChakraShop.{' '}
+        <button type="button" className="btn btn-ghost btn-sm fuera-btn-chico" onClick={() => { void consulta.refetch(); }}>Reintentar</button>
+      </p>
+    );
+  } else {
+    const datos = consulta.data;
+    const r = datos.resumen;
+    const segmentos = segmentosDeCosecha(p, r);
+    const pendiente = r.retiro_pendiente;
+    const stock = Number(p.stock ?? 0);
+    const puedeRetirar = p.estado === 'disponible' && stock > 0 && !pendiente;
+    const sinPrecio = Math.max(0, Math.round((r.vendido - r.cantidad_con_precio) * 100) / 100);
+    cuerpo = (
+      <>
+        {segmentos ? (
+          <div className="fuera-reparto">
+            <p className="fuera-reparto-total">Cosechaste <strong>{cantidadCon(p.cantidad_cosechada ?? 0, unidad)}</strong></p>
+            <BarraReparto segmentos={segmentos} />
+            <ul className="fuera-leyenda" aria-label="En qué quedó tu cosecha">
+              {segmentos.filter((s) => s.clave !== 'retiro' || s.valor > 0).map((s) => (
+                <li key={s.clave}>
+                  <span className={`fuera-punto ${s.clave}`} aria-hidden="true" />
+                  <span className="fuera-leyenda-nombre">{s.etiqueta}</span>
+                  <strong>{cantidadCon(s.valor, unidad)}</strong>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (r.retirado > 0 || r.vendido > 0) && (
+          // Producto de antes del cambio: salió con toda su cosecha, así que lo de fuera es solo lo retirado.
+          <ul className="fuera-leyenda" aria-label="Lo que tienes fuera de ChakraShop">
+            <li><span className="fuera-punto retiro" aria-hidden="true" /><span className="fuera-leyenda-nombre">Retiraste del almacén</span><strong>{cantidadCon(r.retirado, unidad)}</strong></li>
+            <li><span className="fuera-punto vendido" aria-hidden="true" /><span className="fuera-leyenda-nombre">Vendido por tu cuenta</span><strong>{cantidadCon(r.vendido, unidad)}</strong></li>
+            <li><span className="fuera-punto queda" aria-hidden="true" /><span className="fuera-leyenda-nombre">Te queda por vender</span><strong>{cantidadCon(r.disponible, unidad)}</strong></li>
+          </ul>
+        )}
+
+        {pendiente && (
+          <div className="fuera-aviso" role="status">
+            <i className="ti ti-building-warehouse" aria-hidden="true" />
+            <div className="fuera-aviso-texto">
+              <strong>Retiro pendiente: {cantidadCon(pendiente.cantidad, unidad)}</strong>
+              <span>Recógelo en el almacén. Mientras tanto ya no se vende en ChakraShop.</span>
+            </div>
+            <ConfirmarEnLinea texto="Cancelar retiro" pregunta="¿Cancelar? Vuelve a la venta." si="Sí, cancelar" alConfirmar={() => cancelarRetiro(pendiente.id)} />
+          </div>
+        )}
+
+        {r.ingreso > 0 && (
+          <p className="fuera-ingreso">
+            <i className="ti ti-coin" aria-hidden="true" />
+            <span>Ganaste <strong>{formatearMoneda(r.ingreso)}</strong> vendiendo por tu cuenta
+              {r.precio_promedio != null && <> (en promedio {formatearMoneda(r.precio_promedio)} por {unidadPlural(unidad, 1)})</>}
+              {sinPrecio > 0 && <>; {cantidadCon(sinPrecio, unidad)} sin precio</>}.</span>
+          </p>
+        )}
+
+        {abierto === 'venta' && <FormVenta p={p} disponible={r.disponible} alTerminar={terminar} />}
+        {abierto === 'retiro' && <FormRetiro p={p} alTerminar={terminar} />}
+        {abierto === null && (
+          <div className="fuera-acciones">
+            <button type="button" className="btn btn-primary fuera-btn" disabled={r.disponible <= 0} aria-describedby={r.disponible <= 0 ? `${id}-sin-fuera` : undefined} onClick={() => setAbierto('venta')}>
+              <i className="ti ti-receipt" aria-hidden="true" /> Anotar una venta
+            </button>
+            {puedeRetirar && (
+              <button type="button" className="btn btn-outline fuera-btn" onClick={() => setAbierto('retiro')}>
+                <i className="ti ti-building-warehouse" aria-hidden="true" /> Retirar del almacén
+              </button>
+            )}
+          </div>
+        )}
+        {abierto === null && r.disponible <= 0 && (
+          <p className="fuera-nota" id={`${id}-sin-fuera`}>
+            {p.estado === 'disponible' && stock > 0
+              ? 'No te queda nada fuera. Si no se vende en ChakraShop, retira una parte del almacén y véndela tú.'
+              : p.estado === 'en_transito'
+                ? 'No te queda nada fuera. Cuando llegue al almacén podrás retirar una parte si no se vende.'
+                : 'No te queda nada fuera de ChakraShop.'}
+          </p>
+        )}
+
+        <Historial datos={datos} unidad={unidad} alAnular={anular} />
+      </>
+    );
+  }
+
+  return (
+    <div className="fuera-panel">
+      <div className="fuera-cabeza">
+        <h5><i className="ti ti-building-store" aria-hidden="true" /> Fuera de ChakraShop</h5>
+        <p>Lo que vendes por tu cuenta: en la feria, a tus vecinos o a tus clientes.</p>
+      </div>
+      {cuerpo}
+    </div>
+  );
+}

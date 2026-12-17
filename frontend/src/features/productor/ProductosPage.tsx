@@ -1,5 +1,5 @@
 // ---- Mis Productos: cómo llega cada cosecha publicada al almacén y los productos publicados (reseñas, fotos,
-// certificación y unidades de venta) ----
+// certificación, unidades de venta y lo que vende por su cuenta, fuera de ChakraShop) ----
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { productos, type ProductoMio } from '../../api/productos';
@@ -11,6 +11,7 @@ import { MediaProducto, SkeletonProductos } from '../catalogo/TarjetasProducto';
 import { abrirModalCertificacion } from '../producto/ModalCertificacion';
 import { Estrellas } from '../producto/ResenasDetalle';
 import { useChacras, useMisProductos, useRegistros } from './comun';
+import { ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
 import { GestorFotos } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
 import { LlegadasAlmacen } from './productos/LlegadasAlmacen';
@@ -37,7 +38,8 @@ function ResenasSoloLectura({ productoId }: { productoId: string }) {
   );
 }
 
-type Panel = 'resenas' | 'fotos' | 'unidades';
+type Panel = 'resenas' | 'fotos' | 'unidades' | 'fuera';
+const NINGUNO: Record<Panel, boolean> = { resenas: false, fotos: false, unidades: false, fuera: false };
 
 function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificacion_promedio?: number | null; total_resenas?: number }; indice: number }) {
   const stock = Number(p.stock ?? 0);
@@ -45,15 +47,16 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
   const sinStock = stock <= 0;
   const totalResenas = Number(p.total_resenas ?? 0);
   const tieneCalificacion = p.calificacion_promedio != null && totalResenas > 0;
-  // Reseñas y Fotos se turnan entre sí; Unidades cierra los demás paneles de la tarjeta. Lo abierto una vez queda cargado.
-  const [abiertos, setAbiertos] = useState<Record<Panel, boolean>>({ resenas: false, fotos: false, unidades: false });
-  const [cargados, setCargados] = useState<Record<Panel, boolean>>({ resenas: false, fotos: false, unidades: false });
+  // Reseñas y Fotos se turnan entre sí; Unidades y Venta fuera cierran los demás paneles de la tarjeta. Lo abierto una
+  // vez queda cargado (Venta fuera no: se arma de nuevo al abrirlo, para que los formularios empiecen limpios).
+  const [abiertos, setAbiertos] = useState<Record<Panel, boolean>>(NINGUNO);
+  const [cargados, setCargados] = useState<Record<Panel, boolean>>(NINGUNO);
   const [fotosCambiadas, setFotosCambiadas] = useState<number | null>(null);
   function alternar(panel: Panel) {
     setCargados({ ...cargados, [panel]: true });
-    if (panel === 'resenas') setAbiertos({ ...abiertos, fotos: false, resenas: !abiertos.resenas });
-    else if (panel === 'fotos') setAbiertos({ ...abiertos, resenas: false, fotos: !abiertos.fotos });
-    else setAbiertos({ resenas: false, fotos: false, unidades: !abiertos.unidades });
+    if (panel === 'resenas') setAbiertos({ ...abiertos, fotos: false, fuera: false, resenas: !abiertos.resenas });
+    else if (panel === 'fotos') setAbiertos({ ...abiertos, resenas: false, fuera: false, fotos: !abiertos.fotos });
+    else setAbiertos({ ...NINGUNO, [panel]: !abiertos[panel] });
   }
   return (
     <div className="product-card productor-card" style={{ animationDelay: `${Math.min(indice, 12) * 35}ms`, cursor: 'default' }}>
@@ -70,6 +73,7 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
         <span className="product-price">{formatearMoneda(p.precio)} <span className="price-unit">/ {unidadCorta(p.unidad_medida)}</span></span>
         <span className={`product-stock ${stockBajo || sinStock ? 'low' : ''}`}>{stock > 0 ? `${p.stock} ${unidadPlural(p.unidad_medida, stock)} disponibles` : 'Sin stock'}</span>
         <div className="stock-barra"><div className={`stock-barra-fill ${stockBajo || sinStock ? 'low' : ''}`} style={{ width: `${Math.min(100, (stock / 50) * 100)}%` }} /></div>
+        <ChipsFuera p={p} />
 
         <div className="productor-card-acciones">
           <button type="button" className="btn btn-outline btn-sm btn-toggle-resenas" onClick={() => alternar('resenas')}>
@@ -78,11 +82,13 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
           <button type="button" className="btn btn-outline btn-sm btn-toggle-fotos" onClick={() => alternar('fotos')}><i className="ti ti-camera" /> {fotosCambiadas == null ? 'Fotos' : `Fotos (${fotosCambiadas}/5)`}</button>
           <button type="button" className="btn btn-outline btn-sm btn-ver-certificacion" onClick={() => abrirModalCertificacion(p.id)}><i className="ti ti-link" /> Certificación</button>
           <button type="button" className="btn btn-outline btn-sm btn-toggle-unidades" onClick={() => alternar('unidades')}><i className="ti ti-scale" /> Unidades</button>
+          <button type="button" className="btn btn-outline btn-sm btn-toggle-fuera" aria-expanded={abiertos.fuera} onClick={() => alternar('fuera')}><i className="ti ti-building-store" /> Venta fuera</button>
         </div>
 
         <div className={`panel-expandible ${abiertos.resenas ? '' : 'hidden'}`} data-panel="resenas" data-id={p.id}>{cargados.resenas && <ResenasSoloLectura productoId={p.id} />}</div>
         <div className={`panel-expandible ${abiertos.fotos ? '' : 'hidden'}`} data-panel="fotos" data-id={p.id}>{cargados.fotos && <GestorFotos productoId={p.id} alCambiar={setFotosCambiadas} />}</div>
         <div className={`panel-expandible ${abiertos.unidades ? '' : 'hidden'}`} data-panel="unidades" data-id={p.id}>{cargados.unidades && <GestorUnidades producto={p} />}</div>
+        {abiertos.fuera && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} /></div>}
       </div>
     </div>
   );

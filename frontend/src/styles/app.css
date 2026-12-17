@@ -272,3 +272,137 @@ a.perfil-acceso { text-decoration: none; }
   .perfil-sesiones { padding-left: 0; padding-top: 22px; border-left: none; border-top: 1px solid var(--borde); }
   .perfil-seguridad-enviar, .perfil-sesiones-abrir { justify-self: stretch; justify-content: center; }
 }
+
+/* ============ FUERA DE CHAKRASHOP (2026-12-17): venta por su cuenta, retiros del almacén y reparto de la cosecha ============
+   Colores del reparto: en ChakraShop = verde de la marca; vendido por su cuenta = dorado cosecha; lo que le queda por vender
+   = beige (lo que puede malograrse); por recoger del almacén = rayado gris verde. La leyenda siempre lleva el número: el
+   color nunca es lo único que dice cuánto es. */
+.fuera-panel, .reparto-cosecha, .retiros-almacen {
+  --fuera-chakrashop: var(--color-primario);
+  --fuera-vendido: var(--acento-cosecha);
+  --fuera-queda: #cdbf9f;
+  --fuera-retiro: repeating-linear-gradient(135deg, #82907a 0 5px, #a9b3a1 5px 10px);
+  --fuera-error: #b3401f;
+}
+.fuera-panel { display: flex; flex-direction: column; gap: 14px; }
+.fuera-cabeza h5 { display: flex; align-items: center; gap: 8px; margin: 0; font-family: var(--font-titulo); font-size: 1.02rem; color: var(--color-primario); }
+.fuera-cabeza p { margin: 4px 0 0; font-size: 0.88rem; line-height: 1.45; color: var(--texto-suave); }
+
+.fuera-reparto { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 14px; background: var(--color-superficie); }
+.fuera-reparto-total { margin: 0; font-size: 0.9rem; color: var(--texto-suave); }
+.fuera-reparto-total strong { color: var(--texto); font-size: 1.05rem; }
+.fuera-barra { display: flex; gap: 3px; height: 12px; border-radius: 999px; background: rgba(130, 144, 122, 0.18); overflow: hidden; }
+.fuera-barra.grande { height: 16px; }
+.fuera-seg { display: block; height: 100%; min-width: 6px; border-radius: 999px; transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1); }
+.fuera-seg.chakrashop, .fuera-punto.chakrashop { background: var(--fuera-chakrashop); }
+.fuera-seg.vendido, .fuera-punto.vendido { background: var(--fuera-vendido); }
+.fuera-seg.queda, .fuera-punto.queda { background: var(--fuera-queda); }
+.fuera-seg.retiro, .fuera-punto.retiro { background: var(--fuera-retiro); }
+.fuera-leyenda { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.fuera-leyenda li { display: flex; align-items: center; gap: 8px; font-size: 0.88rem; }
+.fuera-leyenda strong { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fuera-leyenda-nombre { color: var(--texto); }
+.fuera-punto { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+
+.fuera-aviso { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: #fff8e6; border: 1px solid rgba(161, 98, 7, 0.25); }
+.fuera-aviso > i { font-size: 1.35rem; color: var(--acento-cosecha-texto); }
+.fuera-aviso-texto { display: flex; flex-direction: column; gap: 2px; flex: 1 1 160px; font-size: 0.86rem; line-height: 1.4; color: var(--texto); }
+.fuera-aviso-texto strong { color: var(--acento-cosecha-texto); font-size: 0.92rem; }
+
+.fuera-ingreso { display: flex; gap: 8px; align-items: flex-start; margin: 0; font-size: 0.88rem; line-height: 1.45; }
+.fuera-ingreso > i { margin-top: 2px; font-size: 1.1rem; color: var(--acento-cosecha); }
+.fuera-ingreso strong { color: var(--color-primario); }
+
+.fuera-acciones { display: flex; flex-wrap: wrap; gap: 8px; }
+.fuera-acciones .fuera-btn { flex: 1 1 150px; }
+.fuera-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; margin-left: 0; }
+.fuera-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.fuera-btn-chico { min-height: 36px; margin-left: 0; }
+.fuera-nota { margin: 0; font-size: 0.84rem; line-height: 1.45; color: var(--texto-suave); }
+
+.fuera-form { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 14px; background: #fff; border: 1.5px solid var(--borde); box-shadow: 0 6px 18px rgba(27, 67, 50, 0.07); animation: fadeIn 0.2s ease; }
+.fuera-form h6 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 0.95rem; color: var(--color-primario); }
+.fuera-form-intro { margin: 0; font-size: 0.85rem; line-height: 1.45; color: var(--texto-suave); }
+.fuera-form label, .retiro-form label, .reparto-cosecha-entrada label { display: flex; flex-direction: column; gap: 6px; font-size: 0.86rem; font-weight: 700; color: var(--texto); }
+.fuera-form input, .retiro-form input, .reparto-cosecha-entrada input {
+  width: 100%; min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1.5px solid var(--borde);
+  font: inherit; font-size: 1rem; font-weight: 600; color: var(--texto); background: #fff;
+}
+.fuera-form input:focus-visible, .retiro-form input:focus-visible, .reparto-cosecha-entrada input:focus-visible {
+  outline: none; border-color: var(--color-primario); box-shadow: 0 0 0 3px rgba(45, 59, 42, 0.18);
+}
+.fuera-form input[aria-invalid="true"], .retiro-form input[aria-invalid="true"], .reparto-cosecha-entrada input[aria-invalid="true"] { border-color: var(--fuera-error); }
+.fuera-ayuda { font-size: 0.8rem; font-weight: 500; line-height: 1.4; color: var(--texto-suave); }
+.fuera-ayuda.error { font-weight: 700; color: var(--fuera-error); }
+.fuera-ayuda strong { color: var(--color-primario); }
+.fuera-error { margin: 0; padding: 8px 10px; border-radius: 10px; background: #ffe9e3; color: var(--fuera-error); font-size: 0.85rem; font-weight: 600; }
+.fuera-form-acciones { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.fuera-form-acciones .fuera-btn { flex: 1 1 120px; }
+
+.fuera-historial { display: flex; flex-direction: column; gap: 12px; }
+.fuera-historial h6 { margin: 0 0 6px; font-size: 0.8rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--texto-suave); }
+.fuera-historial ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--borde); }
+.fuera-historial li { display: flex; flex-direction: column; gap: 4px; padding: 10px 2px; border-bottom: 1px solid var(--borde); }
+.fuera-historial li.anulada .fuera-item-fila:first-child { color: var(--texto-suave); text-decoration: line-through; }
+.fuera-item-fila { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; font-size: 0.9rem; }
+.fuera-item-monto { font-weight: 700; font-variant-numeric: tabular-nums; color: var(--color-primario); }
+.fuera-item-pie { font-size: 0.8rem; color: var(--texto-suave); }
+.fuera-item-nota { margin: 0; font-size: 0.8rem; line-height: 1.4; color: var(--texto); }
+.fuera-vacio { margin: 0; font-size: 0.85rem; }
+.fuera-confirmar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 700; color: var(--texto); }
+
+.fuera-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.fuera-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: var(--acento-cosecha-suave); color: var(--acento-cosecha-texto); font-size: 0.78rem; font-weight: 700; line-height: 1.3; }
+.fuera-chip.pendiente { background: #eef1ea; color: var(--color-primario); }
+
+/* El borrador: cuánto de la cosecha va a ChakraShop. */
+.reparto-cosecha { display: flex; flex-direction: column; gap: 12px; margin: 14px 0 18px; padding: 16px 18px; border-radius: 16px; background: var(--acento-cosecha-suave); border: 1px solid rgba(161, 98, 7, 0.2); }
+.reparto-cosecha-cabeza { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 14px; }
+.reparto-cosecha-cabeza h5 { display: flex; align-items: center; gap: 8px; margin: 0; font-family: var(--font-titulo); font-size: 1.05rem; color: var(--color-primario); }
+.reparto-cosecha-cabeza > span { font-size: 0.88rem; color: var(--texto-suave); }
+.reparto-cosecha-cabeza > span strong { color: var(--texto); }
+.reparto-cosecha-entrada { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.reparto-cosecha-entrada label { flex: 1 1 200px; max-width: 280px; }
+.reparto-cosecha-rapidos { display: inline-flex; gap: 6px; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.7); }
+.reparto-rapido { min-height: 40px; padding: 6px 16px; border: none; border-radius: 999px; background: transparent; font-weight: 700; color: var(--texto-suave); cursor: pointer; }
+.reparto-rapido[aria-pressed="true"] { background: #fff; color: var(--color-primario); box-shadow: var(--sombra); }
+.reparto-rapido:focus-visible { outline: 3px solid var(--color-primario); outline-offset: 2px; }
+.reparto-cosecha .fuera-barra { background: rgba(255, 255, 255, 0.75); }
+.reparto-cosecha-texto { margin: 0; font-size: 0.9rem; line-height: 1.5; color: var(--texto); }
+.reparto-cosecha-texto strong { color: var(--color-primario); }
+.reparto-error { font-weight: 700; color: var(--fuera-error); }
+
+/* Economía: lo que ganó de verdad con cada cosecha. */
+/* Los encabezados de fila son celdas comunes a la vista (table.tabla-simple th es para la cabecera: mayúsculas chicas). */
+table.tabla-simple.tabla-ganancia-real tbody th, table.tabla-simple.tabla-ganancia-real tfoot th {
+  padding: 10px; font-size: 0.9rem; text-transform: none; letter-spacing: normal; color: var(--texto); font-weight: 700;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-borde) 40%, transparent);
+}
+.tabla-ganancia-real td.num, .tabla-ganancia-real th.num { vertical-align: top; }
+.tabla-ganancia-real tbody th { vertical-align: top; }
+.tabla-ganancia-real .celda-titulo { display: block; }
+.tabla-ganancia-real .celda-sub { display: block; margin-top: 2px; font-size: 0.76rem; font-weight: 400; color: var(--texto-suave); white-space: nowrap; }
+table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td { border-top: 2px solid var(--color-borde); border-bottom: none; font-weight: 800; }
+.ganancia-real-nota { margin: 12px 0 0; font-size: 0.8rem; line-height: 1.5; color: var(--texto-suave); }
+
+/* Admin: retiros del almacén. */
+.retiros-almacen { margin-top: 28px; }
+.retiro-cantidad { margin: 2px 0 10px; font-size: 0.95rem; color: var(--texto); }
+.retiro-cantidad strong { font-size: 1.15rem; color: var(--color-primario); }
+.retiro-nota { display: flex; gap: 6px; align-items: flex-start; margin: 10px 0 0; padding: 8px 12px; border-radius: 10px; background: var(--color-superficie); font-size: 0.86rem; line-height: 1.4; }
+.retiro-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--borde); }
+.retiro-form label { flex: 1 1 260px; }
+.retiro-form-aviso { font-weight: 500; color: var(--texto-suave); }
+.retiro-form-error { font-size: 0.8rem; font-weight: 700; color: var(--fuera-error); }
+.retiro-form-acciones { display: flex; flex-wrap: wrap; gap: 8px; }
+.retiro-form-acciones .btn { min-height: 44px; display: inline-flex; align-items: center; gap: 6px; }
+.retiro-cancelado { opacity: 0.85; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fuera-seg { transition: none; }
+  .fuera-form { animation: none; }
+}
+
+/* Mis productos: al abrir un panel (reseñas, fotos, unidades, venta fuera) en una tarjeta, las vecinas de su fila no se
+   estiran hasta su alto con un espacio en blanco: cada tarjeta mide lo suyo. */
+#mis-productos-grid { align-items: start; }

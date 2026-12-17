@@ -12,6 +12,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { formatearMoneda } from '../../lib/formato';
 import { etiquetaMes, FrasesVentas, frasesVentas, GraficoVentasMes, HeroVentas, kilos, KpisVentas, RankingProductos, Reparto, TablaProductoMes, VentasVacias } from '../ventas/ventas';
 import { usePendientesPorCapacidad, useProductoresAdmin, useProductosEnTransito, useTransferencias } from './comun';
+import { useRetirosAlmacen } from './RetirosAlmacen';
 
 function Destacado({ id, urgente, icono, alAbrir, children }: { id: string; urgente?: boolean; icono: string; alAbrir: () => void; children: ReactNode }) {
   return (
@@ -28,6 +29,7 @@ function ResumenAdmin() {
   const capacidad = usePendientesPorCapacidad();
   const lista = useProductoresAdmin();
   const transferencias = useTransferencias();
+  const retiros = useRetirosAlmacen('pendiente');
   if (transito.isLoading && capacidad.isLoading && lista.isLoading && transferencias.isLoading) {
     return <div className="card-panel resumen-panel"><div className="resumen-stats">{[0, 1, 2].map((i) => <div className="resumen-stat" key={i}><div className="skeleton" style={{ width: 44, height: 44, borderRadius: '50%', flexShrink: 0 }} /><div style={{ flex: 1 }}><div className="skeleton skeleton-line w-40" style={{ marginBottom: 8 }} /><div className="skeleton skeleton-line w-70" /></div></div>)}</div></div>;
   }
@@ -35,6 +37,7 @@ function ResumenAdmin() {
   const porCapacidad = capacidad.data?.length ?? 0;
   const totalProductores = lista.data?.length ?? 0;
   const porRevisar = transferencias.data?.length ?? 0;
+  const porEntregar = retiros.data?.length ?? 0;
   const stat = (icono: string, valor: number, etiqueta: string, destacado = false) => (
     <div className={`resumen-stat${destacado ? ' resumen-stat-destacado' : ''}`}>
       <span className="resumen-stat-icono"><i className={`ti ti-${icono}`} /></span>
@@ -56,6 +59,11 @@ function ResumenAdmin() {
       {enTransito > 0 && (
         <Destacado id="btn-resumen-transito" icono="scale" alAbrir={() => navegar('/admin/transito')}>
           {enTransito} {enTransito === 1 ? 'producto espera' : 'productos esperan'} que confirmes su llegada y su peso en el almacén
+        </Destacado>
+      )}
+      {porEntregar > 0 && (
+        <Destacado id="btn-resumen-retiros" icono="package-export" alAbrir={() => navegar('/admin/transito')}>
+          {porEntregar} {porEntregar === 1 ? 'agricultor pidió' : 'agricultores pidieron'} retirar producto del almacén: entrégaselo cuando venga
         </Destacado>
       )}
       {porCapacidad > 0 && (

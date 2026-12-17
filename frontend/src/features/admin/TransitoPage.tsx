@@ -15,6 +15,7 @@ import { datosTransporteContratado, evaluarCantidadLlegada, fechaHoraLegible, ty
 import { formatearTelefono } from '../pedidos/estadoPedido';
 import { formatearFechaCorta } from '../productor/comun';
 import { EncabezadoSeccion, useProductosEnTransito, useRefrescarAdmin } from './comun';
+import { RetirosAlmacen } from './RetirosAlmacen';
 
 // H8 (validación con usuarios del 2026-10-13: 1600 kg de papa y solo una moto registrada): los datos del vehículo, el
 // teléfono y el día en un solo formulario; cada error va junto a su campo y el botón dice lo que pasa al tocarlo.
@@ -240,7 +241,7 @@ export default function TransitoPage() {
   const lista = consulta.data ?? [];
   return (
     <div className="admin-tab-panel active" data-admin-panel="transito">
-      <EncabezadoSeccion icono="building-warehouse" titulo="Productos en tránsito" alRefrescar={() => { void refrescar('transito'); }} />
+      <EncabezadoSeccion icono="building-warehouse" titulo="Productos en tránsito" alRefrescar={() => { void refrescar('transito', 'retiros'); }} />
       <div id="productos-transito-lista" className="grid-admin">
         {consulta.isFetching && !consulta.data ? <SkeletonFilas cantidad={2} />
           : lista.map((item, i) => <TarjetaProductoTransito key={`${item.p.id}-${item.recojo?.estado ?? ''}-${item.recojo?.transporte_contratado ? 'c' : ''}`} p={item.p} reservas={item.reservas} recojo={item.recojo} indice={i} />)}
@@ -251,6 +252,8 @@ export default function TransitoPage() {
           <p><strong>No hay productos pendientes de confirmar</strong></p>
         </div>
       )}
+
+      <RetirosAlmacen />
     </div>
   );
 }

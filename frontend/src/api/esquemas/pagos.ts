@@ -87,6 +87,14 @@ export interface components {
              */
             incluir_semana_actual?: boolean;
         };
+        /** PlazoPedido */
+        PlazoPedido: {
+            /**
+             * Motivo
+             * @enum {string}
+             */
+            motivo: "transferencia" | "culqi";
+        };
         /** ProcesarPago */
         ProcesarPago: {
             /**

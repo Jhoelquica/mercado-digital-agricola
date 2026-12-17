@@ -54,6 +54,58 @@ export interface ProductoMio extends ProductoBase {
   imagen_principal: string | null;
   registro_produccion_id: string | null;
   descripcion: string | null;
+  // Lo cosechado y lo que puso a la venta al publicar (null en los productos de antes del 2026-12-17: salieron con toda
+  // su cosecha). Lo demás lo vende por su cuenta.
+  cantidad_cosechada?: number | null;
+  cantidad_publicada?: number | null;
+  fuera?: ResumenFuera | null;
+}
+
+// ---- Fuera de ChakraShop: ventas por su cuenta y retiros del almacén (productos/main.py, decisiones del 2026-12-12) ----
+export interface ResumenFuera {
+  quedo_fuera: number;          // de la cosecha, lo que no puso a la venta aquí
+  retirado: number;             // lo que sacó del almacén (retiros entregados)
+  vendido: number;              // lo registrado como vendido fuera (sin las anuladas)
+  disponible: number;           // lo que le queda fuera para vender
+  ventas: number;
+  ingreso: number;              // soles, solo de las ventas con precio
+  cantidad_con_precio: number;
+  precio_promedio: number | null;
+  retiro_pendiente: { id: string; cantidad: number; fecha_solicitud: string | null } | null;
+}
+
+export interface VentaFuera {
+  id: string;
+  producto_id: string;
+  cantidad: number;
+  precio_unitario: number | null;
+  fecha_venta: string;
+  fecha_registro: string;
+  anulada: boolean;
+}
+
+export type EstadoRetiro = 'pendiente' | 'entregado' | 'cancelado';
+
+export interface RetiroAlmacen {
+  id: string;
+  producto_id: string;
+  cantidad: number;
+  estado: EstadoRetiro;
+  fecha_solicitud: string;
+  fecha_resolucion: string | null;
+  resuelto_por_rol: string | null;
+  nota: string | null;
+  // Solo en las respuestas que traen el producto (la lista del admin y las acciones).
+  producto_nombre?: string;
+  productor_nombre?: string;
+  unidad_medida?: string | null;
+  stock?: number | null;
+}
+
+export interface FueraDeProducto {
+  resumen: ResumenFuera;
+  ventas: VentaFuera[];
+  retiros: RetiroAlmacen[];
 }
 
 export interface ProductoDetalle extends ProductoBase {
@@ -164,4 +216,18 @@ export const productos = {
   },
   registrarBusqueda: (termino: string) => request<{ registrado: boolean }>('productos', '/productos/busquedas/registrar', { method: 'POST', body: { termino } satisfies Esquemas['BusquedaRegistrar'] }),
   busquedasPopulares: () => request<{ termino: string; total: number }[]>('productos', '/productos/busquedas/populares'),
+  // El agricultor: lo que tiene fuera de ChakraShop de un producto, sus ventas por su cuenta y sus retiros del almacén.
+  fuera: {
+    detalle: (id: string) => request<FueraDeProducto>('productos', `/productos/${id}/fuera`, { auth: true }),
+    registrarVenta: (id: string, datos: Esquemas['VentaFueraCrear']) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/${id}/ventas-fuera`, { method: 'POST', body: datos, auth: true }),
+    anularVenta: (ventaId: string) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/ventas-fuera/${ventaId}/anular`, { method: 'POST', auth: true }),
+    pedirRetiro: (id: string, cantidad: number) => request<RetiroAlmacen>('productos', `/productos/${id}/retiros`, { method: 'POST', body: { cantidad } satisfies Esquemas['RetiroCrear'], auth: true }),
+    // El agricultor cancela el suyo sin motivo; el admin, con motivo (lo ve el agricultor).
+    cancelarRetiro: (retiroId: string, nota?: string) => request<RetiroAlmacen>('productos', `/productos/retiros/${retiroId}/cancelar`, { method: 'POST', body: nota ? ({ nota } satisfies Esquemas['RetiroResolver']) : undefined, auth: true }),
+  },
+  // El admin: los retiros del almacén (pendientes, del más antiguo al más nuevo) y la entrega al agricultor.
+  retiros: {
+    listar: (estado: EstadoRetiro | 'todos' = 'pendiente') => request<RetiroAlmacen[]>('productos', `/productos/retiros?estado=${estado}`, { auth: true }),
+    entregar: (retiroId: string, nota?: string) => request<RetiroAlmacen>('productos', `/productos/retiros/${retiroId}/entregar`, { method: 'POST', body: nota ? ({ nota } satisfies Esquemas['RetiroResolver']) : undefined, auth: true }),
+  },
 };

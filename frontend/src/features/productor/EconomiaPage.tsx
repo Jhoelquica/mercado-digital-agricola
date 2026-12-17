@@ -1,16 +1,108 @@
 // ============ GESTIÓN ECONÓMICA (pestaña del panel del productor) ============
-// Arriba, "Mis ventas" (GET /ventas/mias, con el filtro de 6 o 12 meses); abajo, los costos y la ganancia de sus cosechas,
-// calculados con lo que anotó al sembrar y cosechar (las mismas siembras que ya cargó el panel).
+// Arriba, "Mis ventas" (GET /ventas/mias, con el filtro de 6 o 12 meses); después, lo que ganó de verdad con cada cosecha
+// (ChakraShop + lo vendido por su cuenta − costos); abajo, los costos y la ganancia estimada de sus cosechas, calculados
+// con lo que anotó al sembrar y cosechar (las mismas siembras que ya cargó el panel).
 import { useQuery } from '@tanstack/react-query';
 import { useRef, useState, type ReactNode } from 'react';
+import { pagos } from '../../api/pagos';
 import type { RegistroProduccion } from '../../api/productores';
-import { ventas } from '../../api/ventas';
+import type { ProductoMio } from '../../api/productos';
+import type { Recojo } from '../../api/recojos';
+import { ventas, type VentaDeProducto } from '../../api/ventas';
 import { useGrafico } from '../../components/Grafico';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
 import { VentasProductor } from '../ventas/ventas';
-import { badgeDeEstado, calcularResumenEconomico, useRegistros } from './comun';
+import { badgeDeEstado, calcularResumenEconomico, useMisProductos, useRegistros } from './comun';
+import { cantidadCon } from './productos/FueraDeChakraShop';
+import { useRecojos } from './productos/LlegadasAlmacen';
+
+// /ventas/mias acepta hasta 24 meses: lo vendido en ChakraShop antes de eso no entra en la ganancia real.
+const MESES_GANANCIA_REAL = 24;
+const NOMBRE_ESTADO_PRODUCTO: Record<string, string> = { borrador: 'Borrador', en_transito: 'En camino al almacén', disponible: 'A la venta' };
+
+interface FilaGanancia {
+  p: ProductoMio;
+  bruto: number;      // lo pagado por sus compradores en ChakraShop
+  neto: number;       // lo que le toca después de la comisión
+  fuera: number;      // soles de lo vendido por su cuenta (solo con precio)
+  costo: number;      // lo anotado al sembrar + el recojo, si lo pidió
+  recojo: number;
+  ganancia: number;
+}
+
+function filasDeGanancia(lista: ProductoMio[], registros: RegistroProduccion[], vendidos: VentaDeProducto[], recojos: Recojo[], comision: number): FilaGanancia[] {
+  return lista
+    .filter((p) => p.registro_produccion_id)
+    .map((p) => {
+      const registro = registros.find((r) => String(r.id) === String(p.registro_produccion_id));
+      const bruto = vendidos.filter((v) => String(v.producto_id) === String(p.id)).reduce((s, v) => s + (Number(v.soles) || 0), 0);
+      const neto = Math.round(bruto * (1 - comision) * 100) / 100;
+      // El recojo se le descuenta cuando su cosecha se pesa en el almacén (pagos: crear_liquidacion_recojo).
+      const recojo = recojos.filter((r) => String(r.producto_id) === String(p.id) && r.estado === 'completado').reduce((s, r) => s + (Number(r.costo) || 0), 0);
+      const costo = (Number(registro?.costo_total) || 0) + recojo;
+      const fuera = Number(p.fuera?.ingreso ?? 0);
+      return { p, bruto, neto, fuera, costo, recojo, ganancia: Math.round((neto + fuera - costo) * 100) / 100 };
+    })
+    .sort((a, b) => String(b.p.fecha_creacion ?? '').localeCompare(String(a.p.fecha_creacion ?? '')));
+}
+
+// Lo que ganó de verdad con cada cosecha: lo que le toca de lo vendido en ChakraShop (ya sin la comisión), más lo que
+// vendió por su cuenta, menos lo que gastó. A diferencia de la ganancia estimada de más abajo, no supone ningún precio.
+function GananciaReal() {
+  const misProductos = useMisProductos();
+  const registros = useRegistros();
+  const recojos = useRecojos();
+  const vendidos = useQuery({ queryKey: ['productor', 'ventas', MESES_GANANCIA_REAL], queryFn: () => ventas.mias(MESES_GANANCIA_REAL) });
+  const condiciones = useQuery({ queryKey: ['condiciones-pago'], queryFn: pagos.condiciones, staleTime: Infinity, retry: false });
+  if (misProductos.isLoading || registros.isLoading || recojos.isLoading || vendidos.isLoading || condiciones.isLoading) return <SkeletonFilas cantidad={2} />;
+  if (vendidos.isError || misProductos.isError) return <p className="muted">No se pudo calcular: {((vendidos.error ?? misProductos.error) as Error)?.message || 'inténtalo de nuevo más tarde'}.</p>;
+  const comision = (condiciones.data?.comision_plataforma_porcentaje ?? 10) / 100;
+  const filas = filasDeGanancia(misProductos.data ?? [], registros.data ?? [], vendidos.data?.productos ?? [], recojos.data ?? [], comision);
+  if (!filas.length) return <p className="muted">Cuando completes una cosecha, aquí verás cuánto ganaste con ella: en ChakraShop y por tu cuenta.</p>;
+  const suma = (campo: 'neto' | 'fuera' | 'costo' | 'ganancia') => filas.reduce((s, f) => s + f[campo], 0);
+  const signo = (v: number) => (v >= 0 ? 'ganancia-positiva' : 'ganancia-negativa');
+  return (
+    <>
+      <div className="tabla-wrap">
+        <table className="tabla-simple tabla-numerica tabla-ganancia-real">
+          <caption className="sr-only">Ganancia real de cada cosecha, en soles</caption>
+          <thead><tr><th scope="col">Cosecha</th><th scope="col" className="num">En ChakraShop</th><th scope="col" className="num">Por tu cuenta</th><th scope="col" className="num">Costos</th><th scope="col" className="num">Ganancia real</th></tr></thead>
+          <tbody>
+            {filas.map((f) => {
+              const unidad = f.p.unidad_medida || 'kg';
+              const vendidoFuera = Number(f.p.fuera?.vendido ?? 0);
+              const sinPrecio = Math.max(0, vendidoFuera - Number(f.p.fuera?.cantidad_con_precio ?? 0));
+              return (
+                <tr key={f.p.id}>
+                  <th scope="row">
+                    <span className="celda-titulo">{f.p.nombre}</span>
+                    <span className="celda-sub">{f.p.cantidad_cosechada != null ? `${cantidadCon(Number(f.p.cantidad_cosechada), unidad)} cosechados · ` : ''}{NOMBRE_ESTADO_PRODUCTO[f.p.estado] ?? f.p.estado}</span>
+                  </th>
+                  <td className="num">{formatearMoneda(f.neto)}<span className="celda-sub">{f.bruto > 0 ? `de ${formatearMoneda(f.bruto)} vendidos` : 'aún sin ventas'}</span></td>
+                  <td className="num">{vendidoFuera > 0 ? formatearMoneda(f.fuera) : '—'}<span className="celda-sub">{vendidoFuera > 0 ? `${cantidadCon(vendidoFuera, unidad)}${sinPrecio > 0 ? ` (${cantidadCon(sinPrecio, unidad)} sin precio)` : ''}` : 'nada anotado'}</span></td>
+                  <td className="num">{formatearMoneda(f.costo)}{f.recojo > 0 && <span className="celda-sub">con {formatearMoneda(f.recojo)} de recojo</span>}</td>
+                  <td className="num"><strong className={signo(f.ganancia)}>{formatearMoneda(f.ganancia)}</strong></td>
+                </tr>
+              );
+            })}
+          </tbody>
+          {filas.length > 1 && (
+            <tfoot>
+              <tr><th scope="row">Total</th><td className="num">{formatearMoneda(suma('neto'))}</td><td className="num">{formatearMoneda(suma('fuera'))}</td><td className="num">{formatearMoneda(suma('costo'))}</td><td className="num"><strong className={signo(suma('ganancia'))}>{formatearMoneda(suma('ganancia'))}</strong></td></tr>
+            </tfoot>
+          )}
+        </table>
+      </div>
+      <p className="ganancia-real-nota">
+        <strong>En ChakraShop</strong>: lo que te toca de tus pedidos pagados de los últimos {MESES_GANANCIA_REAL} meses, ya sin la comisión del {Math.round(comision * 100)} %.{' '}
+        <strong>Por tu cuenta</strong>: solo las ventas en las que pusiste precio (se anotan en <em>Mis productos → Venta fuera</em>).{' '}
+        <strong>Costos</strong>: lo que anotaste al sembrar, más el recojo de tu cosecha si lo pediste.
+      </p>
+    </>
+  );
+}
 
 // Semillas, insumos, mano de obra. El beige va más oscuro que el fondo de la tarjeta para que la porción se distinga.
 const COLORES_COSTOS = ['#2D3B2A', '#82907A', '#CDBF9F'];
@@ -162,6 +254,12 @@ export default function EconomiaPage() {
   return (
     <div className="productor-tab-panel active" data-tab-panel="economia">
       <MisVentas />
+
+      <div className="section-header inner economia-estimada-titulo">
+        <h3><i className="ti ti-pig-money" /> Lo que ganaste de verdad con cada cosecha</h3>
+      </div>
+      <p className="muted ventas-intro">Lo vendido en ChakraShop y lo que vendiste por tu cuenta, menos lo que gastaste.</p>
+      <div className="card-panel" id="productor-ganancia-real"><GananciaReal /></div>
 
       <div className="section-header inner economia-estimada-titulo">
         <h3><i className="ti ti-calculator" /> <Texto clave="seccion.costos">Costos y ganancia de tus cosechas</Texto></h3>
