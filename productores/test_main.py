@@ -575,6 +575,8 @@ def test_completar_envia_el_payload_correcto_a_productos(monkeypatch):
     assert capturado["productor_nombre"].startswith("Productor ")
     assert capturado["nombre"] == "papa" and capturado["unidad_medida"] == "kg"
     assert capturado["stock"] == 46  # se redondea, no se trunca
+    # Lo cosechado viaja aparte: el agricultor elige en el borrador cuánto pone a la venta (venta fuera de ChakraShop).
+    assert capturado["cantidad_cosechada"] == 46
     assert capturado["equivalencia_kg"] is None  # cosecha en "kg" — no hace falta factor
 
 

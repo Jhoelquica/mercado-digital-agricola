@@ -1,5 +1,5 @@
 """Migraciones propias de Productos: separar_fecha_de_creacion, que separa la fecha de creación de la de publicación
-en los productos de antes.
+en los productos de antes, y completar_cantidad_cosechada, que copia lo cosechado en los borradores de antes.
 
 La de las columnas nuevas de una tabla que ya existe es común: agregar_columnas_faltantes, en comun/migraciones.py.
 """
@@ -33,3 +33,23 @@ def separar_fecha_de_creacion(engine):
         logger.warning("Migración de fechas: %s con fecha_creacion copiada, %s borradores sin fecha_publicacion",
                        creadas, borradores)
     return {"fecha_creacion": creadas, "borradores": borradores}
+
+
+def completar_cantidad_cosechada(engine):
+    """2026-12-17 (venta fuera de ChakraShop): el borrador guarda cuánto se cosechó (cantidad_cosechada) para que el
+    agricultor elija cuánto pone a la venta. Los borradores de antes no la tienen, pero su stock nunca se pudo cambiar:
+    es lo cosechado, y se copia. Los ya publicados quedan nulos a propósito: salieron con toda su cosecha.
+    Idempotente (solo toca lo que falta): corre en cada arranque y con varias réplicas a la vez. Devuelve cuántas filas
+    cambió; nunca lanza."""
+    try:
+        with engine.begin() as conexion:
+            completados = conexion.execute(text(
+                "UPDATE productos SET cantidad_cosechada = stock "
+                "WHERE estado = 'borrador' AND cantidad_cosechada IS NULL AND registro_produccion_id IS NOT NULL "
+                "AND stock IS NOT NULL")).rowcount
+    except Exception:
+        logger.exception("No se pudo completar cantidad_cosechada en los borradores de antes")
+        return None
+    if completados:
+        logger.warning("Migración de la venta fuera: %s borradores con cantidad_cosechada copiada de su stock", completados)
+    return completados

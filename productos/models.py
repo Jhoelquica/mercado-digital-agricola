@@ -3,7 +3,7 @@ from datetime import datetime
 from sqlalchemy import Column, String, Numeric, Integer, DateTime
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
-from sqlalchemy import Column, String, Numeric, Integer, DateTime, ForeignKey, UniqueConstraint, event
+from sqlalchemy import Column, String, Numeric, Integer, DateTime, ForeignKey, UniqueConstraint, Index, event, text
 from sqlalchemy.orm import relationship
 
 class Producto(Base):
@@ -58,6 +58,15 @@ class Producto(Base):
     # crear_producto_desde_cosecha) para que Pedidos pueda calcular un peso real (ver
     # crear_pedido en pedidos/main.py) sin tener que ir a buscarlo a otro servicio.
     equivalencia_kg = Column(Numeric(10, 4), nullable=True)
+    # Venta fuera de ChakraShop (decisión del 2026-12-12): el agricultor elige en el borrador cuánto de su cosecha pone
+    # a la venta aquí, y el resto lo vende por su cuenta. Las dos en unidad_medida y enteras, como el stock.
+    # - cantidad_cosechada: lo cosechado, copiado de la cosecha al crear el borrador (en los borradores de antes, su
+    #   stock: ver migraciones.completar_cantidad_cosechada). Nula en los productos publicados antes de este cambio:
+    #   esos salieron a la venta con toda su cosecha, así que no les quedó nada fuera.
+    # - cantidad_publicada: el stock al publicar, lo que se puso en ChakraShop. Nula mientras es borrador (ahí vale el
+    #   stock) y en los publicados antes de este cambio.
+    cantidad_cosechada = Column(Integer, nullable=True)
+    cantidad_publicada = Column(Integer, nullable=True)
 
 @event.listens_for(Producto, "before_insert")
 def _fecha_de_publicacion_al_insertar_a_la_venta(_mapper, _conexion, producto):
@@ -142,6 +151,52 @@ class UnidadAlternativa(Base):
     factor_a_base = Column(Numeric(10, 4), nullable=False)
 
     producto = relationship("Producto", backref="unidades_alternativas")
+
+class VentaFuera(Base):
+    """Lo que el agricultor vendió por su cuenta, fuera de ChakraShop, de lo que le quedó de una cosecha (lo que no puso
+    a la venta aquí o lo que retiró del almacén). Sirve para sus cuentas (la ganancia real de la cosecha) y, con su
+    precio, de referencia para productos parecidos. No toca el stock: lo vendido fuera nunca estuvo a la venta aquí.
+    El agricultor no la borra: la anula (anulada_en), igual que una siembra."""
+    __tablename__ = "ventas_fuera"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False, index=True)
+    # Copia de Producto.productor_id (otra base, sin FK): para filtrar las del agricultor sin unir con productos.
+    productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    # En unidad_medida del producto. Admite decimales (medio saco), a diferencia del stock.
+    cantidad = Column(Numeric(10, 2), nullable=False)
+    # Soles por unidad_medida. Opcional: sin precio, solo cuenta la cantidad.
+    precio_unitario = Column(Numeric(10, 2), nullable=True)
+    fecha_venta = Column(DateTime, nullable=False)  # el día que vendió (lo dice el agricultor)
+    fecha_registro = Column(DateTime, default=datetime.utcnow, nullable=False)
+    anulada_en = Column(DateTime, nullable=True)
+
+
+class RetiroAlmacen(Base):
+    """El agricultor saca del almacén parte de su producto para venderlo por su cuenta. Al pedirlo, esa cantidad sale
+    del stock (nadie más puede comprarla); el admin confirma cuando se la entrega en el almacén. Mientras está
+    pendiente, el agricultor o el admin pueden cancelarlo y la cantidad vuelve al stock.
+    estado: pendiente -> entregado | cancelado."""
+    __tablename__ = "retiros_almacen"
+    __table_args__ = (
+        # Un solo retiro pendiente por producto: la base lo impide aunque dos pedidos lleguen a la vez.
+        Index("uq_retiro_pendiente_por_producto", "producto_id", unique=True,
+              postgresql_where=text("estado = 'pendiente'")),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False, index=True)
+    productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    cantidad = Column(Integer, nullable=False)  # en unidad_medida, entera como el stock del que sale
+    estado = Column(String, nullable=False, default="pendiente")
+    fecha_solicitud = Column(DateTime, default=datetime.utcnow, nullable=False)
+    fecha_resolucion = Column(DateTime, nullable=True)
+    # Quién lo cerró: "admin" (entregado o cancelado) o "productor" (cancelado), y el usuario (sub del token).
+    resuelto_por_rol = Column(String, nullable=True)
+    resuelto_por = Column(String, nullable=True)
+    # Lo que anotó el admin al entregarlo, o por qué se canceló.
+    nota = Column(String, nullable=True)
+
 
 class BusquedaLog(Base):
     __tablename__ = "busqueda_logs"

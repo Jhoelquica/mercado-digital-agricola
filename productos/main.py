@@ -11,7 +11,7 @@ import sys
 import unicodedata
 import uuid
 import httpx
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field, field_validator
@@ -25,10 +25,10 @@ from comun.auth import secreto_de_servicio_valido
 from fastapi.security import HTTPAuthorizationCredentials
 from comun.database import Base, engine, SessionLocal, get_db
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import separar_fecha_de_creacion
+from migraciones import completar_cantidad_cosechada, separar_fecha_de_creacion
 import models
-from sqlalchemy import func
-from fastapi import FastAPI, Depends, HTTPException, Header
+from sqlalchemy import case, func
+from fastapi import FastAPI, Depends, HTTPException, Header, Query
 
 from fastapi import UploadFile, File
 from minio_client import subir_imagen, asegurar_bucket_publico
@@ -43,6 +43,7 @@ Base.metadata.create_all(bind=engine)
 # create_all() no agrega columnas a una tabla que ya existe (p. ej. productos.descripcion).
 agregar_columnas_faltantes(engine, Base)
 separar_fecha_de_creacion(engine)
+completar_cantidad_cosechada(engine)
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 
@@ -184,6 +185,9 @@ class ProductoCrearDesdeCosecha(BaseModel):
     nombre: str
     unidad_medida: str = "kg"
     stock: int
+    # Lo cosechado, en la misma unidad y entero como el stock (2026-12-17). Sin él, es el stock: el borrador nace con
+    # toda la cosecha a la venta y el agricultor elige después cuánto pone en ChakraShop.
+    cantidad_cosechada: int | None = None
     registro_produccion_id: str
     # Mismo campo y mismo criterio de obligatoriedad que RegistroProduccion.equivalencia_kg en
     # Productores (obligatorio solo si unidad_medida != "kg", validado abajo) — Productores ya lo
@@ -210,6 +214,9 @@ class ProductoActualizar(BaseModel):
     precio: float | None = None
     # None = no tocar; "" = borrarla.
     descripcion: str | None = None
+    # Cuánto de la cosecha se pone a la venta en ChakraShop (el stock del borrador); el resto lo vende por su cuenta.
+    # None = no tocar. El tope (lo cosechado menos lo ya vendido fuera) lo comprueba el endpoint.
+    stock: int | None = None
 
     @field_validator("descripcion")
     @classmethod
@@ -254,6 +261,56 @@ class DescontarStock(BaseModel):
 
 class ReponerStock(BaseModel):
     cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
+
+
+# ---- Venta fuera de ChakraShop y retiros del almacén (decisiones del 2026-12-12) ----
+VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS = 366   # una venta fuera de hace más de un año no se registra
+NOTA_RETIRO_MAXIMO = 300
+HORAS_PERU = timedelta(hours=-5)           # Perú no cambia de hora: UTC-5 todo el año
+
+
+class VentaFueraCrear(BaseModel):
+    """Una venta fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué día."""
+    cantidad: float
+    # Soles por unidad del producto. Sin precio, la venta solo cuenta la cantidad.
+    precio_unitario: float | None = None
+    # El día de la venta; sin él, hoy (en Perú).
+    fecha_venta: date | None = None
+
+    @field_validator("cantidad")
+    @classmethod
+    def _cantidad_valida(cls, valor):
+        if valor is None or not math.isfinite(valor) or round(valor, 2) <= 0:
+            raise ValueError("La cantidad debe ser mayor a 0")
+        if valor > CANTIDAD_MAXIMA_LINEA:
+            raise ValueError(f"La cantidad no puede superar {CANTIDAD_MAXIMA_LINEA}")
+        return round(valor, 2)
+
+    @field_validator("precio_unitario")
+    @classmethod
+    def _precio_valido(cls, valor):
+        if valor is None:
+            return None
+        if not math.isfinite(valor) or round(valor, 2) <= 0:
+            raise ValueError("El precio debe ser mayor a 0 (o déjalo vacío)")
+        if valor > PRECIO_MAXIMO:
+            raise ValueError(f"El precio no puede superar {PRECIO_MAXIMO}")
+        return round(valor, 2)
+
+
+class RetiroCrear(BaseModel):
+    # Entera, como el stock del que sale.
+    cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
+
+
+class RetiroResolver(BaseModel):
+    """Lo que anota quien cierra el retiro: el admin al entregarlo (opcional) o por qué se cancela."""
+    nota: str | None = None
+
+    @field_validator("nota")
+    @classmethod
+    def _nota_acotada(cls, valor):
+        return _texto_acotado(valor, NOTA_RETIRO_MAXIMO) or None
 
 
 OBSERVACIONES_LLEGADA_MAXIMO = 300
@@ -754,6 +811,7 @@ def listar_mis_productos(
         pid = str(img.producto_id)
         if pid not in primera_imagen_por_producto:
             primera_imagen_por_producto[pid] = img.url
+    fuera = resumenes_fuera(db, productos)
 
     return [
         {
@@ -773,9 +831,361 @@ def listar_mis_productos(
             "registro_produccion_id": p.registro_produccion_id,
             "descripcion": p.descripcion,
             "unidades_permitidas": unidades_permitidas_de(p),
+            "cantidad_cosechada": p.cantidad_cosechada,
+            "cantidad_publicada": p.cantidad_publicada,
+            "fuera": fuera.get(str(p.id)),
         }
         for p in productos
     ]
+
+# ============ VENTA FUERA DE CHAKRASHOP Y RETIROS DEL ALMACÉN (decisiones del 2026-12-12) ============
+# Lo que le queda "fuera" de una cosecha al agricultor: lo que no puso a la venta aquí, más lo que retiró del almacén,
+# menos lo que ya registró como vendido por su cuenta. Las rutas van antes de GET /productos/{producto_id}: si no,
+# "/productos/retiros" la tomaría esa ruta como un id.
+
+def _quedo_fuera_de_la_cosecha(producto) -> int:
+    """Lo que el agricultor no puso a la venta en ChakraShop. En un borrador, lo cosechado menos su stock (lo que piensa
+    poner); ya publicado, lo cosechado menos lo que puso. 0 si no se sabe lo cosechado (productos de antes)."""
+    if producto.cantidad_cosechada is None:
+        return 0
+    puesta = producto.stock if producto.estado == "borrador" else producto.cantidad_publicada
+    if puesta is None:
+        return 0
+    return max(0, producto.cantidad_cosechada - puesta)
+
+
+def resumenes_fuera(db: Session, productos) -> dict:
+    """{producto_id: resumen} de lo que cada producto tiene fuera de ChakraShop, con tres consultas para todos juntos."""
+    ids = [p.id for p in productos]
+    if not ids:
+        return {}
+    cantidad_con_precio = case((models.VentaFuera.precio_unitario.isnot(None), models.VentaFuera.cantidad), else_=0)
+    ventas = {
+        str(producto_id): (float(cantidad), float(soles), float(con_precio), cuantas)
+        for producto_id, cantidad, soles, con_precio, cuantas in db.query(
+            models.VentaFuera.producto_id,
+            func.coalesce(func.sum(models.VentaFuera.cantidad), 0),
+            # cantidad * NULL es NULL y SUM lo salta: solo suman las ventas con precio.
+            func.coalesce(func.sum(models.VentaFuera.cantidad * models.VentaFuera.precio_unitario), 0),
+            func.coalesce(func.sum(cantidad_con_precio), 0),
+            func.count(models.VentaFuera.id),
+        ).filter(models.VentaFuera.producto_id.in_(ids), models.VentaFuera.anulada_en.is_(None))
+        .group_by(models.VentaFuera.producto_id).all()
+    }
+    retirados = {
+        str(producto_id): int(total)
+        for producto_id, total in db.query(models.RetiroAlmacen.producto_id, func.sum(models.RetiroAlmacen.cantidad))
+        .filter(models.RetiroAlmacen.producto_id.in_(ids), models.RetiroAlmacen.estado == "entregado")
+        .group_by(models.RetiroAlmacen.producto_id).all()
+    }
+    pendientes = {
+        str(r.producto_id): r for r in db.query(models.RetiroAlmacen).filter(
+            models.RetiroAlmacen.producto_id.in_(ids), models.RetiroAlmacen.estado == "pendiente").all()
+    }
+    resultado = {}
+    for p in productos:
+        clave = str(p.id)
+        vendido, soles, con_precio, cuantas = ventas.get(clave, (0.0, 0.0, 0.0, 0))
+        quedo = _quedo_fuera_de_la_cosecha(p)
+        retirado = retirados.get(clave, 0)
+        pendiente = pendientes.get(clave)
+        resultado[clave] = {
+            "quedo_fuera": quedo,          # de la cosecha, lo que no puso a la venta aquí
+            "retirado": retirado,          # lo que sacó del almacén (retiros entregados)
+            "vendido": round(vendido, 2),  # lo registrado como vendido fuera (sin las anuladas)
+            "disponible": round(max(0.0, quedo + retirado - vendido), 2),
+            "ventas": cuantas,
+            "ingreso": round(soles, 2),    # solo de las ventas con precio
+            "cantidad_con_precio": round(con_precio, 2),
+            "precio_promedio": round(soles / con_precio, 2) if con_precio else None,
+            "retiro_pendiente": {"id": str(pendiente.id), "cantidad": pendiente.cantidad,
+                                 "fecha_solicitud": pendiente.fecha_solicitud} if pendiente else None,
+        }
+    return resultado
+
+
+def _numero_legible(valor) -> str:
+    """12.0 -> "12", 12.5 -> "12.5": para los mensajes."""
+    return f"{float(valor):g}"
+
+
+def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
+    """Cuánto de la cosecha pone el agricultor a la venta en ChakraShop: al menos 1 y, como mucho, lo cosechado menos lo
+    que ya registró como vendido fuera (eso ya no lo tiene)."""
+    unidad = producto.unidad_medida or "kg"
+    if producto.cantidad_cosechada is None:
+        raise HTTPException(status_code=422, detail="Este borrador no guarda cuánto se cosechó: no se puede cambiar la cantidad.")
+    if stock < 1:
+        raise HTTPException(status_code=422, detail=f"Pon a la venta al menos 1 {unidad}.")
+    vendido = resumenes_fuera(db, [producto])[str(producto.id)]["vendido"]
+    maximo = math.floor(producto.cantidad_cosechada - vendido)
+    if stock > maximo:
+        if vendido:
+            detalle = (f"Como mucho puedes poner {max(maximo, 0)} {unidad}: cosechaste {producto.cantidad_cosechada} "
+                       f"y ya registraste {_numero_legible(vendido)} como vendidos fuera.")
+        else:
+            detalle = f"Como mucho puedes poner {maximo} {unidad}: es lo que cosechaste."
+        raise HTTPException(status_code=422, detail=detalle)
+    return stock
+
+
+def _productor_id_del_token(credenciales: HTTPAuthorizationCredentials) -> str:
+    """El id del perfil de productor del token. Se resuelve ANTES de bloquear filas: es una llamada a Productores."""
+    resp = productor_del_token(credenciales.credentials)
+    if resp.status_code != 200:
+        raise HTTPException(status_code=404, detail="Debes tener un perfil de productor")
+    return str(resp.json()["id"])
+
+
+def _producto_del_productor(db: Session, producto_id, productor_id: str, bloquear: bool = False):
+    consulta = db.query(models.Producto).filter(models.Producto.id == producto_id)
+    if bloquear:
+        consulta = consulta.with_for_update()
+    producto = consulta.first()
+    if not producto:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+    if str(producto.productor_id) != productor_id:
+        raise HTTPException(status_code=403, detail="Este producto no es tuyo")
+    return producto
+
+
+def _fecha_de_venta_valida(fecha: date | None) -> datetime:
+    """El día de la venta fuera: hoy si no se dice; nunca en el futuro (un día de margen por la hora del celular) ni de
+    hace más de un año."""
+    hoy = (datetime.utcnow() + HORAS_PERU).date()
+    fecha = fecha or hoy
+    if fecha > hoy + timedelta(days=1):
+        raise HTTPException(status_code=422, detail="La fecha de la venta no puede estar en el futuro.")
+    if fecha < hoy - timedelta(days=VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS):
+        raise HTTPException(status_code=422, detail="Esa venta es de hace más de un año: no se puede registrar.")
+    return datetime(fecha.year, fecha.month, fecha.day)
+
+
+def _venta_fuera_salida(venta) -> dict:
+    return {
+        "id": str(venta.id),
+        "producto_id": str(venta.producto_id),
+        "cantidad": float(venta.cantidad),
+        "precio_unitario": float(venta.precio_unitario) if venta.precio_unitario is not None else None,
+        "fecha_venta": venta.fecha_venta,
+        "fecha_registro": venta.fecha_registro,
+        "anulada": venta.anulada_en is not None,
+    }
+
+
+def _retiro_salida(retiro, producto=None) -> dict:
+    salida = {
+        "id": str(retiro.id),
+        "producto_id": str(retiro.producto_id),
+        "cantidad": retiro.cantidad,
+        "estado": retiro.estado,
+        "fecha_solicitud": retiro.fecha_solicitud,
+        "fecha_resolucion": retiro.fecha_resolucion,
+        "resuelto_por_rol": retiro.resuelto_por_rol,
+        "nota": retiro.nota,
+    }
+    if producto is not None:
+        salida.update({"producto_nombre": producto.nombre, "productor_nombre": producto.productor_nombre,
+                       "unidad_medida": producto.unidad_medida, "stock": producto.stock})
+    return salida
+
+
+@app.get("/productos/retiros")
+def listar_retiros(
+        estado: str = Query("pendiente"),
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("admin")),
+):
+    """El admin: los retiros del almacén. Los pendientes, del más antiguo al más nuevo (el orden en que se atienden);
+    los demás (entregado, cancelado o todos), los 100 últimos."""
+    if estado not in ("pendiente", "entregado", "cancelado", "todos"):
+        raise HTTPException(status_code=422, detail="Estado no válido: pendiente, entregado, cancelado o todos")
+    consulta = db.query(models.RetiroAlmacen, models.Producto).join(
+        models.Producto, models.Producto.id == models.RetiroAlmacen.producto_id)
+    if estado != "todos":
+        consulta = consulta.filter(models.RetiroAlmacen.estado == estado)
+    if estado == "pendiente":
+        consulta = consulta.order_by(models.RetiroAlmacen.fecha_solicitud.asc())
+    else:
+        consulta = consulta.order_by(models.RetiroAlmacen.fecha_solicitud.desc()).limit(100)
+    return [_retiro_salida(r, p) for r, p in consulta.all()]
+
+
+@app.get("/productos/{producto_id}/fuera")
+def fuera_de_un_producto(
+        producto_id: uuid.UUID,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """El agricultor: lo que tiene fuera de ChakraShop de este producto, sus ventas fuera (también las anuladas) y sus
+    retiros del almacén, de lo más nuevo a lo más viejo."""
+    productor_id = _productor_id_del_token(credenciales)
+    producto = _producto_del_productor(db, producto_id, productor_id)
+    ventas = db.query(models.VentaFuera).filter(models.VentaFuera.producto_id == producto.id).order_by(
+        models.VentaFuera.fecha_venta.desc(), models.VentaFuera.fecha_registro.desc()).all()
+    retiros = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.producto_id == producto.id).order_by(
+        models.RetiroAlmacen.fecha_solicitud.desc()).all()
+    return {
+        "resumen": resumenes_fuera(db, [producto])[str(producto.id)],
+        "ventas": [_venta_fuera_salida(v) for v in ventas],
+        "retiros": [_retiro_salida(r) for r in retiros],
+    }
+
+
+@app.post("/productos/{producto_id}/ventas-fuera")
+def registrar_venta_fuera(
+        producto_id: uuid.UUID,
+        datos: VentaFueraCrear,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """El agricultor registra una venta hecha por su cuenta, de lo que le queda fuera de ChakraShop. No toca el stock.
+    La fila del producto se bloquea: dos registros a la vez no pueden vender dos veces lo mismo."""
+    productor_id = _productor_id_del_token(credenciales)
+    fecha = _fecha_de_venta_valida(datos.fecha_venta)
+    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
+    disponible = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
+    unidad = producto.unidad_medida or "kg"
+    if datos.cantidad > disponible:
+        if disponible <= 0:
+            detalle = ("No te queda nada de esta cosecha fuera de ChakraShop. Lo que está a la venta aquí no se registra "
+                       "como venta fuera: si quieres venderlo por tu cuenta, retíralo primero del almacén.")
+        else:
+            detalle = f"Solo te quedan {_numero_legible(disponible)} {unidad} fuera de ChakraShop."
+        raise HTTPException(status_code=422, detail=detalle)
+    venta = models.VentaFuera(producto_id=producto.id, productor_id=producto.productor_id, cantidad=datos.cantidad,
+                              precio_unitario=datos.precio_unitario, fecha_venta=fecha)
+    db.add(venta)
+    db.commit()
+    db.refresh(venta)
+    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+
+
+@app.post("/productos/ventas-fuera/{venta_id}/anular")
+def anular_venta_fuera(
+        venta_id: uuid.UUID,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """El agricultor anula una venta fuera mal registrada (no se borra: queda anulada). Lo vendido vuelve a lo que tiene
+    fuera."""
+    productor_id = _productor_id_del_token(credenciales)
+    venta = db.query(models.VentaFuera).filter(models.VentaFuera.id == venta_id).with_for_update().first()
+    if not venta:
+        raise HTTPException(status_code=404, detail="Venta no encontrada")
+    if str(venta.productor_id) != productor_id:
+        raise HTTPException(status_code=403, detail="Esta venta no es tuya")
+    if venta.anulada_en is not None:
+        raise HTTPException(status_code=409, detail="Esta venta ya estaba anulada")
+    venta.anulada_en = datetime.utcnow()
+    db.commit()
+    producto = db.query(models.Producto).filter(models.Producto.id == venta.producto_id).first()
+    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+
+
+@app.post("/productos/{producto_id}/retiros")
+def pedir_retiro(
+        producto_id: uuid.UUID,
+        datos: RetiroCrear,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """El agricultor pide sacar del almacén parte de su producto para venderlo por su cuenta. Esa cantidad sale del stock
+    en el acto (nadie más puede comprarla) y queda pendiente hasta que el admin se la entregue. Uno pendiente a la vez."""
+    productor_id = _productor_id_del_token(credenciales)
+    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
+    unidad = producto.unidad_medida or "kg"
+    ocupado = HTTPException(status_code=409, detail="Ya pediste un retiro de este producto: recógelo en el almacén o "
+                                                    "cancélalo antes de pedir otro.")
+    if producto.estado != "disponible":
+        raise HTTPException(status_code=409, detail="Solo se puede retirar un producto que ya llegó al almacén.")
+    if db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.producto_id == producto.id,
+                                             models.RetiroAlmacen.estado == "pendiente").first():
+        raise ocupado
+    if datos.cantidad > (producto.stock or 0):
+        if not producto.stock:
+            detalle = "No queda nada a la venta en el almacén de este producto."
+        else:
+            detalle = f"En el almacén hay {producto.stock} {unidad} a la venta: retira esa cantidad o menos."
+        raise HTTPException(status_code=422, detail=detalle)
+    producto.stock -= datos.cantidad
+    retiro = models.RetiroAlmacen(producto_id=producto.id, productor_id=producto.productor_id,
+                                  cantidad=datos.cantidad, estado="pendiente")
+    db.add(retiro)
+    try:
+        db.commit()
+    except IntegrityError:  # otro retiro pendiente entró justo antes (índice uq_retiro_pendiente_por_producto)
+        db.rollback()
+        raise ocupado
+    db.refresh(retiro)
+    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
+    return _retiro_salida(retiro, producto)
+
+
+@app.post("/productos/retiros/{retiro_id}/cancelar")
+def cancelar_retiro(
+        retiro_id: uuid.UUID,
+        datos: RetiroResolver | None = None,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(verificar_token),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Cancela un retiro pendiente y la cantidad vuelve al stock. Lo puede cancelar el agricultor dueño (sin motivo) o el
+    admin (con motivo, que ve el agricultor)."""
+    rol = usuario.get("rol")
+    if rol not in ("admin", "productor"):
+        raise HTTPException(status_code=403, detail="No tienes permiso para cancelar retiros")
+    nota = datos.nota if datos else None
+    if rol == "admin" and not nota:
+        raise HTTPException(status_code=422, detail="Escribe por qué se cancela el retiro: el agricultor lo verá.")
+    retiro = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.id == retiro_id).first()
+    if not retiro:
+        raise HTTPException(status_code=404, detail="Retiro no encontrado")
+    if rol == "productor" and str(retiro.productor_id) != _productor_id_del_token(credenciales):
+        raise HTTPException(status_code=403, detail="Este retiro no es tuyo")
+    # Mismo orden de bloqueo que al pedirlo (el producto y después el retiro): dos operaciones cruzadas no se trancan.
+    producto = db.query(models.Producto).filter(models.Producto.id == retiro.producto_id).with_for_update().first()
+    retiro = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.id == retiro_id).with_for_update() \
+        .populate_existing().first()
+    if retiro.estado != "pendiente":
+        raise HTTPException(status_code=409, detail=f"Este retiro ya está {retiro.estado}.")
+    producto.stock = (producto.stock or 0) + retiro.cantidad
+    retiro.estado = "cancelado"
+    retiro.fecha_resolucion = datetime.utcnow()
+    retiro.resuelto_por_rol = rol
+    retiro.resuelto_por = usuario.get("sub")
+    retiro.nota = nota
+    db.commit()
+    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
+    return _retiro_salida(retiro, producto)
+
+
+@app.post("/productos/retiros/{retiro_id}/entregar")
+def entregar_retiro(
+        retiro_id: uuid.UUID,
+        datos: RetiroResolver | None = None,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("admin")),
+):
+    """El admin confirma que le entregó al agricultor lo que pidió retirar. El stock ya había bajado al pedirlo."""
+    retiro = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.id == retiro_id).with_for_update().first()
+    if not retiro:
+        raise HTTPException(status_code=404, detail="Retiro no encontrado")
+    if retiro.estado != "pendiente":
+        raise HTTPException(status_code=409, detail=f"Este retiro ya está {retiro.estado}.")
+    retiro.estado = "entregado"
+    retiro.fecha_resolucion = datetime.utcnow()
+    retiro.resuelto_por_rol = "admin"
+    retiro.resuelto_por = usuario.get("sub")
+    retiro.nota = datos.nota if datos else None
+    db.commit()
+    producto = db.query(models.Producto).filter(models.Producto.id == retiro.producto_id).first()
+    return _retiro_salida(retiro, producto)
+
 
 @app.post("/productos/busquedas/registrar")
 def registrar_busqueda(datos: BusquedaRegistrar, db: Session = Depends(get_db)):
@@ -978,8 +1388,11 @@ def actualizar_producto(
     """Edita categoria/precio/descripcion de un producto propio — de a uno o juntos, lo que venga en
     el body (None = no tocar ese campo). Solo mientras está en "borrador": editar un producto ya
     publicado es una conversación aparte (¿republicar? ¿efecto inmediato en el catálogo?), no se
-    resuelve acá."""
-    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
+    resuelve acá.
+
+    stock (2026-12-17): cuánto de la cosecha pone a la venta en ChakraShop; el resto lo vende por su cuenta. La fila se
+    bloquea para que una venta fuera registrada a la vez no deje vender dos veces lo mismo."""
+    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).with_for_update().first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
@@ -1003,6 +1416,8 @@ def actualizar_producto(
         producto.categoria = datos.categoria
     if datos.descripcion is not None:
         producto.descripcion = datos.descripcion or None
+    if datos.stock is not None:
+        producto.stock = _stock_valido_del_borrador(db, producto, datos.stock)
 
     db.commit()
     db.refresh(producto)
@@ -1198,6 +1613,7 @@ def publicar_producto(
     # confirme la llegada (PATCH /productos/{id}/confirmar-llegada-almacen).
     producto.estado = "en_transito"
     producto.fecha_publicacion = datetime.utcnow()  # recién ahora sale a la venta (fecha_creacion no cambia)
+    producto.cantidad_publicada = producto.stock  # lo que puso en ChakraShop; lo demás de la cosecha lo vende fuera
     db.commit()
     db.refresh(producto)
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))
@@ -1214,6 +1630,9 @@ def _texto_de_llegada(producto, declarada: int, recibida: int, observaciones: st
             f"Llegaron al almacén {recibida} {unidad} de {producto.nombre}: "
             f"{declarada - recibida} {unidad} menos de las {declarada} declaradas por el productor."
         )
+    if producto.cantidad_cosechada and producto.cantidad_cosechada > declarada:
+        texto += (f" De su cosecha de {producto.cantidad_cosechada} {unidad}, el productor puso {declarada} a la venta "
+                  f"en ChakraShop: el resto lo vende por su cuenta.")
     if observaciones:
         texto += f" Observaciones: {observaciones}"
     return texto
@@ -1431,6 +1850,10 @@ def crear_producto_desde_cosecha(
             detail="Cuando la unidad de medida no es 'kg', debes indicar la equivalencia a kg (ej. 1 litro = X kg)",
         )
 
+    cosechada = datos.cantidad_cosechada if datos.cantidad_cosechada is not None else datos.stock
+    if cosechada < datos.stock:
+        raise HTTPException(status_code=422, detail="Lo cosechado no puede ser menos que lo que se pone a la venta.")
+
     nuevo = models.Producto(
         productor_id=datos.productor_id,
         productor_nombre=datos.productor_nombre,
@@ -1438,6 +1861,7 @@ def crear_producto_desde_cosecha(
         categoria=normalizar_categoria(datos.categoria),
         precio=None,
         stock=datos.stock,
+        cantidad_cosechada=cosechada,
         unidad_medida=datos.unidad_medida,
         unidades_permitidas=",".join(datos.unidades_permitidas) if datos.unidades_permitidas else None,
         estado="borrador",

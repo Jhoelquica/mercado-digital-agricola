@@ -1196,6 +1196,9 @@ def _crear_producto_en_catalogo(registro, productor):
         # Producto.stock es entero — se redondea en vez de truncar para no perder unidades
         # completas por un simple recorte de decimales (45.9 -> 46, no 45).
         "stock": round(float(registro.cantidad_cosechada)),
+        # Lo cosechado (el mismo número): el agricultor elige en el borrador cuánto pone a la venta y el resto lo vende
+        # por su cuenta (venta fuera de ChakraShop, 2026-12-17).
+        "cantidad_cosechada": round(float(registro.cantidad_cosechada)),
         "registro_produccion_id": str(registro.id),
         # Sin esto el peso de estos productos sería indeterminable en Pedidos (ver Producto.equivalencia_kg en
         # productos/models.py). float(...) porque es un Numeric (Decimal) y httpx no serializa Decimal a JSON.
