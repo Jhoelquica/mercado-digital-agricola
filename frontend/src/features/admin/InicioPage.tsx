@@ -9,6 +9,7 @@ import { ventas, type VentasPlataforma } from '../../api/ventas';
 import { ContadorAnimado } from '../../components/ContadorAnimado';
 import { useGrafico } from '../../components/Grafico';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
+import { diasHasta } from '../../lib/diaDeRecojo';
 import { formatearMoneda } from '../../lib/formato';
 import { etiquetaMes, FrasesVentas, frasesVentas, GraficoVentasMes, HeroVentas, kilos, KpisVentas, RankingProductos, Reparto, TablaProductoMes, VentasVacias } from '../ventas/ventas';
 import { usePendientesPorCapacidad, useProductoresAdmin, useProductosEnTransito, useTransferencias } from './comun';
@@ -38,6 +39,8 @@ function ResumenAdmin() {
   const totalProductores = lista.data?.length ?? 0;
   const porRevisar = transferencias.data?.length ?? 0;
   const porEntregar = retiros.data?.length ?? 0;
+  // Los que vienen hoy: si no se entregan hoy, vencen esta noche.
+  const vienenHoy = retiros.data?.filter((r) => r.fecha_recojo && diasHasta(r.fecha_recojo) <= 0).length ?? 0;
   const stat = (icono: string, valor: number, etiqueta: string, destacado = false) => (
     <div className={`resumen-stat${destacado ? ' resumen-stat-destacado' : ''}`}>
       <span className="resumen-stat-icono"><i className={`ti ti-${icono}`} /></span>
@@ -62,8 +65,9 @@ function ResumenAdmin() {
         </Destacado>
       )}
       {porEntregar > 0 && (
-        <Destacado id="btn-resumen-retiros" icono="package-export" alAbrir={() => navegar('/admin/transito')}>
+        <Destacado id="btn-resumen-retiros" urgente={vienenHoy > 0} icono="package-export" alAbrir={() => navegar('/admin/transito')}>
           {porEntregar} {porEntregar === 1 ? 'agricultor pidió' : 'agricultores pidieron'} retirar producto del almacén: entrégaselo cuando venga
+          {vienenHoy > 0 && (vienenHoy === porEntregar ? (porEntregar === 1 ? ' (viene hoy)' : ' (vienen hoy)') : ` (${vienenHoy} ${vienenHoy === 1 ? 'viene' : 'vienen'} hoy)`)}
         </Destacado>
       )}
       {porCapacidad > 0 && (

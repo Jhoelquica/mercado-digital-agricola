@@ -120,6 +120,8 @@ export interface components {
         RetiroCrear: {
             /** Cantidad */
             cantidad: number;
+            /** Fecha Recojo */
+            fecha_recojo?: string | null;
         };
         /**
          * RetiroResolver

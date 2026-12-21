@@ -13,6 +13,8 @@ const EVENTOS_LABEL: Record<string, { icono: string; texto: string }> = {
   cosecha_registrada: { icono: 'ti-seedling', texto: 'Registrado en el origen' },
   certificado_productor: { icono: 'ti-certificate', texto: 'Certificado por el productor' },
   llegada_almacen: { icono: 'ti-building-warehouse', texto: 'Llegada al almacén' },
+  // Parte del producto volvió a su agricultor desde el almacén (el texto del bloque dice cuánto y cuándo).
+  retiro_almacen: { icono: 'ti-package-export', texto: 'Retiro del almacén' },
   verificado_punto_venta: { icono: 'ti-building-store', texto: 'Verificado en punto de venta' },
 };
 

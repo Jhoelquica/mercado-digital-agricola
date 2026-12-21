@@ -4,9 +4,10 @@
 // se vende fuera más de lo que queda, y el retiro aparta el stock en el acto. Aquí se adelantan para avisar junto al campo.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { productos, type EstadoRetiro, type FueraDeProducto, type ProductoMio, type ResumenFuera } from '../../../api/productos';
+import { productos, type EstadoRetiro, type FueraDeProducto, type ProductoMio, type ResumenFuera, type RetiroAlmacen } from '../../../api/productos';
 import { SkeletonFilas } from '../../../components/SkeletonFilas';
 import { manejarError, toast } from '../../../components/Toast';
+import { cuandoCorto, cuandoEs, diaCorto, DIAS_PARA_RECOGER, diasParaRecoger, fichaDeDia } from '../../../lib/diaDeRecojo';
 import { formatearFechaCortaServidor, formatearMoneda } from '../../../lib/formato';
 import { unidadPlural } from '../../../lib/productos';
 import { fechaIso, formatearFechaCorta, sumarDias } from '../comun';
@@ -18,7 +19,7 @@ const numero = (n: number) => n.toLocaleString('es-PE', { maximumFractionDigits:
 export const cantidadCon = (n: number, unidad: string | null | undefined) => `${numero(n)} ${unidadPlural(unidad, n)}`;
 const leerNumero = (texto: string) => (texto.trim() === '' ? NaN : Number(texto.replace(',', '.')));
 
-const ESTADO_RETIRO: Record<EstadoRetiro, string> = { pendiente: 'Por recoger', entregado: 'Entregado', cancelado: 'Cancelado' };
+const ESTADO_RETIRO: Record<EstadoRetiro, string> = { pendiente: 'Por recoger', entregado: 'Entregado', cancelado: 'Cancelado', vencido: 'Venció' };
 
 export interface Segmento { clave: 'chakrashop' | 'retiro' | 'vendido' | 'queda'; etiqueta: string; valor: number }
 
@@ -53,7 +54,11 @@ export function ChipsFuera({ p }: { p: ProductoMio }) {
   if (!r || (!r.retiro_pendiente && r.disponible <= 0)) return null;
   return (
     <div className="fuera-chips">
-      {r.retiro_pendiente && <span className="fuera-chip pendiente"><i className="ti ti-building-warehouse" aria-hidden="true" /> Por recoger: {cantidadCon(r.retiro_pendiente.cantidad, p.unidad_medida)}</span>}
+      {r.retiro_pendiente && (
+        <span className="fuera-chip pendiente">
+          <i className="ti ti-building-warehouse" aria-hidden="true" /> Por recoger{r.retiro_pendiente.fecha_recojo ? ` ${cuandoCorto(r.retiro_pendiente.fecha_recojo)}` : ''}: {cantidadCon(r.retiro_pendiente.cantidad, p.unidad_medida)}
+        </span>
+      )}
       {r.disponible > 0 && <span className="fuera-chip"><i className="ti ti-building-store" aria-hidden="true" /> Te quedan {cantidadCon(r.disponible, p.unidad_medida)} fuera</span>}
     </div>
   );
@@ -153,9 +158,15 @@ function FormRetiro({ p, alTerminar }: { p: ProductoMio; alTerminar: (pedido: bo
   const unidad = p.unidad_medida || 'kg';
   const stock = Math.max(0, Number(p.stock ?? 0));
   const [cantidad, setCantidad] = useState('');
+  // Los días se fijan al abrir el formulario (en hora de Perú, como los valida el servidor). Si pasa la medianoche con él
+  // abierto, el servidor rechaza el día que ya pasó y el mensaje pide elegir otro.
+  const [dias] = useState(diasParaRecoger);
+  const [dia, setDia] = useState<string | null>(null);
+  const [faltaDia, setFaltaDia] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [enviando, setEnviando] = useState(false);
   const campo = useRef<HTMLInputElement>(null);
+  const primerDia = useRef<HTMLInputElement>(null);
   const n = leerNumero(cantidad);
   const errorCantidad = cantidad.trim() === '' ? null
     : !Number.isInteger(n) || n < 1 ? `Escribe una cantidad entera, desde 1 ${unidadPlural(unidad, 1)}.`
@@ -164,11 +175,13 @@ function FormRetiro({ p, alTerminar }: { p: ProductoMio; alTerminar: (pedido: bo
   async function pedir(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!Number.isInteger(n) || errorCantidad) { campo.current?.focus(); return; }
+    // Sin día elegido no se adivina uno: si eligiéramos hoy y no puede venir, vencería esta misma noche.
+    if (!dia) { setFaltaDia(true); primerDia.current?.focus(); return; }
     setEnviando(true);
     setError(null);
     try {
-      await productos.fuera.pedirRetiro(p.id, n);
-      toast(`Retiro pedido: recoge ${cantidadCon(n, unidad)} en el almacén`);
+      await productos.fuera.pedirRetiro(p.id, n, dia);
+      toast(`Retiro pedido: recoge ${cantidadCon(n, unidad)} en el almacén ${cuandoEs(dia)}`);
       alTerminar(true);
     } catch (err) {
       setError((err as Error).message || 'No se pudo pedir el retiro.');
@@ -185,6 +198,28 @@ function FormRetiro({ p, alTerminar }: { p: ProductoMio; alTerminar: (pedido: bo
           aria-invalid={Boolean(errorCantidad)} aria-describedby={`${id}-cantidad-ayuda`} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
         <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{errorCantidad ?? `Hay ${cantidadCon(stock, unidad)} a la venta en el almacén.`}</span>
       </label>
+      <fieldset className={`dia-recojo${faltaDia ? ' dia-recojo--error' : ''}`} disabled={enviando} aria-describedby={`${id}-dia-ayuda`}>
+        <legend>¿Qué día pasas a recogerlo?</legend>
+        <div className="dia-recojo-fichas">
+          {dias.map((d, i) => {
+            const ficha = fichaDeDia(d);
+            return (
+              <label key={d} className="dia-ficha">
+                <input ref={i === 0 ? primerDia : undefined} type="radio" name={`${id}-dia`} value={d} checked={dia === d} aria-label={ficha.nombre}
+                  onChange={() => { setDia(d); setFaltaDia(false); }} />
+                <span className="dia-ficha-arriba" aria-hidden="true">{ficha.arriba}</span>
+                <span className="dia-ficha-numero" aria-hidden="true">{ficha.numero}</span>
+                <span className="dia-ficha-mes" aria-hidden="true">{ficha.mes}</span>
+              </label>
+            );
+          })}
+        </div>
+        <span className={`fuera-ayuda${faltaDia ? ' error' : ''}`} id={`${id}-dia-ayuda`} aria-live="polite">
+          {faltaDia ? 'Elige el día en que pasas a recogerlo.'
+            : dia ? <>Recógelo <strong>{cuandoEs(dia)}</strong>. Si no lo recoges ese día, vuelve a la venta en ChakraShop.</>
+              : `Hoy o hasta ${DIAS_PARA_RECOGER} días después. Si no lo recoges ese día, vuelve a la venta en ChakraShop.`}
+        </span>
+      </fieldset>
       {error && <p className="fuera-error" role="alert">{error}</p>}
       <div className="fuera-form-acciones">
         <button type="button" className="btn btn-ghost fuera-btn" disabled={enviando} onClick={() => alTerminar(false)}>Cancelar</button>
@@ -194,6 +229,14 @@ function FormRetiro({ p, alTerminar }: { p: ProductoMio; alTerminar: (pedido: bo
       </div>
     </form>
   );
+}
+
+// Lo que sigue a "Pedido el …" en el historial: el día de recojo mientras espera, o cómo terminó.
+function cierreDelRetiro(r: RetiroAlmacen): string {
+  if (r.estado === 'pendiente') return r.fecha_recojo ? ` · recógelo ${cuandoCorto(r.fecha_recojo)}` : '';
+  if (r.estado === 'vencido') return r.fecha_recojo ? ` · no se recogió el ${diaCorto(r.fecha_recojo)}` : '';
+  if (!r.fecha_resolucion) return '';
+  return ` · ${r.estado === 'entregado' ? 'entregado' : 'cancelado'} el ${formatearFechaCortaServidor(r.fecha_resolucion)}`;
 }
 
 function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad: string; alAnular: (ventaId: string) => Promise<boolean> }) {
@@ -233,8 +276,9 @@ function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad
                   <span className={`pill pill-estado pill-${r.estado}`}>{ESTADO_RETIRO[r.estado]}</span>
                 </div>
                 <div className="fuera-item-fila fuera-item-pie">
-                  <span>Pedido el {formatearFechaCortaServidor(r.fecha_solicitud)}{r.fecha_resolucion && ` · ${r.estado === 'entregado' ? 'entregado' : 'cancelado'} el ${formatearFechaCortaServidor(r.fecha_resolucion)}`}</span>
+                  <span>Pedido el {formatearFechaCortaServidor(r.fecha_solicitud)}{cierreDelRetiro(r)}</span>
                 </div>
+                {r.estado === 'vencido' && <p className="fuera-item-nota">No lo recogiste ese día: volvió a la venta en ChakraShop.</p>}
                 {r.nota && <p className="fuera-item-nota">{r.estado === 'cancelado' && r.resuelto_por_rol === 'admin' ? 'Motivo del almacén: ' : 'Nota: '}{r.nota}</p>}
               </li>
             ))}
@@ -333,7 +377,9 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
             <i className="ti ti-building-warehouse" aria-hidden="true" />
             <div className="fuera-aviso-texto">
               <strong>Retiro pendiente: {cantidadCon(pendiente.cantidad, unidad)}</strong>
-              <span>Recógelo en el almacén. Mientras tanto ya no se vende en ChakraShop.</span>
+              {pendiente.fecha_recojo
+                ? <span>Recógelo <strong>{cuandoEs(pendiente.fecha_recojo)}</strong> en el almacén. Mientras tanto ya no se vende en ChakraShop; si no lo recoges ese día, vuelve a la venta.</span>
+                : <span>Recógelo en el almacén. Mientras tanto ya no se vende en ChakraShop.</span>}
             </div>
             <ConfirmarEnLinea texto="Cancelar retiro" pregunta="¿Cancelar? Vuelve a la venta." si="Sí, cancelar" alConfirmar={() => cancelarRetiro(pendiente.id)} />
           </div>

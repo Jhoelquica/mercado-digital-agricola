@@ -19,6 +19,15 @@ export interface components {
             /** Foto Url */
             foto_url?: string | null;
         };
+        /** EventoDeProductos */
+        EventoDeProductos: {
+            /** Evento */
+            evento: string;
+            /** Referencia */
+            referencia: string;
+            /** Datos */
+            datos: string;
+        };
         /** EventoInterno */
         EventoInterno: {
             /** Evento */

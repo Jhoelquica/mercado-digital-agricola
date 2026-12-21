@@ -26,7 +26,14 @@ const TIPOS: Record<string, { grupo: string; icono: string; titulo: string }> = 
   // H8, para los admins
   recojo_sin_vehiculo: { grupo: 'envio', icono: 'truck-off', titulo: 'Recojo sin vehículo' },
   recojo_anulado_contratado: { grupo: 'envio', icono: 'truck-return', titulo: 'Recojo anulado' },
+  // Retiros del almacén (2026-12-21): el primero es para los admins; los demás, para el agricultor que lo pidió.
+  retiro_solicitado: { grupo: 'producto', icono: 'package-export', titulo: 'Retiro del almacén pedido' },
+  retiro_cancelado: { grupo: 'producto', icono: 'circle-x', titulo: 'Retiro cancelado' },
+  retiro_entregado: { grupo: 'producto', icono: 'package-export', titulo: 'Retiro entregado' },
+  retiro_por_vencer: { grupo: 'producto', icono: 'calendar-event', titulo: 'Mañana vence tu retiro' },
+  retiro_vencido: { grupo: 'producto', icono: 'clock-x', titulo: 'Tu retiro venció' },
 };
+const AVISOS_DE_RETIRO_DEL_AGRICULTOR = new Set(['retiro_cancelado', 'retiro_entregado', 'retiro_por_vencer', 'retiro_vencido']);
 const tipoDe = (tipo: string) => TIPOS[tipo] || { grupo: 'otro', icono: 'bell', titulo: 'Aviso' };
 
 type Filtro = 'todas' | 'pedido' | 'envio' | 'producto';
@@ -82,6 +89,10 @@ function TarjetaNotificacion({ n, i, nueva }: { n: Notificacion; i: number; nuev
   let acciones = null;
   if (n.tipo === 'recojo_actualizado') {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/productor/productos'); }}>Ver mis cosechas <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
+  } else if (AVISOS_DE_RETIRO_DEL_AGRICULTOR.has(n.tipo)) {
+    acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/productor/productos'); }}>Ver mis productos <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
+  } else if (n.tipo === 'retiro_solicitado') {
+    acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver retiros del almacén <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.tipo === 'recojo_sin_vehiculo' || n.tipo === 'recojo_anulado_contratado') {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver productos en tránsito <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.pedido_id) {

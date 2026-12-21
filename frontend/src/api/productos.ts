@@ -71,7 +71,8 @@ export interface ResumenFuera {
   ingreso: number;              // soles, solo de las ventas con precio
   cantidad_con_precio: number;
   precio_promedio: number | null;
-  retiro_pendiente: { id: string; cantidad: number; fecha_solicitud: string | null } | null;
+  // fecha_recojo: el día (en Perú) en que pasa a recogerlo; null solo en los de antes del 2026-12-21.
+  retiro_pendiente: { id: string; cantidad: number; fecha_solicitud: string | null; fecha_recojo: string | null } | null;
 }
 
 export interface VentaFuera {
@@ -84,7 +85,8 @@ export interface VentaFuera {
   anulada: boolean;
 }
 
-export type EstadoRetiro = 'pendiente' | 'entregado' | 'cancelado';
+// vencido: no lo recogió el día que eligió y volvió a la venta solo (productos/retiros.py).
+export type EstadoRetiro = 'pendiente' | 'entregado' | 'cancelado' | 'vencido';
 
 export interface RetiroAlmacen {
   id: string;
@@ -93,8 +95,9 @@ export interface RetiroAlmacen {
   estado: EstadoRetiro;
   fecha_solicitud: string;
   fecha_resolucion: string | null;
-  resuelto_por_rol: string | null;
+  resuelto_por_rol: string | null;   // 'admin', 'productor' o 'sistema' (venció)
   nota: string | null;
+  fecha_recojo: string | null;       // 'AAAA-MM-DD', el día en Perú en que pasa a recogerlo
   // Solo en las respuestas que traen el producto (la lista del admin y las acciones).
   producto_nombre?: string;
   productor_nombre?: string;
@@ -221,11 +224,11 @@ export const productos = {
     detalle: (id: string) => request<FueraDeProducto>('productos', `/productos/${id}/fuera`, { auth: true }),
     registrarVenta: (id: string, datos: Esquemas['VentaFueraCrear']) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/${id}/ventas-fuera`, { method: 'POST', body: datos, auth: true }),
     anularVenta: (ventaId: string) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/ventas-fuera/${ventaId}/anular`, { method: 'POST', auth: true }),
-    pedirRetiro: (id: string, cantidad: number) => request<RetiroAlmacen>('productos', `/productos/${id}/retiros`, { method: 'POST', body: { cantidad } satisfies Esquemas['RetiroCrear'], auth: true }),
+    pedirRetiro: (id: string, cantidad: number, fechaRecojo: string) => request<RetiroAlmacen>('productos', `/productos/${id}/retiros`, { method: 'POST', body: { cantidad, fecha_recojo: fechaRecojo } satisfies Esquemas['RetiroCrear'], auth: true }),
     // El agricultor cancela el suyo sin motivo; el admin, con motivo (lo ve el agricultor).
     cancelarRetiro: (retiroId: string, nota?: string) => request<RetiroAlmacen>('productos', `/productos/retiros/${retiroId}/cancelar`, { method: 'POST', body: nota ? ({ nota } satisfies Esquemas['RetiroResolver']) : undefined, auth: true }),
   },
-  // El admin: los retiros del almacén (pendientes, del más antiguo al más nuevo) y la entrega al agricultor.
+  // El admin: los retiros del almacén (pendientes, por su día de recojo: el que vence antes, primero) y la entrega.
   retiros: {
     listar: (estado: EstadoRetiro | 'todos' = 'pendiente') => request<RetiroAlmacen[]>('productos', `/productos/retiros?estado=${estado}`, { auth: true }),
     entregar: (retiroId: string, nota?: string) => request<RetiroAlmacen>('productos', `/productos/retiros/${retiroId}/entregar`, { method: 'POST', body: nota ? ({ nota } satisfies Esquemas['RetiroResolver']) : undefined, auth: true }),
