@@ -174,6 +174,59 @@ def mensaje_recojo_anulado_contratado(datos):
     return f"El agricultor anuló el recojo de {producto}: avísale a {nombre}{f' ({telefono})' if telefono else ''} que ya no vaya."
 
 
+def fecha_corta(iso):
+    """"martes 23/12" de "2026-12-23", o None."""
+    from datetime import date
+    try:
+        dia = date.fromisoformat(str(iso)[:10])
+    except (TypeError, ValueError):
+        return None
+    return f"{DIAS_SEMANA[dia.weekday()]} {dia.day:02d}/{dia.month:02d}"
+
+
+PLURAL_DE_UNIDAD = {"unidad": "unidades", "saco": "sacos", "arroba": "arrobas", "litro": "litros"}
+
+
+def _cantidad_con_unidad(cantidad, unidad):
+    """"50 kg", "3 sacos", "1 saco"; None si el evento no trae la cantidad."""
+    numero = _kilos(cantidad)
+    if numero is None:
+        return None
+    unidad = unidad or "kg"
+    return f"{numero} {unidad if numero == '1' else PLURAL_DE_UNIDAD.get(unidad, unidad)}"
+
+
+def mensaje_retiro(datos):
+    """Un retiro del almacén: el aviso para los admins de que hay uno nuevo y, para el agricultor, lo que le pasó
+    (cancelado por el almacén, entregado, mañana es su último día, venció). None si el evento no es de retiros."""
+    evento = datos.get("evento")
+    cantidad = _cantidad_con_unidad(datos.get("cantidad"), datos.get("unidad"))
+    producto = datos.get("producto_nombre") or "tu producto"
+    carga = f"{cantidad} de {producto}" if cantidad else producto
+    singular = not cantidad or cantidad.startswith("1 ")
+    los = (f"El {cantidad}" if singular else f"Los {cantidad}") if cantidad else "Tu producto"
+    vuelven = "vuelve" if singular else "vuelven"
+    dia = fecha_corta(datos.get("fecha_recojo"))
+    if evento == "retiro_solicitado":
+        quien = (datos.get("productor_nombre") or "Un agricultor").strip()
+        return (f"{quien} pidió retirar {carga} del almacén{f' y pasa a recogerlo el {dia}' if dia else ''}. "
+                "Entrégaselo en Retiros del almacén.")
+    if evento == "retiro_cancelado":
+        return (_con_motivo(f"El almacén canceló tu retiro de {carga}", datos.get("motivo"))
+                + f" {los} {vuelven} a estar a la venta en ChakraShop.")
+    if evento == "retiro_entregado":
+        nota = (datos.get("nota") or "").strip().rstrip(".")
+        return (f"El almacén te entregó {carga}: ya puedes venderlo por tu cuenta."
+                + (f" Nota del almacén: {nota}." if nota else ""))
+    if evento == "retiro_por_vencer":
+        return (f"Mañana{f' ({dia})' if dia else ''} es el último día para recoger tu retiro de {carga} en el almacén. "
+                f"Si no lo recoges, {los.lower() if cantidad else 'tu producto'} {vuelven} a la venta en ChakraShop.")
+    if evento == "retiro_vencido":
+        return (f"No se recogió tu retiro de {carga}{f' el {dia}' if dia else ''}, el día que elegiste: {los.lower()} "
+                f"{vuelven} a estar a la venta en ChakraShop. Si todavía lo quieres, pide otro retiro.")
+    return None
+
+
 def mensaje_pago(datos):
     """El texto de un evento de Pagos, o None si no es uno que se le avise al comprador."""
     evento = datos.get("evento")

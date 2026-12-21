@@ -53,3 +53,23 @@ def completar_cantidad_cosechada(engine):
     if completados:
         logger.warning("Migración de la venta fuera: %s borradores con cantidad_cosechada copiada de su stock", completados)
     return completados
+
+
+def dar_plazo_a_los_pendientes_de_antes(engine, ahora=None):
+    """2026-12-21 (vencimiento de retiros): un retiro guarda su día de recojo y, si ese día termina sin entrega, vence.
+    Los que estaban pendientes al desplegar no tienen día: reciben uno a 7 días desde ese momento (decisión del usuario).
+    Idempotente (solo toca los que no tienen día): corre en cada arranque y con varias réplicas a la vez. Devuelve cuántos
+    cambió; nunca lanza."""
+    from retiros import ultimo_dia_valido  # aquí y no arriba: retiros importa la caché y la bandeja de salida
+
+    try:
+        with engine.begin() as conexion:
+            con_plazo = conexion.execute(text(
+                "UPDATE retiros_almacen SET fecha_recojo = :dia WHERE estado = 'pendiente' AND fecha_recojo IS NULL"),
+                {"dia": ultimo_dia_valido(ahora)}).rowcount
+    except Exception:
+        logger.exception("No se pudo dar el plazo de 7 días a los retiros pendientes de antes")
+        return None
+    if con_plazo:
+        logger.warning("Migración de los retiros: %s pendientes de antes con 7 días para recogerlos", con_plazo)
+    return con_plazo

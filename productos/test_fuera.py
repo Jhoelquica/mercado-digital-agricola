@@ -13,6 +13,8 @@ Venta fuera de ChakraShop y retiros del almacén (decisiones del usuario del 202
 Mismo andamiaje que test_main.py: Postgres real (comun/database.py), verificar_token reemplazado y Productores simulado
 con un httpx.Client falso.
 """
+import json
+import threading
 import uuid
 from datetime import datetime, timedelta
 
@@ -21,7 +23,9 @@ from fastapi.testclient import TestClient
 
 import main
 import migraciones
+import retiros
 from comun.auth import verificar_token
+from comun.bandeja_salida import EventoSaliente
 
 client = TestClient(main.app)
 AUTH = {"Authorization": "Bearer faketoken"}  # el valor no importa: verificar_token está reemplazado
@@ -453,3 +457,326 @@ def test_la_migracion_copia_lo_cosechado_solo_en_los_borradores_de_antes():
 
     assert _fila(borrador.id).cantidad_cosechada == 80
     assert _fila(publicado.id).cantidad_cosechada is None  # salió con toda su cosecha: no le queda nada fuera
+
+
+# ---------------------------------------------------------------- etapa 2: día de recojo, avisos, cadena y vencimiento
+
+@pytest.fixture
+def cadena(monkeypatch):
+    """Certificación simulada: guarda lo que se le pidió sellar. responde=False la simula caída."""
+    estado = {"responde": True, "sellos": []}
+
+    def llamar(producto_id, referencia, texto):
+        if not estado["responde"]:
+            return False
+        estado["sellos"].append({"producto_id": str(producto_id), "referencia": referencia, "texto": texto})
+        return True
+
+    monkeypatch.setattr(retiros, "_llamar_a_certificacion", llamar)
+    return estado
+
+
+def _eventos(tipo, retiro_id):
+    """Los avisos que dejó en la bandeja de salida un retiro, del tipo pedido."""
+    db = main.SessionLocal()
+    try:
+        filas = db.query(EventoSaliente).filter(EventoSaliente.tipo == tipo,
+                                                EventoSaliente.cuerpo.contains(str(retiro_id))).all()
+        return [json.loads(f.cuerpo) for f in filas]
+    finally:
+        db.close()
+
+
+def _pedir(producto_id, cantidad, fecha_recojo=None):
+    cuerpo = {"cantidad": cantidad}
+    if fecha_recojo is not None:
+        cuerpo["fecha_recojo"] = fecha_recojo.isoformat()
+    return client.post(f"/productos/{producto_id}/retiros", json=cuerpo, headers=AUTH)
+
+
+def _hoy():
+    return retiros.hoy_en_peru()
+
+
+def _manana_en_utc():
+    """Un momento de mañana en Perú: para el hilo, el día de hoy ya terminó."""
+    return datetime.utcnow() + timedelta(days=1)
+
+
+def _correr(paso, ahora=None):
+    db = main.SessionLocal()
+    try:
+        return paso(db, ahora) if ahora is not None else paso(db)
+    finally:
+        db.close()
+
+
+def _cambiar_retiro(retiro_id, **valores):
+    db = main.SessionLocal()
+    try:
+        db.query(main.models.RetiroAlmacen).filter(main.models.RetiroAlmacen.id == retiro_id).update(valores)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_el_retiro_guarda_su_dia_de_recojo_hoy_o_hasta_7_dias(monkeypatch):
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    hoy = _hoy()
+
+    hoy_mismo = _pedir(_producto(productor_id=productor_id).id, 10, hoy)
+    al_septimo = _pedir(_producto(productor_id=productor_id).id, 10, hoy + timedelta(days=7))
+    sin_dia = _pedir(_producto(productor_id=productor_id).id, 10)
+    otro = _producto(productor_id=productor_id)
+    al_octavo = _pedir(otro.id, 10, hoy + timedelta(days=8))
+    ayer = _pedir(otro.id, 10, hoy - timedelta(days=1))
+
+    assert hoy_mismo.status_code == 200 and hoy_mismo.json()["fecha_recojo"] == hoy.isoformat()
+    assert al_septimo.status_code == 200
+    # Sin día (una pantalla de antes): el último, como los pendientes de antes.
+    assert sin_dia.json()["fecha_recojo"] == (hoy + timedelta(days=7)).isoformat()
+    assert al_octavo.status_code == 422 and "próximos 7 días" in al_octavo.json()["detail"]
+    assert ayer.status_code == 422
+    assert _fila(otro.id).stock == 600  # los rechazados no apartan nada
+    assert _resumen(hoy_mismo.json()["producto_id"])["retiro_pendiente"]["fecha_recojo"] == hoy.isoformat()
+
+    # El admin ve el día, y los pendientes salen por el día de recojo (el que vence antes, primero).
+    _como("admin")
+    pendientes = [r for r in client.get("/productos/retiros", headers=AUTH).json()
+                  if r["id"] in (hoy_mismo.json()["id"], al_septimo.json()["id"])]
+    assert [r["id"] for r in pendientes] == [hoy_mismo.json()["id"], al_septimo.json()["id"]]
+    assert pendientes[0]["fecha_recojo"] == hoy.isoformat()
+
+
+def test_pedir_un_retiro_avisa_a_los_admins(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id, nombre="Oca QA")
+    _soy_productor(monkeypatch, productor_id)
+
+    retiro = _pedir(producto.id, 40, _hoy() + timedelta(days=2)).json()
+
+    [aviso] = _eventos("retiro_solicitado", retiro["id"])
+    assert aviso["producto_nombre"] == "Oca QA" and aviso["cantidad"] == 40 and aviso["unidad"] == "kg"
+    assert aviso["productor_nombre"] == "Productor QA"
+    assert aviso["fecha_recojo"] == (_hoy() + timedelta(days=2)).isoformat()
+    assert "usuario_id" not in aviso  # es para todos los admins (aviso por rol), no para una cuenta
+
+
+def test_el_admin_cancela_y_el_agricultor_recibe_el_motivo(monkeypatch):
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    del_admin = _pedir(_producto(productor_id=productor_id).id, 10).json()
+    propio = _pedir(_producto(productor_id=productor_id).id, 10).json()
+    agricultor = _retiro(del_admin["id"]).solicitado_por
+    assert agricultor  # se guarda quién lo pidió: a esa cuenta le llegan los avisos
+
+    assert client.post(f"/productos/retiros/{propio['id']}/cancelar", headers=AUTH).status_code == 200
+    _como("admin")
+    assert client.post(f"/productos/retiros/{del_admin['id']}/cancelar", json={"nota": "El almacén cerró por feriado"},
+                       headers=AUTH).status_code == 200
+
+    [aviso] = _eventos("retiro_cancelado", del_admin["id"])
+    assert aviso["usuario_id"] == agricultor and aviso["motivo"] == "El almacén cerró por feriado"
+    assert _eventos("retiro_cancelado", propio["id"]) == []  # lo canceló él mismo: no hace falta avisarle
+
+
+def test_entregar_avisa_al_agricultor_y_sella_el_retiro_en_la_cadena(monkeypatch, cadena):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id, nombre="Papa amarilla QA", productor_nombre="Rosa Quispe")
+    _soy_productor(monkeypatch, productor_id)
+    retiro = _pedir(producto.id, 50).json()
+    _como("admin")
+
+    resp = client.post(f"/productos/retiros/{retiro['id']}/entregar", json={"nota": "Lo recogió su hijo"}, headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    [sello] = cadena["sellos"]
+    assert sello["referencia"] == retiro["id"] and sello["producto_id"] == str(producto.id)
+    assert sello["texto"] == (f"50 kg de Papa amarilla QA volvieron al agricultor Rosa Quispe desde el almacén el "
+                              f"{_hoy():%d/%m/%Y}.")
+    assert _retiro(retiro["id"]).sellado_en is not None
+    [aviso] = _eventos("retiro_entregado", retiro["id"])
+    assert aviso["usuario_id"] == _retiro(retiro["id"]).solicitado_por and aviso["nota"] == "Lo recogió su hijo"
+    # Ya sellado: el hilo no lo vuelve a sellar (puede sellar otros que dejaron otras pruebas, este no).
+    _correr(retiros.sellar_entregados)
+    assert [s["referencia"] for s in cadena["sellos"]].count(retiro["id"]) == 1
+
+
+def test_si_certificacion_no_responde_la_entrega_vale_y_el_hilo_lo_sella_despues(monkeypatch, cadena):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    retiro = _pedir(producto.id, 20).json()
+    _como("admin")
+    cadena["responde"] = False
+
+    resp = client.post(f"/productos/retiros/{retiro['id']}/entregar", headers=AUTH)
+
+    assert resp.status_code == 200 and resp.json()["estado"] == "entregado"
+    assert _retiro(retiro["id"]).sellado_en is None
+    cadena["responde"] = True
+    _correr(retiros.sellar_entregados)
+    assert [s["referencia"] for s in cadena["sellos"]].count(retiro["id"]) == 1
+    assert _retiro(retiro["id"]).sellado_en is not None
+
+
+def test_un_retiro_pendiente_cancelado_o_vencido_nunca_se_sella(monkeypatch, cadena):
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    pendiente = _pedir(_producto(productor_id=productor_id).id, 10).json()
+    cancelado = _pedir(_producto(productor_id=productor_id).id, 10).json()
+    vencido = _pedir(_producto(productor_id=productor_id).id, 10, _hoy()).json()
+    client.post(f"/productos/retiros/{cancelado['id']}/cancelar", headers=AUTH)
+    _correr(retiros.vencer_retiros, _manana_en_utc())
+    assert _retiro(vencido["id"]).estado == "vencido"
+
+    _correr(retiros.sellar_entregados)
+
+    sellados = {s["referencia"] for s in cadena["sellos"]}
+    assert not sellados & {pendiente["id"], cancelado["id"], vencido["id"]}
+
+
+def test_el_retiro_vence_al_terminar_su_dia_y_la_cantidad_vuelve_a_la_venta(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    retiro = _pedir(producto.id, 100, _hoy()).json()
+    assert _fila(producto.id).stock == 500
+
+    # Mientras dure su día, sigue pendiente.
+    _correr(retiros.vencer_retiros)
+    assert _retiro(retiro["id"]).estado == "pendiente"
+
+    _correr(retiros.vencer_retiros, _manana_en_utc())
+
+    fila = _retiro(retiro["id"])
+    assert (fila.estado, fila.resuelto_por_rol) == ("vencido", "sistema")
+    assert _fila(producto.id).stock == 600
+    [aviso] = _eventos("retiro_vencido", retiro["id"])
+    assert aviso["usuario_id"] == fila.solicitado_por and aviso["cantidad"] == 100
+    # Una segunda pasada no lo vence otra vez ni devuelve el stock dos veces.
+    _correr(retiros.vencer_retiros, _manana_en_utc())
+    assert _fila(producto.id).stock == 600 and len(_eventos("retiro_vencido", retiro["id"])) == 1
+    # Vencido: ni el admin lo entrega ni el agricultor lo cancela, y ya puede pedir otro.
+    _como("admin")
+    assert client.post(f"/productos/retiros/{retiro['id']}/entregar", headers=AUTH).status_code == 409
+    _soy_productor(monkeypatch, productor_id)
+    assert client.post(f"/productos/retiros/{retiro['id']}/cancelar", headers=AUTH).status_code == 409
+    assert _pedir(producto.id, 10).status_code == 200
+    _como("admin")
+    assert retiro["id"] in [r["id"] for r in client.get("/productos/retiros?estado=vencido", headers=AUTH).json()]
+
+
+def test_el_aviso_del_dia_antes_sale_una_sola_vez_y_no_a_quien_lo_acaba_de_pedir(monkeypatch):
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    manana = _hoy() + timedelta(days=1)
+    de_antes = _pedir(_producto(productor_id=productor_id).id, 30, manana).json()
+    _cambiar_retiro(de_antes["id"], fecha_solicitud=datetime.utcnow() - timedelta(days=2))
+    recien = _pedir(_producto(productor_id=productor_id).id, 30, manana).json()  # lo pidió hoy para mañana
+    lejos = _pedir(_producto(productor_id=productor_id).id, 30, _hoy() + timedelta(days=3)).json()
+    _cambiar_retiro(lejos["id"], fecha_solicitud=datetime.utcnow() - timedelta(days=2))
+
+    _correr(retiros.avisar_retiros_por_vencer)
+    _correr(retiros.avisar_retiros_por_vencer)
+
+    [aviso] = _eventos("retiro_por_vencer", de_antes["id"])
+    assert aviso["fecha_recojo"] == manana.isoformat() and aviso["usuario_id"] == _retiro(de_antes["id"]).solicitado_por
+    assert _retiro(de_antes["id"]).aviso_por_vencer_en is not None
+    assert _eventos("retiro_por_vencer", recien["id"]) == []
+    assert _eventos("retiro_por_vencer", lejos["id"]) == []
+
+
+def test_dos_pasadas_a_la_vez_no_vencen_ni_avisan_dos_veces(monkeypatch):
+    """Productos corre en 3 réplicas y cada una tiene el hilo: dos pasadas al mismo tiempo no devuelven el stock dos
+    veces ni dejan dos avisos (las filas se toman con skip_locked)."""
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    productos = [_producto(productor_id=productor_id) for _ in range(8)]
+    por_vencer = [_pedir(p.id, 25, _hoy()).json() for p in productos[:6]]
+    por_avisar = [_pedir(p.id, 25, _hoy() + timedelta(days=2)).json() for p in productos[6:]]
+    for retiro in por_avisar:
+        _cambiar_retiro(retiro["id"], fecha_solicitud=datetime.utcnow() - timedelta(days=3))
+    # Para la pasada es "mañana": vencen los de hoy y se avisa a los del día siguiente (hoy + 2).
+    ahora = _manana_en_utc()
+    salida = threading.Barrier(2)
+    errores = []
+
+    def pasada():
+        db = main.SessionLocal()
+        try:
+            salida.wait()
+            retiros.vencer_retiros(db, ahora)
+            retiros.avisar_retiros_por_vencer(db, ahora)
+        except Exception as error:  # noqa: BLE001 - se comprueba abajo que no haya ninguno
+            errores.append(error)
+        finally:
+            db.close()
+
+    hilos = [threading.Thread(target=pasada) for _ in range(2)]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join()
+
+    assert not errores, errores
+    for producto, retiro in zip(productos, por_vencer):
+        assert _retiro(retiro["id"]).estado == "vencido"
+        assert _fila(producto.id).stock == 600  # devuelto una sola vez
+        assert len(_eventos("retiro_vencido", retiro["id"])) == 1
+    for retiro in por_avisar:
+        assert len(_eventos("retiro_por_vencer", retiro["id"])) == 1
+
+
+def test_lo_que_tiene_tomado_otra_replica_se_salta_y_queda_para_la_pasada_siguiente(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    retiro = _pedir(producto.id, 100, _hoy()).json()
+    otra_replica = main.SessionLocal()
+    try:
+        # Otra réplica (o un botón) tiene tomado el producto: esta pasada lo salta sin esperar.
+        otra_replica.query(main.models.Producto).filter(main.models.Producto.id == producto.id).with_for_update().first()
+        _correr(retiros.vencer_retiros, _manana_en_utc())
+        assert _retiro(retiro["id"]).estado == "pendiente" and _fila(producto.id).stock == 500
+    finally:
+        otra_replica.rollback()
+        otra_replica.close()
+
+    _correr(retiros.vencer_retiros, _manana_en_utc())
+    assert _retiro(retiro["id"]).estado == "vencido" and _fila(producto.id).stock == 600
+
+
+def test_un_retiro_de_antes_sin_quien_lo_pidio_vence_igual_sin_aviso(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    retiro = _pedir(producto.id, 10, _hoy()).json()
+    _cambiar_retiro(retiro["id"], solicitado_por=None)
+
+    _correr(retiros.vencer_retiros, _manana_en_utc())
+
+    assert _retiro(retiro["id"]).estado == "vencido" and _fila(producto.id).stock == 600
+    assert _eventos("retiro_vencido", retiro["id"]) == []
+
+
+def test_la_migracion_da_7_dias_a_los_retiros_pendientes_de_antes():
+    producto = _producto()
+    db = main.SessionLocal()
+    try:
+        pendiente = main.models.RetiroAlmacen(producto_id=producto.id, productor_id=producto.productor_id, cantidad=5,
+                                              estado="pendiente")
+        entregado = main.models.RetiroAlmacen(producto_id=producto.id, productor_id=producto.productor_id, cantidad=5,
+                                              estado="entregado")
+        db.add_all([pendiente, entregado])
+        db.commit()
+        ids = (pendiente.id, entregado.id)
+    finally:
+        db.close()
+
+    assert migraciones.dar_plazo_a_los_pendientes_de_antes(main.engine) >= 1
+    assert migraciones.dar_plazo_a_los_pendientes_de_antes(main.engine) == 0  # idempotente
+
+    assert _retiro(ids[0]).fecha_recojo == _hoy() + timedelta(days=7)
+    assert _retiro(ids[1]).fecha_recojo is None  # los que ya se cerraron no se tocan

@@ -209,3 +209,26 @@ def test_dos_eventos_distintos_del_mismo_pedido_dejan_dos_avisos():
         assert db.query(models.Notificacion).filter(models.Notificacion.pedido_id == pedido_id).count() == 2
     finally:
         db.close()
+
+
+def test_un_retiro_nuevo_le_llega_a_los_admins_y_lo_demas_al_agricultor():
+    producto_id, agricultor = str(uuid.uuid4()), str(uuid.uuid4())
+    base = {"producto_id": producto_id, "retiro_id": str(uuid.uuid4()), "producto_nombre": "Papa amarilla",
+            "cantidad": 50, "unidad": "kg", "fecha_recojo": "2026-12-23"}
+    _procesar({**base, "evento": "retiro_solicitado", "productor_nombre": "Rosa Quispe", "evento_id": str(uuid.uuid4())})
+    for tipo in ("retiro_cancelado", "retiro_entregado", "retiro_por_vencer", "retiro_vencido"):
+        _procesar({**base, "evento": tipo, "usuario_id": agricultor, "evento_id": str(uuid.uuid4())})
+    # Sin a quién avisarle (un retiro de antes), no se guarda nada.
+    _procesar({**base, "evento": "retiro_vencido", "evento_id": str(uuid.uuid4())})
+
+    db = SessionLocal()
+    try:
+        avisos = db.query(models.Notificacion).filter(models.Notificacion.producto_id == producto_id).all()
+    finally:
+        db.close()
+    [para_admins] = [a for a in avisos if a.tipo == "retiro_solicitado"]
+    assert para_admins.rol_destino == "admin" and para_admins.usuario_id is None
+    assert para_admins.mensaje.startswith("Rosa Quispe pidió retirar 50 kg de Papa amarilla del almacén")
+    del_agricultor = sorted(a.tipo for a in avisos if a.tipo != "retiro_solicitado")
+    assert del_agricultor == ["retiro_cancelado", "retiro_entregado", "retiro_por_vencer", "retiro_vencido"]
+    assert all(str(a.usuario_id) == agricultor for a in avisos if a.tipo != "retiro_solicitado")

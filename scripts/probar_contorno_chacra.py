@@ -147,7 +147,9 @@ def huella_del_contorno(contorno):
 def hash_del_bloque(bloque):
     """La fórmula de certificacion/logica_cadena.py (calcular_hash), con lo que devuelve el historial público."""
     fecha = str(bloque["fecha"]).replace("T", " ")
-    contenido = f"{bloque['indice']}{bloque['producto_id']}{bloque['evento']}{bloque['datos']}{fecha}{bloque['hash_anterior']}"
+    # La referencia (un retiro, un envío al almacén…) va al final y solo si el bloque la tiene.
+    contenido = (f"{bloque['indice']}{bloque['producto_id']}{bloque['evento']}{bloque['datos']}{fecha}"
+                 f"{bloque['hash_anterior']}{bloque.get('referencia') or ''}")
     return hashlib.sha256(contenido.encode()).hexdigest()
 
 

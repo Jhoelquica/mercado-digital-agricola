@@ -104,3 +104,34 @@ def test_los_admins_saben_que_hay_que_contratar_un_transporte_y_cuando_ya_no_va(
     assert mensaje_recojo_anulado_contratado({"producto_nombre": "Papa", "transportista_nombre": "Juan",
                                               "transportista_telefono": "987654321"}) == (
         "El agricultor anuló el recojo de Papa: avísale a Juan (987654321) que ya no vaya.")
+
+
+# ============ Retiros del almacén (etapa 2) ============
+
+def test_los_avisos_de_un_retiro_dicen_cuanto_de_que_y_que_dia():
+    from mensajes import mensaje_retiro
+    base = {"producto_nombre": "Papa amarilla", "cantidad": 50, "unidad": "kg", "fecha_recojo": "2026-12-23"}
+    assert mensaje_retiro({**base, "evento": "retiro_solicitado", "productor_nombre": "Rosa Quispe"}) == (
+        "Rosa Quispe pidió retirar 50 kg de Papa amarilla del almacén y pasa a recogerlo el miércoles 23/12. "
+        "Entrégaselo en Retiros del almacén.")
+    assert mensaje_retiro({**base, "evento": "retiro_cancelado", "motivo": "El almacén cerró por feriado."}) == (
+        "El almacén canceló tu retiro de 50 kg de Papa amarilla: El almacén cerró por feriado. "
+        "Los 50 kg vuelven a estar a la venta en ChakraShop.")
+    assert mensaje_retiro({**base, "evento": "retiro_entregado", "nota": "Lo recogió su hijo"}) == (
+        "El almacén te entregó 50 kg de Papa amarilla: ya puedes venderlo por tu cuenta. Nota del almacén: Lo recogió su hijo.")
+    assert mensaje_retiro({**base, "evento": "retiro_entregado"}).endswith("ya puedes venderlo por tu cuenta.")
+    assert mensaje_retiro({**base, "evento": "retiro_por_vencer"}) == (
+        "Mañana (miércoles 23/12) es el último día para recoger tu retiro de 50 kg de Papa amarilla en el almacén. "
+        "Si no lo recoges, los 50 kg vuelven a la venta en ChakraShop.")
+    assert mensaje_retiro({**base, "evento": "retiro_vencido"}) == (
+        "No se recogió tu retiro de 50 kg de Papa amarilla el miércoles 23/12, el día que elegiste: los 50 kg vuelven a "
+        "estar a la venta en ChakraShop. Si todavía lo quieres, pide otro retiro.")
+
+
+def test_los_avisos_de_un_retiro_ponen_bien_las_unidades():
+    from mensajes import mensaje_retiro
+    assert "3 sacos de Oca" in mensaje_retiro({"evento": "retiro_entregado", "producto_nombre": "Oca", "cantidad": 3,
+                                               "unidad": "saco"})
+    uno = mensaje_retiro({"evento": "retiro_vencido", "producto_nombre": "Oca", "cantidad": 1, "unidad": "saco"})
+    assert "1 saco de Oca" in uno and "el 1 saco vuelve" in uno
+    assert mensaje_retiro({"evento": "otra_cosa"}) is None

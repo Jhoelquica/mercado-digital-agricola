@@ -25,7 +25,7 @@ from comun.auth import secreto_de_servicio_valido
 from fastapi.security import HTTPAuthorizationCredentials
 from comun.database import Base, engine, SessionLocal, get_db
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import completar_cantidad_cosechada, separar_fecha_de_creacion
+from migraciones import completar_cantidad_cosechada, separar_fecha_de_creacion, dar_plazo_a_los_pendientes_de_antes
 import models
 from sqlalchemy import case, func
 from fastapi import FastAPI, Depends, HTTPException, Header, Query
@@ -34,6 +34,7 @@ from fastapi import UploadFile, File
 from minio_client import subir_imagen, asegurar_bucket_publico
 import pybreaker
 import cache
+import retiros
 from eventos import EXCHANGE as EXCHANGE_DE_EVENTOS, registrar_evento
 from comun import bandeja_salida
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
@@ -44,6 +45,7 @@ Base.metadata.create_all(bind=engine)
 agregar_columnas_faltantes(engine, Base)
 separar_fecha_de_creacion(engine)
 completar_cantidad_cosechada(engine)
+dar_plazo_a_los_pendientes_de_antes(engine)  # los retiros pendientes de antes: 7 días
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 
@@ -301,6 +303,9 @@ class VentaFueraCrear(BaseModel):
 class RetiroCrear(BaseModel):
     # Entera, como el stock del que sale.
     cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
+    # El día (en Perú) en que pasa a recogerlo: hoy o hasta 7 días adelante. Sin él, el último (como los pendientes de
+    # antes): así una pantalla que todavía no lo pide sigue funcionando.
+    fecha_recojo: date | None = None
 
 
 class RetiroResolver(BaseModel):
@@ -411,6 +416,11 @@ def productor_del_token(token: str):
 @app.on_event("startup")
 def lanzar_relevo_de_eventos():
     bandeja_salida.lanzar_relevo_en_hilo()  # el único que publica: lo que dejó registrar_evento, en orden
+
+
+@app.on_event("startup")
+def lanzar_hilo_de_los_retiros():
+    retiros.lanzar_en_hilo()  # vence los retiros, avisa el día antes y sella los entregados (una pasada por minuto)
 
 
 @app.on_event("startup")
@@ -899,7 +909,8 @@ def resumenes_fuera(db: Session, productos) -> dict:
             "cantidad_con_precio": round(con_precio, 2),
             "precio_promedio": round(soles / con_precio, 2) if con_precio else None,
             "retiro_pendiente": {"id": str(pendiente.id), "cantidad": pendiente.cantidad,
-                                 "fecha_solicitud": pendiente.fecha_solicitud} if pendiente else None,
+                                 "fecha_solicitud": pendiente.fecha_solicitud,
+                                 "fecha_recojo": pendiente.fecha_recojo} if pendiente else None,
         }
     return resultado
 
@@ -983,6 +994,7 @@ def _retiro_salida(retiro, producto=None) -> dict:
         "fecha_resolucion": retiro.fecha_resolucion,
         "resuelto_por_rol": retiro.resuelto_por_rol,
         "nota": retiro.nota,
+        "fecha_recojo": retiro.fecha_recojo,
     }
     if producto is not None:
         salida.update({"producto_nombre": producto.nombre, "productor_nombre": producto.productor_nombre,
@@ -996,16 +1008,17 @@ def listar_retiros(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
 ):
-    """El admin: los retiros del almacén. Los pendientes, del más antiguo al más nuevo (el orden en que se atienden);
-    los demás (entregado, cancelado o todos), los 100 últimos."""
-    if estado not in ("pendiente", "entregado", "cancelado", "todos"):
-        raise HTTPException(status_code=422, detail="Estado no válido: pendiente, entregado, cancelado o todos")
+    """El admin: los retiros del almacén. Los pendientes, por su día de recojo (el que vence antes, primero) y después por
+    antigüedad; los demás (entregado, cancelado, vencido o todos), los 100 últimos."""
+    if estado not in ("pendiente", "entregado", "cancelado", "vencido", "todos"):
+        raise HTTPException(status_code=422, detail="Estado no válido: pendiente, entregado, cancelado, vencido o todos")
     consulta = db.query(models.RetiroAlmacen, models.Producto).join(
         models.Producto, models.Producto.id == models.RetiroAlmacen.producto_id)
     if estado != "todos":
         consulta = consulta.filter(models.RetiroAlmacen.estado == estado)
     if estado == "pendiente":
-        consulta = consulta.order_by(models.RetiroAlmacen.fecha_solicitud.asc())
+        consulta = consulta.order_by(models.RetiroAlmacen.fecha_recojo.asc().nulls_last(),
+                                     models.RetiroAlmacen.fecha_solicitud.asc())
     else:
         consulta = consulta.order_by(models.RetiroAlmacen.fecha_solicitud.desc()).limit(100)
     return [_retiro_salida(r, p) for r, p in consulta.all()]
@@ -1095,7 +1108,14 @@ def pedir_retiro(
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
     """El agricultor pide sacar del almacén parte de su producto para venderlo por su cuenta. Esa cantidad sale del stock
-    en el acto (nadie más puede comprarla) y queda pendiente hasta que el admin se la entregue. Uno pendiente a la vez."""
+    en el acto (nadie más puede comprarla) y queda pendiente hasta que el admin se la entregue o termine el día de recojo
+    que eligió (entonces vence y vuelve a la venta: retiros.vencer_retiros). Uno pendiente a la vez. A los admins les
+    llega un aviso."""
+    hoy = retiros.hoy_en_peru()
+    fecha_recojo = datos.fecha_recojo or retiros.ultimo_dia_valido()
+    if not hoy <= fecha_recojo <= retiros.ultimo_dia_valido():
+        raise HTTPException(status_code=422, detail=f"Elige el día en que pasas a recogerlo: hoy o uno de los próximos "
+                                                    f"{retiros.DIAS_PARA_RECOGER} días.")
     productor_id = _productor_id_del_token(credenciales)
     producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
     unidad = producto.unidad_medida or "kg"
@@ -1113,9 +1133,12 @@ def pedir_retiro(
             detalle = f"En el almacén hay {producto.stock} {unidad} a la venta: retira esa cantidad o menos."
         raise HTTPException(status_code=422, detail=detalle)
     producto.stock -= datos.cantidad
-    retiro = models.RetiroAlmacen(producto_id=producto.id, productor_id=producto.productor_id,
-                                  cantidad=datos.cantidad, estado="pendiente")
+    # El id se pone aquí (y no al insertar) porque el aviso lo lleva y va en la misma transacción.
+    retiro = models.RetiroAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
+                                  cantidad=datos.cantidad, estado="pendiente", fecha_recojo=fecha_recojo,
+                                  solicitado_por=usuario.get("sub"))
     db.add(retiro)
+    retiros.avisar_a_los_admins(db, retiro, producto)
     try:
         db.commit()
     except IntegrityError:  # otro retiro pendiente entró justo antes (índice uq_retiro_pendiente_por_producto)
@@ -1159,6 +1182,8 @@ def cancelar_retiro(
     retiro.resuelto_por_rol = rol
     retiro.resuelto_por = usuario.get("sub")
     retiro.nota = nota
+    if rol == "admin":  # si lo canceló el propio agricultor, no hace falta avisarle
+        retiros.avisar_al_agricultor(db, "retiro_cancelado", retiro, producto, motivo=nota)
     db.commit()
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
     return _retiro_salida(retiro, producto)
@@ -1171,19 +1196,29 @@ def entregar_retiro(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
 ):
-    """El admin confirma que le entregó al agricultor lo que pidió retirar. El stock ya había bajado al pedirlo."""
+    """El admin confirma que le entregó al agricultor lo que pidió retirar. El stock ya había bajado al pedirlo. Al
+    agricultor le llega un aviso y el retiro se sella en la cadena de certificación: ahora mismo si Certificación
+    responde; si no, lo reintenta el hilo de los retiros (retiros.sellar_entregados). Se sella DESPUÉS de guardar la
+    entrega: un retiro que no se entregó nunca queda en la cadena."""
     retiro = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.id == retiro_id).with_for_update().first()
     if not retiro:
         raise HTTPException(status_code=404, detail="Retiro no encontrado")
     if retiro.estado != "pendiente":
         raise HTTPException(status_code=409, detail=f"Este retiro ya está {retiro.estado}.")
+    producto = db.query(models.Producto).filter(models.Producto.id == retiro.producto_id).first()
     retiro.estado = "entregado"
     retiro.fecha_resolucion = datetime.utcnow()
     retiro.resuelto_por_rol = "admin"
     retiro.resuelto_por = usuario.get("sub")
     retiro.nota = datos.nota if datos else None
+    retiros.avisar_al_agricultor(db, "retiro_entregado", retiro, producto, nota=retiro.nota)
     db.commit()
-    producto = db.query(models.Producto).filter(models.Producto.id == retiro.producto_id).first()
+    try:
+        retiros.sellar(db, retiro.id)
+    except Exception:  # noqa: BLE001 - la entrega ya quedó; el sello lo reintenta el hilo
+        db.rollback()
+        logging.getLogger(__name__).warning("No se pudo sellar el retiro %s al entregarlo", retiro.id, exc_info=True)
+    db.refresh(retiro)
     return _retiro_salida(retiro, producto)
 
 

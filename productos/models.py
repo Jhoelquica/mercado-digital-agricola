@@ -3,7 +3,7 @@ from datetime import datetime
 from sqlalchemy import Column, String, Numeric, Integer, DateTime
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
-from sqlalchemy import Column, String, Numeric, Integer, DateTime, ForeignKey, UniqueConstraint, Index, event, text
+from sqlalchemy import Column, String, Numeric, Integer, Date, DateTime, ForeignKey, UniqueConstraint, Index, event, text
 from sqlalchemy.orm import relationship
 
 class Producto(Base):
@@ -188,14 +188,26 @@ class RetiroAlmacen(Base):
     producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False, index=True)
     productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     cantidad = Column(Integer, nullable=False)  # en unidad_medida, entera como el stock del que sale
+    # pendiente → entregado (el admin se lo dio), cancelado (el agricultor, o el admin con motivo) o vencido (pasó su día
+    # de recojo sin entrega: la cantidad vuelve a la venta; lo hace retiros.vencer_retiros).
     estado = Column(String, nullable=False, default="pendiente")
     fecha_solicitud = Column(DateTime, default=datetime.utcnow, nullable=False)
     fecha_resolucion = Column(DateTime, nullable=True)
-    # Quién lo cerró: "admin" (entregado o cancelado) o "productor" (cancelado), y el usuario (sub del token).
+    # Quién lo cerró: "admin" (entregado o cancelado), "productor" (cancelado) o "sistema" (vencido), y el usuario (sub
+    # del token; nulo si venció).
     resuelto_por_rol = Column(String, nullable=True)
     resuelto_por = Column(String, nullable=True)
     # Lo que anotó el admin al entregarlo, o por qué se canceló.
     nota = Column(String, nullable=True)
+    # El día (en Perú) en que el agricultor dijo que pasa a recogerlo: hoy o hasta 7 días adelante. Si termina ese día sin
+    # entrega, vence. Nulo solo en una base de antes: retiros.dar_plazo_a_los_pendientes_de_antes le pone uno al arrancar.
+    fecha_recojo = Column(Date, nullable=True)
+    # Quién lo pidió (sub del token del agricultor): a esa cuenta le llegan los avisos. Nulo en los retiros de antes.
+    solicitado_por = Column(String, nullable=True)
+    # Cuándo salió el aviso de "mañana es tu último día" (nulo: todavía no salió). Sale una sola vez.
+    aviso_por_vencer_en = Column(DateTime, nullable=True)
+    # Cuándo quedó sellado en la cadena de certificación (solo los entregados; nulo: falta sellarlo y se reintenta).
+    sellado_en = Column(DateTime, nullable=True)
 
 
 class BusquedaLog(Base):

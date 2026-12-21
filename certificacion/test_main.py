@@ -330,6 +330,8 @@ def test_los_endpoints_protegidos_por_secreto_rechazan_a_todos_si_el_secreto_no_
     import uuid as _uuid
     protegidos = [
         ("POST", f"/certificacion/{_uuid.uuid4()}/llegada-almacen", {"datos": "llegaron 5 kg"}, "PRODUCTOS_A_CERTIFICACION_SECRETO"),
+        ("POST", f"/certificacion/{_uuid.uuid4()}/eventos-productos",
+         {"evento": "retiro_almacen", "referencia": "r-1", "datos": "volvieron 5 kg"}, "PRODUCTOS_A_CERTIFICACION_SECRETO"),
         ("POST", f"/certificacion/pedido/{_uuid.uuid4()}/certificado", {"productos_ids": []}, "TRANSPORTE_A_CERTIFICACION_SECRETO"),
         ("POST", f"/certificacion/{_uuid.uuid4()}/eventos-internos", {"evento": "verificado_punto_venta"}, "TRANSPORTE_A_CERTIFICACION_SECRETO"),
         ("POST", f"/certificacion/{_uuid.uuid4()}/cosecha-aprobada", {"datos_cosecha": "x"}, "PRODUCTORES_A_CERTIFICACION_SECRETO"),
@@ -492,3 +494,126 @@ def test_un_token_con_un_rol_retirado_no_vale_aunque_no_haya_vencido():
         assert error.status_code == 401 and "desactivada" in error.detail
     else:
         raise AssertionError("un token con rol verificador pasó la validación")
+
+
+# ============ POST /certificacion/{id}/eventos-productos (lo llama Productos: el retiro entregado) ============
+
+def _url_evento_productos(producto_id):
+    return f"/certificacion/{producto_id}/eventos-productos"
+
+
+def _retiro(referencia, datos="Volvieron al agricultor 50 kg de Papa amarilla desde el almacén el 21/12/2026."):
+    return {"evento": "retiro_almacen", "referencia": referencia, "datos": datos}
+
+
+def test_el_retiro_se_sella_al_final_de_la_cadena_con_su_referencia_dentro_del_hash(monkeypatch):
+    _con_secreto_de_productos(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    _sembrar_cadena(producto_id)
+    referencia = str(uuid.uuid4())
+
+    resp = client.post(_url_evento_productos(producto_id), json=_retiro(referencia),
+                       headers={"X-Servicio-Secreto": SECRETO_PRODUCTOS})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"creado": True, "indice": 2}
+    bloque = _bloques(producto_id)[2]
+    assert (bloque.evento, bloque.referencia) == ("retiro_almacen", referencia)
+    db = main.SessionLocal()
+    try:
+        assert verificar_cadena(db, producto_id)["valido"] is True
+    finally:
+        db.close()
+    # Cualquiera puede recalcular el hash con lo que da el historial público, referencia incluida.
+    [publico] = [b for b in client.get(f"/certificacion/{producto_id}/historial").json() if b["indice"] == 2]
+    assert publico["referencia"] == referencia
+    fecha = str(publico["fecha"]).replace("T", " ")
+    assert logica_cadena.calcular_hash(2, producto_id, "retiro_almacen", publico["datos"], fecha,
+                                       publico["hash_anterior"], publico["referencia"]) == publico["hash_actual"]
+    # Cambiar la referencia de un bloque ya sellado rompe la cadena.
+    db = main.SessionLocal()
+    try:
+        db.query(main.models.Bloque).filter(main.models.Bloque.id == bloque.id).update({"referencia": "otra"})
+        db.commit()
+        assert verificar_cadena(db, producto_id)["valido"] is False
+    finally:
+        db.close()
+
+
+def test_los_bloques_de_antes_sin_referencia_dan_el_mismo_hash_que_siempre():
+    producto_id, fecha, anterior = str(uuid.uuid4()), "2026-10-01 10:00:00", logica_cadena.HASH_GENESIS
+    import hashlib
+    viejo = hashlib.sha256(f"0{producto_id}llegada_almacenllegaron 5 kg{fecha}{anterior}".encode()).hexdigest()
+    assert logica_cadena.calcular_hash(0, producto_id, "llegada_almacen", "llegaron 5 kg", fecha, anterior) == viejo
+    assert logica_cadena.calcular_hash(0, producto_id, "llegada_almacen", "llegaron 5 kg", fecha, anterior, None) == viejo
+
+
+def test_el_mismo_retiro_se_sella_una_sola_vez_y_otro_retiro_deja_otro_bloque(monkeypatch):
+    _con_secreto_de_productos(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    headers = {"X-Servicio-Secreto": SECRETO_PRODUCTOS}
+    referencia = str(uuid.uuid4())
+
+    primera = client.post(_url_evento_productos(producto_id), json=_retiro(referencia), headers=headers)
+    segunda = client.post(_url_evento_productos(producto_id), json=_retiro(referencia, "otro texto"), headers=headers)
+    otro_retiro = client.post(_url_evento_productos(producto_id), json=_retiro(str(uuid.uuid4())), headers=headers)
+
+    assert primera.json() == {"creado": True, "indice": 0}
+    assert segunda.status_code == 200 and segunda.json() == {"creado": False, "indice": 0}
+    assert otro_retiro.json() == {"creado": True, "indice": 1}
+    assert [b.datos for b in _bloques(producto_id)][0].startswith("Volvieron al agricultor")
+
+
+def test_dos_sellos_del_mismo_retiro_a_la_vez_dejan_un_solo_bloque():
+    producto_id = str(uuid.uuid4())
+    referencia = str(uuid.uuid4())
+    resultados, errores = [], []
+    salida = threading.Barrier(4)
+
+    def sellar():
+        db = main.SessionLocal()
+        try:
+            salida.wait()
+            resultados.append(main.crear_bloque_unico(db, producto_id, "retiro_almacen", "volvieron 5 kg", referencia)[1])
+        except Exception as error:  # noqa: BLE001 - se comprueba abajo que no haya ninguno
+            errores.append(error)
+        finally:
+            db.close()
+
+    hilos = [threading.Thread(target=sellar) for _ in range(4)]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join()
+
+    assert not errores, errores
+    assert sorted(resultados) == [False, False, False, True]
+    assert len(_bloques(producto_id)) == 1
+
+
+def test_el_evento_de_productos_valida_evento_referencia_y_texto(monkeypatch):
+    _con_secreto_de_productos(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    headers = {"X-Servicio-Secreto": SECRETO_PRODUCTOS}
+    malos = [
+        {"evento": "verificado_punto_venta", "referencia": "r", "datos": "x"},  # ese lo sella Transporte, no Productos
+        {"evento": "llegada_almacen", "referencia": "r", "datos": "x"},
+        {"evento": "retiro_almacen", "referencia": "", "datos": "x"},
+        {"evento": "retiro_almacen", "referencia": "r" * (main.REFERENCIA_MAXIMO + 1), "datos": "x"},
+        {"evento": "retiro_almacen", "referencia": "r", "datos": "   "},
+        {"evento": "retiro_almacen", "referencia": "r", "datos": "x" * (main.DATOS_LLEGADA_MAXIMO + 1)},
+    ]
+    for cuerpo in malos:
+        resp = client.post(_url_evento_productos(producto_id), json=cuerpo, headers=headers)
+        assert resp.status_code == 422, (cuerpo["evento"], resp.text)
+    assert client.post(_url_evento_productos("no-es-un-uuid"), json=_retiro("r"), headers=headers).status_code == 422
+    # El secreto de Transporte no sirve aquí.
+    monkeypatch.setattr(main, "TRANSPORTE_A_CERTIFICACION_SECRETO", "secreto-de-transporte")
+    assert client.post(_url_evento_productos(producto_id), json=_retiro("r"),
+                       headers={"X-Servicio-Secreto": "secreto-de-transporte"}).status_code == 403
+    assert _bloques(producto_id) == []
+
+
+def test_la_migracion_de_la_referencia_es_idempotente():
+    assert migraciones.asegurar_referencia_de_bloques(main.engine) is True
+    assert migraciones.asegurar_referencia_de_bloques(main.engine) is True

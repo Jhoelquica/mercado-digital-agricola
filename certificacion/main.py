@@ -17,8 +17,8 @@ from fastapi.responses import StreamingResponse
 
 from comun.database import Base, engine, SessionLocal, get_db
 import models
-from migraciones import asegurar_indice_unico_de_bloques, asegurar_columna_foto_url
-from logica_cadena import crear_bloque, verificar_cadena, generar_certificado_pedido
+from migraciones import asegurar_indice_unico_de_bloques, asegurar_columna_foto_url, asegurar_referencia_de_bloques
+from logica_cadena import crear_bloque, crear_bloque_unico, verificar_cadena, generar_certificado_pedido
 from comun.auth import secreto_de_servicio_valido
 from fastapi import Header
 import json
@@ -27,6 +27,7 @@ Base.metadata.create_all(bind=engine)
 # create_all() no agrega restricciones a una tabla que ya existe: ver migraciones.py.
 asegurar_indice_unico_de_bloques(engine)
 asegurar_columna_foto_url(engine)
+asegurar_referencia_de_bloques(engine)
 
 app = FastAPI()
 
@@ -55,20 +56,57 @@ class CertificadoPedidoCrear(BaseModel):
 DATOS_LLEGADA_MAXIMO = 600
 
 
+def _texto_del_bloque(valor: str, si_falta: str) -> str:
+    """El texto que va a la cadena: sin espacios de más, sin caracteres nulos y acotado."""
+    limpio = (valor or "").strip()
+    if not limpio:
+        raise ValueError(si_falta)
+    if "\x00" in limpio:
+        raise ValueError("El texto contiene caracteres no válidos")
+    if len(limpio) > DATOS_LLEGADA_MAXIMO:
+        raise ValueError(f"El texto no puede superar {DATOS_LLEGADA_MAXIMO} caracteres")
+    return limpio
+
+
 class LlegadaAlmacenInterno(BaseModel):
     datos: str
 
     @field_validator("datos")
     @classmethod
     def _datos_validos(cls, valor: str) -> str:
+        return _texto_del_bloque(valor, "Indica qué llegó al almacén")
+
+
+# Los eventos que Productos sella con su referencia (lo que no se sella dos veces). retiro_almacen: lo que el admin le
+# entregó al agricultor desde el almacén (los retiros pendientes, cancelados o vencidos no sellan nada).
+EVENTOS_DE_PRODUCTOS = ("retiro_almacen",)
+REFERENCIA_MAXIMO = 80
+
+
+class EventoDeProductos(BaseModel):
+    evento: str
+    referencia: str
+    datos: str
+
+    @field_validator("evento")
+    @classmethod
+    def _evento_permitido(cls, valor: str) -> str:
+        if valor not in EVENTOS_DE_PRODUCTOS:
+            raise ValueError(f"Evento no permitido: {', '.join(EVENTOS_DE_PRODUCTOS)}")
+        return valor
+
+    @field_validator("referencia")
+    @classmethod
+    def _referencia_valida(cls, valor: str) -> str:
         limpio = (valor or "").strip()
-        if not limpio:
-            raise ValueError("Indica qué llegó al almacén")
-        if "\x00" in limpio:
-            raise ValueError("El texto contiene caracteres no válidos")
-        if len(limpio) > DATOS_LLEGADA_MAXIMO:
-            raise ValueError(f"El texto no puede superar {DATOS_LLEGADA_MAXIMO} caracteres")
+        if not limpio or "\x00" in limpio or len(limpio) > REFERENCIA_MAXIMO:
+            raise ValueError(f"La referencia es obligatoria y no puede superar {REFERENCIA_MAXIMO} caracteres")
         return limpio
+
+    @field_validator("datos")
+    @classmethod
+    def _datos_validos(cls, valor: str) -> str:
+        return _texto_del_bloque(valor, "Indica qué se sella")
 
 
 FOTO_URL_MAXIMO = 500
@@ -204,6 +242,21 @@ def registrar_llegada_almacen(
     bloque = crear_bloque(db, str(producto_id), "llegada_almacen", datos.datos)
     return {"creado": True, "indice": bloque.indice}
 
+@app.post("/certificacion/{producto_id}/eventos-productos")
+def registrar_evento_de_productos(
+        producto_id: uuid.UUID,
+        datos: EventoDeProductos,
+        db: Session = Depends(get_db),
+        x_servicio_secreto: str = Header(None)
+):
+    """Llamado por Productos para sellar algo que ocurrió con el producto fuera de la llegada al almacén (hoy, el retiro
+    que el admin le entregó al agricultor). Idempotente por referencia: un reintento, o dos a la vez, dejan un solo
+    bloque y devuelven su índice. Falla cerrado si el secreto no está configurado."""
+    if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTOS_A_CERTIFICACION_SECRETO):
+        raise HTTPException(status_code=403, detail="No autorizado")
+    bloque, creado = crear_bloque_unico(db, str(producto_id), datos.evento, datos.datos, datos.referencia)
+    return {"creado": creado, "indice": bloque.indice}
+
 @app.get("/salud")
 def salud():
     return {"estado": "ok", "servicio": "certificacion"}
@@ -240,6 +293,8 @@ def historial(producto_id: str, db: Session = Depends(get_db)):
             "verificador_nombre": nombres_por_id.get(str(b.verificador_id)) if b.verificador_id else None,
             "verificador_credencial": credenciales_por_id.get(str(b.verificador_id)) if b.verificador_id else None,
             "foto_url": b.foto_url,
+            # Entra en el hash (ver Bloque.referencia): con ella cualquiera puede recalcularlo desde este historial.
+            "referencia": b.referencia,
         }
         for b in bloques
     ]

@@ -5,11 +5,14 @@ from comun.database import SessionLocal
 import avisos_externos
 import models
 from mensajes import (mensaje_cobro, mensaje_envio, mensaje_pago, mensaje_pedido_creado, mensaje_recojo,
-                      mensaje_recojo_anulado_contratado, mensaje_recojo_sin_vehiculo)
+                      mensaje_recojo_anulado_contratado, mensaje_recojo_sin_vehiculo, mensaje_retiro)
 
 
 # Un evento llega por una sola de las 4 colas (cada uno se publica en un solo exchange): basta el nombre del servicio.
 CONSUMIDOR = "notificaciones"
+
+# Lo que le pasa a un retiro del almacén, contado al agricultor que lo pidió (Productos manda su usuario).
+EVENTOS_DE_RETIRO_PARA_EL_AGRICULTOR = ("retiro_cancelado", "retiro_entregado", "retiro_por_vencer", "retiro_vencido")
 
 
 def _guardar_notificacion(tipo: str, mensaje: str, pedido_id: str = None, producto_id: str = None, usuario_id: str = None,
@@ -87,6 +90,13 @@ def _procesar_mensaje(ch, method, properties, body):
     elif evento == "recojo_anulado_contratado" and datos.get("producto_id"):
         _guardar_notificacion(producto_id=datos["producto_id"], rol_destino="admin", tipo=evento,
                               mensaje=mensaje_recojo_anulado_contratado(datos), evento_id=evento_id)
+    elif evento == "retiro_solicitado" and datos.get("producto_id"):
+        # Un retiro nuevo del almacén: para todos los admins (y sus celulares), como el recojo sin vehículo.
+        _guardar_notificacion(producto_id=datos["producto_id"], rol_destino="admin", tipo=evento,
+                              mensaje=mensaje_retiro(datos), evento_id=evento_id)
+    elif evento in EVENTOS_DE_RETIRO_PARA_EL_AGRICULTOR and datos.get("usuario_id") and datos.get("producto_id"):
+        _guardar_notificacion(producto_id=datos["producto_id"], usuario_id=datos["usuario_id"], tipo=evento,
+                              mensaje=mensaje_retiro(datos), evento_id=evento_id)
     elif evento == "pago_a_beneficiario" and datos.get("usuario_id"):
         # El pago semanal a un agricultor o repartidor: Pagos manda a quién avisarle.
         _guardar_notificacion(usuario_id=datos["usuario_id"], tipo=evento, mensaje=mensaje_cobro(datos), evento_id=evento_id)

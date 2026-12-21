@@ -7,12 +7,42 @@ from sqlalchemy.exc import IntegrityError
 HASH_GENESIS = "0" * 64
 
 
-def calcular_hash(indice, producto_id, evento, datos, fecha, hash_anterior) -> str:
-    contenido = f"{indice}{producto_id}{evento}{datos}{fecha}{hash_anterior}"
+def calcular_hash(indice, producto_id, evento, datos, fecha, hash_anterior, referencia=None) -> str:
+    # La referencia va al final y solo si existe: los bloques de antes (sin ella) dan el mismo hash que siempre. Detrás
+    # de hash_anterior, que mide siempre 64 caracteres, no se confunde con el resto.
+    contenido = f"{indice}{producto_id}{evento}{datos}{fecha}{hash_anterior}{referencia or ''}"
     return hashlib.sha256(contenido.encode()).hexdigest()
 
 
 INTENTOS_CREAR_BLOQUE = 5
+
+
+class BloqueYaExiste(Exception):
+    """Otro proceso selló la misma referencia justo antes (índice uq_bloque_producto_evento_referencia)."""
+
+    def __init__(self, bloque):
+        super().__init__(f"Ya existe el bloque {bloque.indice} con esa referencia")
+        self.bloque = bloque
+
+
+def bloque_con_referencia(db, producto_id, evento: str, referencia: str):
+    return db.query(models.Bloque).filter(
+        models.Bloque.producto_id == producto_id,
+        models.Bloque.evento == evento,
+        models.Bloque.referencia == referencia,
+    ).first()
+
+
+def crear_bloque_unico(db, producto_id: str, evento: str, datos: str, referencia: str):
+    """Sella `referencia` una sola vez: (bloque, True) si lo crea, (el que ya estaba, False) si ya existía, aunque dos
+    llamadas lleguen a la vez (la base impide el segundo y aquí se devuelve el primero)."""
+    existente = bloque_con_referencia(db, producto_id, evento, referencia)
+    if existente:
+        return existente, False
+    try:
+        return crear_bloque(db, producto_id, evento, datos, referencia=referencia), True
+    except BloqueYaExiste as ya:
+        return ya.bloque, False
 
 
 def _ultimo_bloque(db, producto_id):
@@ -21,13 +51,17 @@ def _ultimo_bloque(db, producto_id):
     ).order_by(models.Bloque.indice.desc()).first()
 
 
-def crear_bloque(db, producto_id: str, evento: str, datos: str = None, foto_url: str = None) -> models.Bloque:
+def crear_bloque(db, producto_id: str, evento: str, datos: str = None, foto_url: str = None,
+                 referencia: str = None) -> models.Bloque:
     """Agrega un bloque al final de la cadena del producto.
 
     La base exige un índice único por producto (uq_bloque_producto_indice): si otro proceso agregó un
     bloque entre que se leyó el último y se insertó este, el insert falla, se vuelve a leer el último
     (ahora el del otro proceso) y se reintenta con el índice siguiente. Sin esto, dos escrituras
-    simultáneas dejaban dos bloques con el mismo índice y la cadena bifurcada."""
+    simultáneas dejaban dos bloques con el mismo índice y la cadena bifurcada.
+
+    Con `referencia`, si el insert falló porque otro proceso ya selló esa misma referencia, no se reintenta: lanza
+    BloqueYaExiste con ese bloque (ver crear_bloque_unico)."""
     for intento in range(1, INTENTOS_CREAR_BLOQUE + 1):
         ultimo = _ultimo_bloque(db, producto_id)
 
@@ -39,7 +73,7 @@ def crear_bloque(db, producto_id: str, evento: str, datos: str = None, foto_url:
             hash_anterior = HASH_GENESIS
 
         fecha = datetime.utcnow()
-        hash_actual = calcular_hash(indice, producto_id, evento, datos, str(fecha), hash_anterior)
+        hash_actual = calcular_hash(indice, producto_id, evento, datos, str(fecha), hash_anterior, referencia)
 
         nuevo_bloque = models.Bloque(
             producto_id=producto_id,
@@ -50,12 +84,17 @@ def crear_bloque(db, producto_id: str, evento: str, datos: str = None, foto_url:
             hash_anterior=hash_anterior,
             hash_actual=hash_actual,
             foto_url=foto_url,
+            referencia=referencia,
         )
         db.add(nuevo_bloque)
         try:
             db.commit()
         except IntegrityError:
             db.rollback()
+            if referencia is not None:
+                ya_sellado = bloque_con_referencia(db, producto_id, evento, referencia)
+                if ya_sellado:
+                    raise BloqueYaExiste(ya_sellado)
             if intento == INTENTOS_CREAR_BLOQUE:
                 raise HTTPException(
                     status_code=409,
@@ -77,7 +116,7 @@ def verificar_cadena(db, producto_id: str) -> dict:
     for bloque in bloques:
         recalculado = calcular_hash(
             bloque.indice, str(bloque.producto_id), bloque.evento,
-            bloque.datos, str(bloque.fecha), hash_esperado,
+            bloque.datos, str(bloque.fecha), hash_esperado, bloque.referencia,
         )
         if bloque.hash_anterior != hash_esperado or bloque.hash_actual != recalculado:
             return {

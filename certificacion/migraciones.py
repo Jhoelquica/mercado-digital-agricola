@@ -5,7 +5,8 @@ no agrega restricciones a una tabla que ya existe. La restricción UNIQUE(produc
 `bloques` (uq_bloque_producto_indice, ver models.py) evita que dos escrituras simultáneas dejen
 dos bloques con el mismo índice y la cadena bifurcada; en una base creada antes de que existiera,
 hay que agregarla a mano: eso hace asegurar_indice_unico_de_bloques() al arrancar. Lo mismo con la
-columna foto_url de `bloques` (asegurar_columna_foto_url()).
+columna foto_url de `bloques` (asegurar_columna_foto_url()) y con la columna referencia y su índice
+único parcial (asegurar_referencia_de_bloques()).
 """
 import logging
 
@@ -30,6 +31,24 @@ def asegurar_indice_unico_de_bloques(engine) -> bool:
             "bifurcarse ante escrituras simultáneas.",
             NOMBRE_INDICE,
         )
+        return False
+    return True
+
+
+NOMBRE_INDICE_REFERENCIA = "uq_bloque_producto_evento_referencia"
+
+
+def asegurar_referencia_de_bloques(engine) -> bool:
+    """Agrega bloques.referencia y su índice único parcial si faltan (idempotente, varias réplicas a la vez). Nunca
+    lanza: si falla, el servicio arranca igual y lo registra (sellar un retiro fallaría hasta resolverlo)."""
+    try:
+        with engine.begin() as conexion:
+            conexion.execute(text("ALTER TABLE bloques ADD COLUMN IF NOT EXISTS referencia VARCHAR"))
+            conexion.execute(text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {NOMBRE_INDICE_REFERENCIA} ON bloques (producto_id, evento, referencia) "
+                "WHERE referencia IS NOT NULL"))
+    except Exception:
+        logger.exception("No se pudo agregar la columna referencia (o su índice único) a bloques")
         return False
     return True
 

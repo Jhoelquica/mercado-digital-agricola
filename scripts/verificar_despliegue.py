@@ -419,6 +419,9 @@ INDICES_DE_GARANTIA = {
     "pedidos": ("uq_pedidos_pendiente_por_comprador",),
     "pagos": ("uq_pagos_pedido_id", "uq_pagos_culqi_charge_id", "uq_pagos_culqi_charge_id_saldo",
               "uq_intentos_pago_cargo_cobro"),
+    # Un retiro pendiente por producto (etapa 1) y, en la cadena, un bloque por índice y un sello por retiro (etapa 2).
+    "productos": ("uq_retiro_pendiente_por_producto",),
+    "certificacion": ("uq_bloque_producto_indice", "uq_bloque_producto_evento_referencia"),
 }
 
 
@@ -432,7 +435,8 @@ def comprobar_indices(consultar, donde):
     except Exception as error:  # noqa: BLE001 - se informa como FALLA, no rompe el resto del chequeo
         return registrar("FALLA", f"{donde}: índices únicos de las garantías", f"no se pudieron leer: {error}")
     total = sum(len(indices) for indices in INDICES_DE_GARANTIA.values())
-    comprobar(f"{donde}: índices únicos de las garantías (un pendiente por comprador, un pago por pedido, un cargo por pago)",
+    comprobar(f"{donde}: índices únicos de las garantías (un pendiente por comprador, un pago por pedido, un cargo por pago, "
+              "un retiro pendiente por producto, un sello por retiro en la cadena)",
               not faltan, f"{total} de {total}", "faltan: " + ", ".join(faltan))
 
 
