@@ -65,9 +65,11 @@ function ResumenAdmin() {
         </Destacado>
       )}
       {porEntregar > 0 && (
+        // Cuenta retiros, no agricultores: uno puede tener varios (uno por producto).
         <Destacado id="btn-resumen-retiros" urgente={vienenHoy > 0} icono="package-export" alAbrir={() => navegar('/admin/transito')}>
-          {porEntregar} {porEntregar === 1 ? 'agricultor pidió' : 'agricultores pidieron'} retirar producto del almacén: entrégaselo cuando venga
-          {vienenHoy > 0 && (vienenHoy === porEntregar ? (porEntregar === 1 ? ' (viene hoy)' : ' (vienen hoy)') : ` (${vienenHoy} ${vienenHoy === 1 ? 'viene' : 'vienen'} hoy)`)}
+          {porEntregar === 1 ? '1 retiro del almacén por entregar' : `${porEntregar} retiros del almacén por entregar`}
+          {vienenHoy > 0 && (vienenHoy === porEntregar ? (porEntregar === 1 ? ', para hoy' : ', todos para hoy') : ` (${vienenHoy} para hoy)`)}
+          {porEntregar === 1 ? ': entrégaselo al agricultor cuando venga' : ': entrégalos cuando vengan a recogerlos'}
         </Destacado>
       )}
       {porCapacidad > 0 && (
