@@ -6,7 +6,7 @@
 - sella en la cadena de certificación los entregados (bloque retiro_almacen, idempotente por retiro en Certificación).
   Un retiro pendiente, cancelado o vencido nunca se sella.
 
-Cada réplica de Productos (corren 3) tiene un hilo que hace una pasada cada INTERVALO_SEGUNDOS. Ninguna fila se procesa
+Los tres pasos (PASOS) los corre el hilo de trabajos.py, una pasada por minuto en cada réplica. Ninguna fila se procesa
 dos veces: cada paso toma las filas con with_for_update(skip_locked=True) (lo que otra réplica, o un botón, tiene tomado
 se salta y queda para la pasada siguiente) y vuelve a comprobar el estado con la fila ya tomada. El orden de bloqueo es el
 mismo que al pedir y cancelar un retiro (el producto y después el retiro): una pasada y un botón no se trancan entre sí.
@@ -16,20 +16,16 @@ se deshace, el aviso no sale; si se confirma, sale aunque RabbitMQ esté caído.
 """
 import logging
 import os
-import threading
-import time
 from datetime import date, datetime, timedelta
 
 import httpx
 
 import cache
 import models
-from comun.database import SessionLocal
 from eventos import registrar_evento
 
 logger = logging.getLogger("productos.retiros")
 
-INTERVALO_SEGUNDOS = 60
 HORAS_PERU = timedelta(hours=-5)  # Perú no cambia de hora: UTC-5 todo el año
 DIAS_PARA_RECOGER = 7             # el día de recojo: hoy o hasta 7 días adelante
 LOTE = 50                         # filas por paso en cada pasada; lo que sobre, en la siguiente
@@ -193,29 +189,4 @@ def sellar_entregados(db) -> int:
     return sum(1 for retiro_id in ids if sellar(db, retiro_id))
 
 
-# ---------------------------------------------------------------- el hilo
-
 PASOS = (vencer_retiros, avisar_retiros_por_vencer, sellar_entregados)
-
-
-def una_pasada(sesiones=SessionLocal) -> None:
-    """Los tres pasos, cada uno en su sesión: si uno falla, los otros corren igual."""
-    for paso in PASOS:
-        db = sesiones()
-        try:
-            paso(db)
-        except Exception:  # noqa: BLE001 - el hilo no se cae: se reintenta en la pasada siguiente
-            db.rollback()
-            logger.exception("Falló %s de los retiros: se reintenta en la próxima pasada", paso.__name__)
-        finally:
-            db.close()
-
-
-def _siempre():
-    while True:
-        una_pasada()
-        time.sleep(INTERVALO_SEGUNDOS)
-
-
-def lanzar_en_hilo() -> None:
-    threading.Thread(target=_siempre, daemon=True, name="retiros").start()

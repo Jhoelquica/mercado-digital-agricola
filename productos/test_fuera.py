@@ -161,7 +161,7 @@ def test_el_borrador_pone_a_la_venta_solo_una_parte(monkeypatch):
     assert resumen["quedo_fuera"] == 400 and resumen["disponible"] == 400 and resumen["vendido"] == 0
 
 
-def test_el_borrador_no_pone_mas_de_lo_cosechado_ni_menos_de_uno(monkeypatch):
+def test_el_borrador_no_pone_mas_de_lo_cosechado_ni_una_cantidad_negativa(monkeypatch):
     productor_id = uuid.uuid4()
     borrador = _producto(productor_id=productor_id, estado="borrador", stock=1000, cantidad_publicada=None)
     _soy_productor(monkeypatch, productor_id)
@@ -169,8 +169,11 @@ def test_el_borrador_no_pone_mas_de_lo_cosechado_ni_menos_de_uno(monkeypatch):
     de_mas = client.patch(f"/productos/{borrador.id}", json={"stock": 1001}, headers=AUTH)
     assert de_mas.status_code == 422
     assert "Como mucho puedes poner 1000 kg" in de_mas.json()["detail"]
-    assert client.patch(f"/productos/{borrador.id}", json={"stock": 0}, headers=AUTH).status_code == 422
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": -1}, headers=AUTH).status_code == 422
     assert _fila(borrador.id).stock == 1000
+    # 0 sí (2026-12-21, «Lo tengo yo»): todo lo tiene él. Publicar decide si puede salir así (test_lo_tengo_yo.py).
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": 0}, headers=AUTH).status_code == 200
+    assert _fila(borrador.id).stock == 0
 
 
 def test_el_borrador_descuenta_lo_ya_vendido_fuera(monkeypatch):
@@ -444,7 +447,7 @@ def test_la_cadena_dice_que_parte_de_la_cosecha_se_vende_fuera(monkeypatch):
                         headers=AUTH)
 
     assert resp.status_code == 200, resp.text
-    assert "De su cosecha de 1000 kg, el productor puso 600 a la venta en ChakraShop" in llamadas[0]
+    assert "De su cosecha de 1000 kg, el productor mandó 600 al almacén: el resto lo tiene él." in llamadas[0]
 
 
 def test_la_migracion_copia_lo_cosechado_solo_en_los_borradores_de_antes():

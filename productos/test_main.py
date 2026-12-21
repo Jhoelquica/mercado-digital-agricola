@@ -497,6 +497,8 @@ def test_confirmar_llegada_publica_un_evento_por_cada_reserva(monkeypatch):
 
     assert len(anotados) == 3
     llegada, *eventos = anotados
+    # envio_almacen_id (2026-12-21): cada envío al almacén tiene su llegada; este es el primero, nacido al confirmar.
+    assert uuid.UUID(llegada.pop("envio_almacen_id"))
     assert llegada == {"evento": "llegada_almacen", "producto_id": str(producto.id), "productor_id": str(producto.productor_id),
                        "cantidad_recibida": producto.stock}
     for evento in eventos:

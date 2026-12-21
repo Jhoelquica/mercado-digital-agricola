@@ -30,7 +30,8 @@ Qué comprueba:
   - Conciliación (scripts/conciliacion.py, en el clúster o en compose): pagos, pedidos, envíos y recojos coinciden entre
     servicios, y ningún evento espera más de 5 minutos en una bandeja de salida (AVISO si no).
   - Garantías en la base (en el clúster o en compose): existen los índices únicos de un pedido pendiente por comprador,
-    un pago por pedido y un cargo de Culqi por pago (FALLA si falta alguno).
+    un pago por pedido, un cargo de Culqi por pago, un retiro pendiente, una oferta directa y un envío al almacén en
+    camino por producto, y un sello por referencia en la cadena (FALLA si falta alguno).
   - Transferencias: ninguna lleva más de HORAS_MAX_REVISION (12) horas en revisión esperando al admin (AVISO si no).
   - Opcional: si defines VERIFICAR_EMAIL y VERIFICAR_PASSWORD (variables de entorno, nunca por línea de comandos) prueba el login.
 
@@ -420,7 +421,9 @@ INDICES_DE_GARANTIA = {
     "pagos": ("uq_pagos_pedido_id", "uq_pagos_culqi_charge_id", "uq_pagos_culqi_charge_id_saldo",
               "uq_intentos_pago_cargo_cobro"),
     # Un retiro pendiente por producto (etapa 1) y, en la cadena, un bloque por índice y un sello por retiro (etapa 2).
-    "productos": ("uq_retiro_pendiente_por_producto",),
+    # «Lo tengo yo» (etapa 2): una oferta directa por producto y un solo envío en camino al almacén por producto.
+    "productos": ("uq_retiro_pendiente_por_producto", "uq_oferta_directa_producto",
+                  "uq_envio_almacen_en_camino_por_producto"),
     "certificacion": ("uq_bloque_producto_indice", "uq_bloque_producto_evento_referencia"),
 }
 
@@ -436,7 +439,8 @@ def comprobar_indices(consultar, donde):
         return registrar("FALLA", f"{donde}: índices únicos de las garantías", f"no se pudieron leer: {error}")
     total = sum(len(indices) for indices in INDICES_DE_GARANTIA.values())
     comprobar(f"{donde}: índices únicos de las garantías (un pendiente por comprador, un pago por pedido, un cargo por pago, "
-              "un retiro pendiente por producto, un sello por retiro en la cadena)",
+              "un retiro pendiente por producto, una oferta directa y un envío en camino por producto, un sello por "
+              "referencia en la cadena)",
               not faltan, f"{total} de {total}", "faltan: " + ", ".join(faltan))
 
 

@@ -3,7 +3,7 @@ from datetime import datetime
 from sqlalchemy import Column, String, Numeric, Integer, DateTime
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
-from sqlalchemy import Column, String, Numeric, Integer, Date, DateTime, ForeignKey, UniqueConstraint, Index, event, text
+from sqlalchemy import Boolean, Column, String, Numeric, Integer, Date, DateTime, ForeignKey, UniqueConstraint, Index, event, text
 from sqlalchemy.orm import relationship
 
 class Producto(Base):
@@ -126,6 +126,10 @@ class Reserva(Base):
     # compra: no aparta stock, solo informa al agricultor y al Admin cuánto se pide.
     cantidad = Column(Numeric(10, 2), nullable=True)
     unidad = Column(String, nullable=True)
+    # Cuándo salió su aviso de "ya llegó al almacén" (nulo: todavía espera). Con varios envíos al almacén por producto
+    # (2026-12-21), cada llegada avisa solo a las reservas que esperan; quien ya fue avisado y vuelve a reservar (otro
+    # envío en camino) reusa su fila y espera de nuevo.
+    avisada_en = Column(DateTime, nullable=True)
 
 class UnidadAlternativa(Base):
     """Una unidad adicional en la que se puede comprar un Producto, con su propio precio — no
@@ -208,6 +212,66 @@ class RetiroAlmacen(Base):
     aviso_por_vencer_en = Column(DateTime, nullable=True)
     # Cuándo quedó sellado en la cadena de certificación (solo los entregados; nulo: falta sellarlo y se reintenta).
     sellado_en = Column(DateTime, nullable=True)
+
+
+class OfertaDirecta(Base):
+    """«Lo tengo yo» (decisiones del usuario del 2026-12-21): la parte de su cosecha que el agricultor ofrece en
+    ChakraShop y entrega él mismo, sin pasar por el almacén. Una por producto, con su propio stock: sale de «Te queda por
+    vender» (lo que tiene él) y quitarla lo devuelve ahí; una venta por su cuenta nunca la toca.
+    Sin ubicación a propósito: dónde está y hasta dónde llega lo guarda Pedidos en el perfil de entrega del agricultor,
+    que solo ve él. Los compradores la ven solo con la venta directa abierta (ofertas.venta_directa_activa).
+    - stock: lo que se puede comprar ahora. Baja con cada pedido directo y vuelve si el pedido se cancela.
+    - asignada: lo que el agricultor puso en la oferta y no quitó. asignada - stock es lo vendido (neto de devoluciones),
+      así que «Te queda por vender» resta asignada."""
+    __tablename__ = "ofertas_directas"
+    __table_args__ = (
+        UniqueConstraint("producto_id", name="uq_oferta_directa_producto"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False)
+    productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)  # copia de Producto.productor_id
+    stock = Column(Integer, nullable=False, default=0)      # en unidad_medida, entero como el stock del almacén
+    asignada = Column(Integer, nullable=False, default=0)
+    fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
+    fecha_actualizacion = Column(DateTime, default=datetime.utcnow, nullable=False)
+    # Cuándo quedó sellado su bloque «En venta directo del agricultor» en la cadena (nulo: falta, y se reintenta). Se
+    # sella una vez, cuando la oferta sale a la venta de verdad: producto publicado, con stock y la venta directa abierta.
+    sellado_en = Column(DateTime, nullable=True)
+
+
+class EnvioAlmacen(Base):
+    """Cada vez que el agricultor manda parte de su cosecha al almacén (decisiones del usuario del 2026-12-21): el
+    primero al publicar (al_publicar: lo que puso en el borrador para el almacén) y otro con cada «Mandar al almacén»,
+    que sale de «Te queda por vender».
+    Viaja (en_camino) hasta que el admin confirma cuánto llegó (recibido): eso SUMA al stock del almacén y sella su
+    propio bloque en la cadena. Las reglas de la primera llegada valen para todas: no se recibe más de lo mandado, y si
+    llega menos, la diferencia (merma) queda escrita en su bloque y no vuelve a «Te queda por vender».
+    Un solo envío en camino por producto a la vez: la base lo impide aunque dos lleguen juntos.
+    El primer envío de un producto conserva lo de siempre: mientras viaja, el producto está en_transito y su stock es lo
+    declarado; al llegar, el stock pasa a ser lo recibido."""
+    __tablename__ = "envios_almacen"
+    __table_args__ = (
+        Index("uq_envio_almacen_en_camino_por_producto", "producto_id", unique=True,
+              postgresql_where=text("estado = 'en_camino'")),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False, index=True)
+    productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)  # copia de Producto.productor_id
+    cantidad = Column(Integer, nullable=False)  # lo que mandó, en unidad_medida
+    # True: el que nació al publicar (su cantidad es cantidad_publicada, que ya no está en «Te queda por vender»).
+    # False: un «Mandar al almacén» posterior, que se resta de «Te queda por vender».
+    al_publicar = Column(Boolean, nullable=False, default=False)
+    estado = Column(String, nullable=False, default="en_camino")  # en_camino | recibido
+    fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
+    # Quién lo mandó (sub del token del agricultor). Nulo en el primero de los productos que ya viajaban antes.
+    solicitado_por = Column(String, nullable=True)
+    # Lo que comprobó el admin al recibirlo.
+    cantidad_recibida = Column(Integer, nullable=True)
+    observaciones = Column(String, nullable=True)
+    fecha_llegada = Column(DateTime, nullable=True)
+    recibido_por = Column(String, nullable=True)
 
 
 class BusquedaLog(Base):

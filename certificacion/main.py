@@ -77,9 +77,13 @@ class LlegadaAlmacenInterno(BaseModel):
         return _texto_del_bloque(valor, "Indica qué llegó al almacén")
 
 
-# Los eventos que Productos sella con su referencia (lo que no se sella dos veces). retiro_almacen: lo que el admin le
-# entregó al agricultor desde el almacén (los retiros pendientes, cancelados o vencidos no sellan nada).
-EVENTOS_DE_PRODUCTOS = ("retiro_almacen",)
+# Los eventos que Productos sella con su referencia (lo que no se sella dos veces):
+# - retiro_almacen: lo que el admin le entregó al agricultor desde el almacén (los retiros pendientes, cancelados o
+#   vencidos no sellan nada);
+# - llegada_almacen: la llegada de cada «Mandar al almacén» (2026-12-21), con su merma si llegó menos. La primera llegada
+#   (el envío de cuando se publicó) va por /llegada-almacen, sin referencia;
+# - venta_directa: el producto salió a la venta directo del agricultor, sin pasar por el almacén («Lo tengo yo»).
+EVENTOS_DE_PRODUCTOS = ("retiro_almacen", "llegada_almacen", "venta_directa")
 REFERENCIA_MAXIMO = 80
 
 
@@ -226,15 +230,16 @@ def registrar_llegada_almacen(
     Hasta ahora esa llegada no dejaba ningún rastro: el producto pasaba a "disponible" sin cantidad
     recibida y sin evento en la cadena que escanea el comprador.
 
-    Idempotente: un producto tiene un solo evento de llegada, así que un reintento (por ejemplo, tras un
-    fallo de Productos justo después de esta llamada) no duplica el bloque. Falla cerrado si el secreto
-    no está configurado."""
+    Idempotente: un producto tiene una sola PRIMERA llegada, así que un reintento (por ejemplo, tras un fallo de
+    Productos justo después de esta llamada) no duplica el bloque. Las llegadas de cada «Mandar al almacén» van por
+    /eventos-productos con su referencia y no cuentan aquí. Falla cerrado si el secreto no está configurado."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTOS_A_CERTIFICACION_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
 
     existente = db.query(models.Bloque).filter(
         models.Bloque.producto_id == producto_id,
         models.Bloque.evento == "llegada_almacen",
+        models.Bloque.referencia.is_(None),
     ).first()
     if existente:
         return {"creado": False, "indice": existente.indice}
@@ -249,9 +254,9 @@ def registrar_evento_de_productos(
         db: Session = Depends(get_db),
         x_servicio_secreto: str = Header(None)
 ):
-    """Llamado por Productos para sellar algo que ocurrió con el producto fuera de la llegada al almacén (hoy, el retiro
-    que el admin le entregó al agricultor). Idempotente por referencia: un reintento, o dos a la vez, dejan un solo
-    bloque y devuelven su índice. Falla cerrado si el secreto no está configurado."""
+    """Llamado por Productos para sellar lo que ocurre con el producto después de su primera llegada al almacén (ver
+    EVENTOS_DE_PRODUCTOS). Idempotente por referencia: un reintento, o dos a la vez, dejan un solo bloque y devuelven su
+    índice. Falla cerrado si el secreto no está configurado."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTOS_A_CERTIFICACION_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
     bloque, creado = crear_bloque_unico(db, str(producto_id), datos.evento, datos.datos, datos.referencia)

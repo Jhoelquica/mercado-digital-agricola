@@ -11,6 +11,7 @@ import sys
 import unicodedata
 import uuid
 import httpx
+from typing import Literal
 from datetime import date, datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -25,7 +26,8 @@ from comun.auth import secreto_de_servicio_valido
 from fastapi.security import HTTPAuthorizationCredentials
 from comun.database import Base, engine, SessionLocal, get_db
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import completar_cantidad_cosechada, separar_fecha_de_creacion, dar_plazo_a_los_pendientes_de_antes
+from migraciones import (completar_cantidad_cosechada, separar_fecha_de_creacion, dar_plazo_a_los_pendientes_de_antes,
+                         crear_envios_de_los_que_viajan, marcar_reservas_ya_avisadas)
 import models
 from sqlalchemy import case, func
 from fastapi import FastAPI, Depends, HTTPException, Header, Query
@@ -34,7 +36,9 @@ from fastapi import UploadFile, File
 from minio_client import subir_imagen, asegurar_bucket_publico
 import pybreaker
 import cache
+import ofertas
 import retiros
+import trabajos
 from eventos import EXCHANGE as EXCHANGE_DE_EVENTOS, registrar_evento
 from comun import bandeja_salida
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
@@ -46,6 +50,8 @@ agregar_columnas_faltantes(engine, Base)
 separar_fecha_de_creacion(engine)
 completar_cantidad_cosechada(engine)
 dar_plazo_a_los_pendientes_de_antes(engine)  # los retiros pendientes de antes: 7 días
+crear_envios_de_los_que_viajan(engine)  # el primer envío al almacén de los productos que ya viajaban
+marcar_reservas_ya_avisadas(engine)  # después de crear los envíos: no toca las reservas que esperan uno
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 
@@ -258,10 +264,26 @@ class ResenaCrear(BaseModel):
 CANTIDAD_MAXIMA_LINEA = 1_000_000
 
 
+# De dónde sale lo que se compra (2026-12-21): del almacén (el stock del producto, lo de siempre) o de la oferta directa
+# del agricultor («Lo tengo yo», su propio stock). Un pedido es de un solo origen; sin origen, es del almacén.
+Origen = Literal["almacen", "directo"]
+
+
 class DescontarStock(BaseModel):
     cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
 
 class ReponerStock(BaseModel):
+    cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
+    origen: Origen = "almacen"
+
+
+class OfertaDirectaCambiar(BaseModel):
+    """Cuánto ofrece el agricultor para entregarlo él mismo (en la unidad del producto). 0 = quitar la oferta."""
+    cantidad: int = Field(ge=0, le=CANTIDAD_MAXIMA_LINEA)
+
+
+class EnvioAlmacenCrear(BaseModel):
+    """«Mandar al almacén»: cuánto de lo que le queda manda el agricultor (en la unidad del producto)."""
     cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
 
 
@@ -343,6 +365,7 @@ class LineaDescuento(BaseModel):
 
 class DescontarLote(BaseModel):
     lineas: list[LineaDescuento] = Field(min_length=1, max_length=100)
+    origen: Origen = "almacen"
 
 class OrdenImagen(BaseModel):
     orden: int
@@ -419,8 +442,9 @@ def lanzar_relevo_de_eventos():
 
 
 @app.on_event("startup")
-def lanzar_hilo_de_los_retiros():
-    retiros.lanzar_en_hilo()  # vence los retiros, avisa el día antes y sella los entregados (una pasada por minuto)
+def lanzar_hilo_de_los_trabajos():
+    # Una pasada por minuto: vence los retiros, avisa el día antes y sella los entregados; sella las ofertas directas.
+    trabajos.lanzar_en_hilo()
 
 
 @app.on_event("startup")
@@ -539,11 +563,18 @@ def reponer_stock(producto_id: str, datos: ReponerStock, x_servicio_secreto: str
     if not secreto_de_servicio_valido(x_servicio_secreto, PAGOS_A_PRODUCTOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
 
-    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
+    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).with_for_update().first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
-    producto.stock += datos.cantidad
+    if datos.origen == "directo":
+        # A la oferta de la que salió, aunque la venta directa esté cerrada (ver reponer_stock_lote).
+        oferta = _ofertas_bloqueadas(db, [producto.id]).get(producto.id)
+        if oferta is None:
+            raise HTTPException(status_code=404, detail="Este producto no tiene oferta directa")
+        oferta.stock += datos.cantidad
+    else:
+        producto.stock += datos.cantidad
     db.commit()
     db.refresh(producto)
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))
@@ -703,6 +734,22 @@ def precio_referencia(nombre_producto: str, db: Session = Depends(get_db)):
     promedio = sum(float(precio) for precio, _productor_id in filas) / len(filas)
     return {**respuesta, "precio_promedio": round(promedio, 2)}
 
+def _ofertas_y_envios_visibles(db: Session, ids) -> tuple[dict, dict]:
+    """Lo que el catálogo y el detalle muestran de cada origen (2026-12-21), con una consulta por tabla:
+    - oferta_directa: {producto_id: {"stock"}} de las ofertas con stock, SOLO con la venta directa abierta. Nunca dice
+      dónde está el agricultor: eso no está aquí.
+    - en_camino: {producto_id: cantidad} del envío que viene al almacén (lo que se puede reservar con el almacén en 0)."""
+    if not ids:
+        return {}, {}
+    visibles = {}
+    if ofertas.venta_directa_activa():
+        visibles = {str(o.producto_id): {"stock": o.stock} for o in db.query(models.OfertaDirecta).filter(
+            models.OfertaDirecta.producto_id.in_(ids), models.OfertaDirecta.stock > 0).all()}
+    en_camino = {str(e.producto_id): e.cantidad for e in db.query(models.EnvioAlmacen).filter(
+        models.EnvioAlmacen.producto_id.in_(ids), models.EnvioAlmacen.estado == "en_camino").all()}
+    return visibles, en_camino
+
+
 @app.get("/productos")
 def listar_productos(db: Session = Depends(get_db)):
     # Cache-aside: catálogo completo, TTL corto (ver cache.TTL_SEGUNDOS). Cualquier acción que
@@ -751,6 +798,7 @@ def listar_productos(db: Session = Depends(get_db)):
             "precio": u.precio,
             "factor_a_base": u.factor_a_base,
         })
+    ofertas_visibles, en_camino = _ofertas_y_envios_visibles(db, [p.id for p in productos])
 
     resultado = [
         {
@@ -774,6 +822,9 @@ def listar_productos(db: Session = Depends(get_db)):
             "registro_produccion_id": p.registro_produccion_id,
             "unidades_alternativas": alternativas_a_la_venta(p, unidades_por_producto.get(str(p.id), [])),
             "unidades_permitidas": unidades_permitidas_de(p),
+            # «Lo tengo yo» (2026-12-21): stock es el del almacén; esto, lo que el agricultor entrega él mismo.
+            "oferta_directa": ofertas_visibles.get(str(p.id)),
+            "en_camino": en_camino.get(str(p.id)),
         }
         for p in productos
     ]
@@ -784,7 +835,9 @@ def listar_productos(db: Session = Depends(get_db)):
 # vez). Va antes de /productos/{producto_id}, que se comería "mis-reservas" como id.
 @app.get("/productos/mis-reservas")
 def mis_reservas(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("comprador"))):
-    filas = db.query(models.Reserva).filter(models.Reserva.comprador_id == usuario.get("sub")).all()
+    # Solo las que esperan: las ya avisadas (su producto llegó) no le dicen "te avisaremos".
+    filas = db.query(models.Reserva).filter(models.Reserva.comprador_id == usuario.get("sub"),
+                                            models.Reserva.avisada_en.is_(None)).all()
     return {"productos": sorted(str(r.producto_id) for r in filas),
             # H7: cuánto pidió en cada una (para decirle "reservaste 2 sacos")
             "reservas": [{"producto_id": str(r.producto_id), "cantidad": float(r.cantidad) if r.cantidad is not None else None,
@@ -864,8 +917,37 @@ def _quedo_fuera_de_la_cosecha(producto) -> int:
     return max(0, producto.cantidad_cosechada - puesta)
 
 
+def _oferta_salida(oferta) -> dict:
+    return {"stock": oferta.stock, "asignada": oferta.asignada, "vendido": oferta.asignada - oferta.stock,
+            "sellada": oferta.sellado_en is not None}
+
+
+def _envio_salida(envio, producto=None) -> dict:
+    salida = {
+        "id": str(envio.id),
+        "producto_id": str(envio.producto_id),
+        "cantidad": envio.cantidad,
+        "al_publicar": envio.al_publicar,
+        "estado": envio.estado,
+        "fecha_creacion": envio.fecha_creacion,
+        "cantidad_recibida": envio.cantidad_recibida,
+        "merma": envio.cantidad - envio.cantidad_recibida if envio.cantidad_recibida is not None else None,
+        "observaciones": envio.observaciones,
+        "fecha_llegada": envio.fecha_llegada,
+    }
+    if producto is not None:
+        salida.update({"producto_nombre": producto.nombre, "productor_nombre": producto.productor_nombre,
+                       "unidad_medida": producto.unidad_medida or "kg"})
+    return salida
+
+
 def resumenes_fuera(db: Session, productos) -> dict:
-    """{producto_id: resumen} de lo que cada producto tiene fuera de ChakraShop, con tres consultas para todos juntos."""
+    """{producto_id: resumen} de lo que cada producto tiene fuera del almacén, con pocas consultas para todos juntos.
+
+    «Te queda por vender» (disponible) es lo que el agricultor tiene y todavía no comprometió (decisiones del
+    2026-12-21): lo que no mandó al almacén al publicar (quedo_fuera) más lo que retiró del almacén, menos lo que vendió
+    por su cuenta, lo que mandó después al almacén («Mandar al almacén») y lo que puso en su oferta directa (asignada: lo
+    que sigue en la oferta más lo que ya se vendió así). La merma de un envío no vuelve: se mandó y no llegó."""
     ids = [p.id for p in productos]
     if not ids:
         return {}
@@ -892,18 +974,37 @@ def resumenes_fuera(db: Session, productos) -> dict:
         str(r.producto_id): r for r in db.query(models.RetiroAlmacen).filter(
             models.RetiroAlmacen.producto_id.in_(ids), models.RetiroAlmacen.estado == "pendiente").all()
     }
+    enviados = {
+        str(producto_id): int(total)
+        for producto_id, total in db.query(models.EnvioAlmacen.producto_id, func.sum(models.EnvioAlmacen.cantidad))
+        .filter(models.EnvioAlmacen.producto_id.in_(ids), models.EnvioAlmacen.al_publicar.is_(False))
+        .group_by(models.EnvioAlmacen.producto_id).all()
+    }
+    en_camino = {
+        str(e.producto_id): e for e in db.query(models.EnvioAlmacen).filter(
+            models.EnvioAlmacen.producto_id.in_(ids), models.EnvioAlmacen.estado == "en_camino").all()
+    }
+    ofertas_directas = {
+        str(o.producto_id): o for o in db.query(models.OfertaDirecta).filter(models.OfertaDirecta.producto_id.in_(ids)).all()
+    }
     resultado = {}
     for p in productos:
         clave = str(p.id)
         vendido, soles, con_precio, cuantas = ventas.get(clave, (0.0, 0.0, 0.0, 0))
         quedo = _quedo_fuera_de_la_cosecha(p)
         retirado = retirados.get(clave, 0)
+        enviado = enviados.get(clave, 0)
+        oferta = ofertas_directas.get(clave)
+        asignada = oferta.asignada if oferta else 0
         pendiente = pendientes.get(clave)
+        envio = en_camino.get(clave)
         resultado[clave] = {
-            "quedo_fuera": quedo,          # de la cosecha, lo que no puso a la venta aquí
+            "quedo_fuera": quedo,          # de la cosecha, lo que no mandó al almacén al publicar
             "retirado": retirado,          # lo que sacó del almacén (retiros entregados)
             "vendido": round(vendido, 2),  # lo registrado como vendido fuera (sin las anuladas)
-            "disponible": round(max(0.0, quedo + retirado - vendido), 2),
+            "enviado_al_almacen": enviado,  # lo que mandó después de publicar («Mandar al almacén»)
+            # «Te queda por vender»
+            "disponible": round(max(0.0, quedo + retirado - vendido - enviado - asignada), 2),
             "ventas": cuantas,
             "ingreso": round(soles, 2),    # solo de las ventas con precio
             "cantidad_con_precio": round(con_precio, 2),
@@ -911,6 +1012,8 @@ def resumenes_fuera(db: Session, productos) -> dict:
             "retiro_pendiente": {"id": str(pendiente.id), "cantidad": pendiente.cantidad,
                                  "fecha_solicitud": pendiente.fecha_solicitud,
                                  "fecha_recojo": pendiente.fecha_recojo} if pendiente else None,
+            "oferta_directa": _oferta_salida(oferta) if oferta else None,  # «Lo tengo yo»
+            "envio_en_camino": _envio_salida(envio) if envio else None,
         }
     return resultado
 
@@ -921,23 +1024,38 @@ def _numero_legible(valor) -> str:
 
 
 def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
-    """Cuánto de la cosecha pone el agricultor a la venta en ChakraShop: al menos 1 y, como mucho, lo cosechado menos lo
-    que ya registró como vendido fuera (eso ya no lo tiene)."""
+    """Cuánto de la cosecha manda el agricultor al almacén al publicar: 0 si todo lo tiene él (para su oferta directa o
+    para venderlo por su cuenta) y, como mucho, lo cosechado menos lo que ya registró como vendido fuera y lo que puso en
+    su oferta directa (eso ya no lo puede mandar)."""
     unidad = producto.unidad_medida or "kg"
     if producto.cantidad_cosechada is None:
         raise HTTPException(status_code=422, detail="Este borrador no guarda cuánto se cosechó: no se puede cambiar la cantidad.")
-    if stock < 1:
-        raise HTTPException(status_code=422, detail=f"Pon a la venta al menos 1 {unidad}.")
-    vendido = resumenes_fuera(db, [producto])[str(producto.id)]["vendido"]
-    maximo = math.floor(producto.cantidad_cosechada - vendido)
+    if stock < 0:
+        raise HTTPException(status_code=422, detail="La cantidad no puede ser negativa.")
+    resumen = resumenes_fuera(db, [producto])[str(producto.id)]
+    vendido = resumen["vendido"]
+    ofrecido = resumen["oferta_directa"]["asignada"] if resumen["oferta_directa"] else 0
+    maximo = math.floor(producto.cantidad_cosechada - vendido - ofrecido)
     if stock > maximo:
+        partes = []
         if vendido:
+            partes.append(f"ya registraste {_numero_legible(vendido)} como vendidos fuera")
+        if ofrecido:
+            partes.append(f"ofreces {ofrecido} para entregarlos tú")
+        if partes:
             detalle = (f"Como mucho puedes poner {max(maximo, 0)} {unidad}: cosechaste {producto.cantidad_cosechada} "
-                       f"y ya registraste {_numero_legible(vendido)} como vendidos fuera.")
+                       f"y {' y '.join(partes)}.")
         else:
             detalle = f"Como mucho puedes poner {maximo} {unidad}: es lo que cosechaste."
         raise HTTPException(status_code=422, detail=detalle)
     return stock
+
+
+def _no_alcanza(queda: float, unidad: str, para: str) -> str:
+    """El 422 de cuando se quiere comprometer más de lo que le queda por vender."""
+    if queda <= 0:
+        return f"No te queda nada por vender de esta cosecha: no puedes {para}."
+    return f"Solo te quedan {_numero_legible(queda)} {unidad} por vender: no puedes {para} más que eso."
 
 
 def _productor_id_del_token(credenciales: HTTPAuthorizationCredentials) -> str:
@@ -1031,18 +1149,21 @@ def fuera_de_un_producto(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    """El agricultor: lo que tiene fuera de ChakraShop de este producto, sus ventas fuera (también las anuladas) y sus
-    retiros del almacén, de lo más nuevo a lo más viejo."""
+    """El agricultor: lo que tiene fuera de ChakraShop de este producto, sus ventas fuera (también las anuladas), sus
+    retiros del almacén y lo que mandó al almacén (cada envío, con lo que llegó), de lo más nuevo a lo más viejo."""
     productor_id = _productor_id_del_token(credenciales)
     producto = _producto_del_productor(db, producto_id, productor_id)
     ventas = db.query(models.VentaFuera).filter(models.VentaFuera.producto_id == producto.id).order_by(
         models.VentaFuera.fecha_venta.desc(), models.VentaFuera.fecha_registro.desc()).all()
     retiros = db.query(models.RetiroAlmacen).filter(models.RetiroAlmacen.producto_id == producto.id).order_by(
         models.RetiroAlmacen.fecha_solicitud.desc()).all()
+    envios = db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.producto_id == producto.id).order_by(
+        models.EnvioAlmacen.fecha_creacion.desc()).all()
     return {
         "resumen": resumenes_fuera(db, [producto])[str(producto.id)],
         "ventas": [_venta_fuera_salida(v) for v in ventas],
         "retiros": [_retiro_salida(r) for r in retiros],
+        "envios": [_envio_salida(e) for e in envios],
     }
 
 
@@ -1059,7 +1180,8 @@ def registrar_venta_fuera(
     productor_id = _productor_id_del_token(credenciales)
     fecha = _fecha_de_venta_valida(datos.fecha_venta)
     producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
-    disponible = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
+    resumen = resumenes_fuera(db, [producto])[str(producto.id)]
+    disponible = resumen["disponible"]
     unidad = producto.unidad_medida or "kg"
     if datos.cantidad > disponible:
         if disponible <= 0:
@@ -1067,6 +1189,9 @@ def registrar_venta_fuera(
                        "como venta fuera: si quieres venderlo por tu cuenta, retíralo primero del almacén.")
         else:
             detalle = f"Solo te quedan {_numero_legible(disponible)} {unidad} fuera de ChakraShop."
+        if resumen["oferta_directa"] and resumen["oferta_directa"]["stock"] > 0:
+            # Una venta por su cuenta nunca toca su oferta directa (decisión del 2026-12-21): primero la baja.
+            detalle += " Lo que ofreces para entregarlo tú tampoco: bájalo primero de tu oferta."
         raise HTTPException(status_code=422, detail=detalle)
     venta = models.VentaFuera(producto_id=producto.id, productor_id=producto.productor_id, cantidad=datos.cantidad,
                               precio_unitario=datos.precio_unitario, fecha_venta=fecha)
@@ -1222,6 +1347,135 @@ def entregar_retiro(
     return _retiro_salida(retiro, producto)
 
 
+# ============ «LO TENGO YO»: OFERTA DIRECTA Y ENVÍOS AL ALMACÉN (decisiones del 2026-12-21) ============
+# Van antes de GET /productos/{producto_id}, que tomaría "venta-directa" o "envios-almacen" como un id.
+
+@app.get("/productos/venta-directa")
+def estado_de_la_venta_directa():
+    """Si la venta directa del agricultor está abierta (el interruptor). Público: las pantallas lo usan para decidir qué
+    mostrar; quien decide de verdad son el catálogo, el descuento de stock y Pedidos."""
+    return {"activa": ofertas.venta_directa_activa()}
+
+
+def _envio_en_camino(db: Session, producto_id, bloquear: bool = False):
+    consulta = db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.producto_id == producto_id,
+                                                     models.EnvioAlmacen.estado == "en_camino")
+    if bloquear:
+        consulta = consulta.with_for_update()
+    return consulta.first()
+
+
+@app.put("/productos/{producto_id}/oferta-directa")
+def cambiar_oferta_directa(
+        producto_id: uuid.UUID,
+        datos: OfertaDirectaCambiar,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """«Lo tengo yo»: cuánto ofrece el agricultor para entregarlo él mismo (0 = quitar la oferta). Lo que sube sale de
+    «Te queda por vender»; lo que baja vuelve ahí. Lo ya vendido no se toca: si de 100 se vendieron 30 y pone 20, quedan
+    20 a la venta y 50 vuelven a lo suyo. Se puede preparar en el borrador y con la venta directa cerrada (los
+    compradores la ven recién cuando se abre).
+    El producto se bloquea primero (y después la oferta, como al descontar un pedido): una venta por su cuenta, un pedido
+    directo o un «Mandar al almacén» a la vez no pueden usar dos veces lo mismo."""
+    productor_id = _productor_id_del_token(credenciales)
+    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
+    oferta = db.query(models.OfertaDirecta).filter(
+        models.OfertaDirecta.producto_id == producto.id).with_for_update().first()
+    diferencia = datos.cantidad - (oferta.stock if oferta else 0)
+    if diferencia > 0:
+        queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
+        if diferencia > queda:
+            raise HTTPException(status_code=422, detail=_no_alcanza(queda, producto.unidad_medida or "kg", "ofrecer más"))
+    if oferta is None and datos.cantidad > 0:
+        oferta = models.OfertaDirecta(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
+                                      stock=0, asignada=0)
+        db.add(oferta)
+    if oferta is not None and diferencia:
+        oferta.asignada += diferencia
+        oferta.stock = datos.cantidad
+        oferta.fecha_actualizacion = datetime.utcnow()
+    db.commit()
+    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
+    if oferta is not None:
+        ofertas.sellar_sin_romper(db, oferta.id)
+    return {"resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+
+
+@app.post("/productos/{producto_id}/envios-almacen")
+def mandar_al_almacen(
+        producto_id: uuid.UUID,
+        datos: EnvioAlmacenCrear,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """«Mandar al almacén»: el agricultor manda al almacén parte de lo que le queda por vender (de lo que ofrece directo,
+    no: primero lo baja de su oferta). Viaja hasta que el admin confirma cuánto llegó, y eso se suma al stock del
+    almacén. Un envío en camino por producto a la vez."""
+    productor_id = _productor_id_del_token(credenciales)
+    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
+    unidad = producto.unidad_medida or "kg"
+    if producto.estado == "borrador":
+        raise HTTPException(status_code=400, detail="Primero publica tu producto: en el borrador eliges cuánto mandas al almacén.")
+    ya_viaja = HTTPException(status_code=409, detail="Ya tienes un envío en camino al almacén: cuando llegue, podrás mandar otro.")
+    if producto.estado == "en_transito" or _envio_en_camino(db, producto.id) is not None:
+        raise ya_viaja
+    queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
+    if datos.cantidad > queda:
+        raise HTTPException(status_code=422, detail=_no_alcanza(queda, unidad, "mandar más al almacén"))
+    envio = models.EnvioAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
+                                cantidad=datos.cantidad, al_publicar=False, estado="en_camino",
+                                solicitado_por=usuario.get("sub"))
+    db.add(envio)
+    try:
+        db.commit()
+    except IntegrityError:  # el índice único: otro envío del mismo producto entró justo antes
+        db.rollback()
+        raise ya_viaja
+    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
+    return {"envio": _envio_salida(envio, producto), "resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+
+
+@app.get("/productos/envios-almacen")
+def listar_envios_almacen(
+        estado: Literal["en_camino", "recibido"] = Query("en_camino"),
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("admin")),
+):
+    """El admin: los envíos que vienen al almacén (los que llegaron antes, de a 200, con estado=recibido)."""
+    consulta = (db.query(models.EnvioAlmacen, models.Producto)
+                .join(models.Producto, models.Producto.id == models.EnvioAlmacen.producto_id)
+                .filter(models.EnvioAlmacen.estado == estado))
+    if estado == "en_camino":
+        consulta = consulta.order_by(models.EnvioAlmacen.fecha_creacion)
+    else:
+        consulta = consulta.order_by(models.EnvioAlmacen.fecha_llegada.desc()).limit(200)
+    return [_envio_salida(envio, producto) for envio, producto in consulta.all()]
+
+
+@app.patch("/productos/envios-almacen/{envio_id}/confirmar-llegada")
+def confirmar_llegada_de_un_envio(
+        envio_id: uuid.UUID,
+        datos: LlegadaAlmacen,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("admin")),
+):
+    """El admin confirma cuánto llegó de un envío al almacén (el primero o un «Mandar al almacén»): se suma al stock y
+    queda sellado en la cadena. Mismas reglas que la primera llegada (ver _recibir_envio)."""
+    envio = db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.id == envio_id).first()
+    if envio is None:
+        raise HTTPException(status_code=404, detail="Envío no encontrado")
+    # Primero el producto y después el envío: el mismo orden que al mandarlo y que la llegada por producto.
+    producto = db.query(models.Producto).filter(models.Producto.id == envio.producto_id).with_for_update().first()
+    envio = db.query(models.EnvioAlmacen).filter(
+        models.EnvioAlmacen.id == envio_id).with_for_update().populate_existing().first()
+    producto = _recibir_envio(db, producto, envio, datos, usuario)
+    return {"envio": _envio_salida(envio, producto),
+            "producto": {"id": str(producto.id), "estado": producto.estado, "stock": producto.stock}}
+
+
 @app.post("/productos/busquedas/registrar")
 def registrar_busqueda(datos: BusquedaRegistrar, db: Session = Depends(get_db)):
     # Público, sin auth: cualquiera que busque cuenta, con o sin sesión. Ignora términos muy
@@ -1324,6 +1578,9 @@ def obtener_producto(
         ]),
         "unidades_permitidas": unidades_permitidas_de(producto),
     }
+    ofertas_visibles, en_camino = _ofertas_y_envios_visibles(db, [producto.id])
+    resultado["oferta_directa"] = ofertas_visibles.get(producto_id) if producto.estado != "borrador" else None
+    resultado["en_camino"] = en_camino.get(producto_id)
     if producto.estado != "borrador":
         cache.guardar(clave, resultado)
     return resultado
@@ -1335,6 +1592,36 @@ def obtener_producto(
 # de verdad qué se puede comprar: solo los productos "disponible" (ya en el almacén), no los borradores ni
 # los que siguen en tránsito. Las filas se bloquean en orden de id, así dos pedidos simultáneos no se
 # traban entre sí, y las líneas repetidas de un mismo producto se suman antes de comparar con el stock.
+def _ofertas_bloqueadas(db: Session, producto_ids) -> dict:
+    """{producto_id: oferta} de esos productos, bloqueadas en orden de producto (después de los productos: el mismo orden
+    que al cambiar una oferta)."""
+    if not producto_ids:
+        return {}
+    filas = db.query(models.OfertaDirecta).filter(models.OfertaDirecta.producto_id.in_(producto_ids)).order_by(
+        models.OfertaDirecta.producto_id).with_for_update().all()
+    return {o.producto_id: o for o in filas}
+
+
+def _descontar_de_ofertas_directas(db: Session, ids, por_id: dict, pedido_por_producto: dict) -> None:
+    """Un pedido directo (origen "directo") descuenta de la oferta de cada agricultor, no del almacén. Con la venta
+    directa cerrada no se descuenta nada, aunque el pedido llegue por la API (Pedidos también lo rechaza antes). Todo o
+    nada: si una línea no alcanza, no se descuenta ninguna."""
+    if not ofertas.venta_directa_activa():
+        raise HTTPException(status_code=409, detail="La venta directa del agricultor todavía no está abierta.")
+    ofertas_por_producto = _ofertas_bloqueadas(db, list(por_id))
+    for producto_id in ids:
+        producto = por_id.get(producto_id)
+        if producto is None:
+            raise HTTPException(status_code=404, detail=f"Producto {producto_id} no existe")
+        if producto.estado not in ofertas.ESTADOS_PUBLICADOS:
+            raise HTTPException(status_code=409, detail=f"{producto.nombre} no está a la venta")
+        oferta = ofertas_por_producto.get(producto_id)
+        if oferta is None or oferta.stock < math.ceil(pedido_por_producto[producto_id]):
+            raise HTTPException(status_code=409, detail=f"Stock insuficiente para {producto.nombre}")
+    for producto_id in ids:
+        ofertas_por_producto[producto_id].stock -= math.ceil(pedido_por_producto[producto_id])
+
+
 @app.post("/productos/interno/descontar-stock-lote")
 def descontar_stock_lote(datos: DescontarLote, x_servicio_secreto: str = Header(None), db: Session = Depends(get_db)):
     # Lo llaman dos servicios, cada uno con su propia clave: Pedidos al crear un pedido y Pagos al reintentar
@@ -1354,6 +1641,12 @@ def descontar_stock_lote(datos: DescontarLote, x_servicio_secreto: str = Header(
         models.Producto.id.in_(ids)
     ).order_by(models.Producto.id).with_for_update().all()
     por_id = {p.id: p for p in productos}
+
+    if datos.origen == "directo":
+        _descontar_de_ofertas_directas(db, ids, por_id, pedido_por_producto)
+        db.commit()
+        cache.invalidar(cache.CLAVE_CATALOGO, *[cache.clave_detalle(str(pid)) for pid in ids])
+        return {"descontados": len(ids)}
 
     for producto_id in ids:
         producto = por_id.get(producto_id)
@@ -1390,11 +1683,17 @@ def reponer_stock_lote(datos: DescontarLote, x_servicio_secreto: str = Header(No
         models.Producto.id.in_(ids)
     ).order_by(models.Producto.id).with_for_update().all()
     por_id = {p.id: p for p in productos}
-    for producto_id, producto in por_id.items():
-        producto.stock += math.ceil(por_producto[producto_id])
+    if datos.origen == "directo":
+        # Vuelve a la oferta de la que salió (no a «Te queda por vender»), aunque la venta directa esté cerrada: una
+        # devolución nunca se frena.
+        destino = _ofertas_bloqueadas(db, list(por_id))
+    else:
+        destino = por_id
+    for producto_id, fila in destino.items():
+        fila.stock += math.ceil(por_producto[producto_id])
     db.commit()
-    cache.invalidar(cache.CLAVE_CATALOGO, *[cache.clave_detalle(str(pid)) for pid in por_id])
-    return {"repuestos": len(por_id), "no_encontrados": [str(pid) for pid in ids if pid not in por_id]}
+    cache.invalidar(cache.CLAVE_CATALOGO, *[cache.clave_detalle(str(pid)) for pid in destino])
+    return {"repuestos": len(destino), "no_encontrados": [str(pid) for pid in ids if pid not in destino]}
 
 @app.patch("/productos/{producto_id}/stock")
 def descontar_stock(producto_id: str, datos: DescontarStock, x_servicio_secreto: str = Header(None), db: Session = Depends(get_db)):
@@ -1425,9 +1724,10 @@ def actualizar_producto(
     publicado es una conversación aparte (¿republicar? ¿efecto inmediato en el catálogo?), no se
     resuelve acá.
 
-    stock (2026-12-17): cuánto de la cosecha pone a la venta en ChakraShop; el resto lo vende por su cuenta. La fila se
-    bloquea para que una venta fuera registrada a la vez no deje vender dos veces lo mismo."""
-    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).with_for_update().first()
+    stock (2026-12-17): cuánto de la cosecha manda al almacén (2026-12-21: puede ser 0); el resto lo tiene él. La fila se
+    bloquea (después de preguntarle a Productores) para que una venta fuera o un cambio de su oferta directa a la vez no
+    dejen usar dos veces lo mismo."""
+    producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
@@ -1439,6 +1739,9 @@ def actualizar_producto(
     productor = resp.json()
     if str(producto.productor_id) != str(productor["id"]):
         raise HTTPException(status_code=403, detail="No puedes modificar un producto que no te pertenece")
+
+    producto = db.query(models.Producto).filter(
+        models.Producto.id == producto_id).with_for_update().populate_existing().first()
 
     if producto.estado != "borrador":
         raise HTTPException(status_code=400, detail="Solo se puede editar un producto mientras está en borrador")
@@ -1612,6 +1915,11 @@ def publicar_producto(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
+    """Saca el borrador a la venta. Lo que puso para el almacén (su stock) viaja como su primer envío: queda
+    "en_transito" (visible y reservable) hasta que un Admin confirme la llegada. Con 0 para el almacén (2026-12-21: todo
+    lo tiene él) pasa directo a "disponible", si tiene algo en su oferta directa y la venta directa está abierta.
+    La fila se bloquea (después de preguntarle a Productores: nunca se espera a otro servicio con la fila tomada): un
+    cambio de la oferta a la vez no se mezcla con la publicación."""
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
@@ -1624,6 +1932,9 @@ def publicar_producto(
     productor = resp.json()
     if str(producto.productor_id) != str(productor["id"]):
         raise HTTPException(status_code=403, detail="No puedes publicar un producto que no te pertenece")
+
+    producto = db.query(models.Producto).filter(
+        models.Producto.id == producto_id).with_for_update().populate_existing().first()
 
     if producto.estado != "borrador":
         raise HTTPException(status_code=400, detail="Este producto ya está publicado")
@@ -1643,20 +1954,37 @@ def publicar_producto(
     if not tiene_imagen:
         raise HTTPException(status_code=400, detail="Agrega al menos una imagen antes de publicar.")
 
-    # No pasa directo a "disponible": todavía tiene que viajar físicamente hasta el almacén
-    # central. Queda "en_transito" — visible en el catálogo y reservable — hasta que un Admin
-    # confirme la llegada (PATCH /productos/{id}/confirmar-llegada-almacen).
-    producto.estado = "en_transito"
+    oferta = db.query(models.OfertaDirecta).filter(
+        models.OfertaDirecta.producto_id == producto.id).with_for_update().first()
+    if (producto.stock or 0) <= 0:
+        unidad = producto.unidad_medida or "kg"
+        if not ofertas.venta_directa_activa():
+            raise HTTPException(status_code=400,
+                                detail=f"Por ahora todo lo que vendes en ChakraShop pasa por el almacén: manda al menos 1 {unidad}.")
+        if oferta is None or oferta.stock <= 0:
+            raise HTTPException(status_code=400,
+                                detail="Pon algo a la venta: mándalo al almacén u ofrécelo para entregarlo tú.")
+        producto.estado = "disponible"
+    else:
+        # No pasa directo a "disponible": lo del almacén todavía tiene que viajar hasta allá. Queda "en_transito" —
+        # visible en el catálogo y reservable — hasta que un Admin confirme la llegada de este primer envío.
+        producto.estado = "en_transito"
+        db.add(models.EnvioAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
+                                   cantidad=producto.stock, al_publicar=True, estado="en_camino",
+                                   solicitado_por=usuario.get("sub")))
     producto.fecha_publicacion = datetime.utcnow()  # recién ahora sale a la venta (fecha_creacion no cambia)
-    producto.cantidad_publicada = producto.stock  # lo que puso en ChakraShop; lo demás de la cosecha lo vende fuera
+    producto.cantidad_publicada = producto.stock  # lo que mandó al almacén; lo demás de la cosecha lo tiene él
     db.commit()
     db.refresh(producto)
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))
+    if oferta is not None:
+        ofertas.sellar_sin_romper(db, oferta.id)
+        db.refresh(producto)
     return producto
 
 def _texto_de_llegada(producto, declarada: int, recibida: int, observaciones: str | None) -> str:
-    """El texto que queda en la cadena de certificación: lo que se declaró, lo que llegó y, si hay
-    diferencia u observaciones, también eso. La fecha la pone el bloque."""
+    """El texto que queda en la cadena por la PRIMERA llegada (el envío de cuando se publicó): lo que se declaró, lo que
+    llegó y, si hay diferencia u observaciones, también eso. La fecha la pone el bloque."""
     unidad = producto.unidad_medida or "kg"
     if recibida == declarada:
         texto = f"Llegaron al almacén {recibida} {unidad} de {producto.nombre}: la cantidad completa declarada por el productor."
@@ -1666,32 +1994,107 @@ def _texto_de_llegada(producto, declarada: int, recibida: int, observaciones: st
             f"{declarada - recibida} {unidad} menos de las {declarada} declaradas por el productor."
         )
     if producto.cantidad_cosechada and producto.cantidad_cosechada > declarada:
-        texto += (f" De su cosecha de {producto.cantidad_cosechada} {unidad}, el productor puso {declarada} a la venta "
-                  f"en ChakraShop: el resto lo vende por su cuenta.")
+        texto += (f" De su cosecha de {producto.cantidad_cosechada} {unidad}, el productor mandó {declarada} al almacén: "
+                  f"el resto lo tiene él.")
     if observaciones:
         texto += f" Observaciones: {observaciones}"
     return texto
 
 
-def _registrar_llegada_en_la_cadena(producto_id, texto: str) -> None:
-    """Deja el evento llegada_almacen en Certificación ANTES de cambiar el producto: si no se puede
-    registrar, el producto sigue "en_transito" y el Admin reintenta (el evento es idempotente en
-    Certificación). Así ningún producto pasa a "disponible" sin su registro de llegada."""
+def _texto_de_otra_llegada(producto, envio, recibida: int, observaciones: str | None) -> str:
+    """El texto de la llegada de un «Mandar al almacén»: lo que mandó y cuándo, lo que llegó y la merma si la hubo."""
+    unidad = producto.unidad_medida or "kg"
+    dia = (envio.fecha_creacion + HORAS_PERU).date()
+    if recibida == envio.cantidad:
+        texto = (f"Llegaron al almacén {recibida} {unidad} de {producto.nombre} que el productor mandó el {dia:%d/%m/%Y}: "
+                 f"la cantidad completa.")
+    else:
+        texto = (f"Llegaron al almacén {recibida} {unidad} de {producto.nombre} de los {envio.cantidad} que el productor "
+                 f"mandó el {dia:%d/%m/%Y}. Merma: {envio.cantidad - recibida} {unidad}.")
+    if observaciones:
+        texto += f" Observaciones: {observaciones}"
+    return texto
+
+
+def _registrar_llegada_en_la_cadena(producto_id, texto: str, referencia: str | None = None) -> None:
+    """Deja el evento llegada_almacen en Certificación ANTES de cambiar el producto: si no se puede registrar, nada
+    cambia (el envío sigue en camino) y el Admin reintenta. Así ningún envío suma stock sin su registro de llegada.
+    - La primera llegada (sin referencia): la ruta de siempre, idempotente por producto.
+    - Las de cada «Mandar al almacén»: su propio bloque, idempotente por envío (la referencia es su id)."""
     error = HTTPException(
         status_code=503,
-        detail="No se pudo registrar la llegada en la cadena de certificación. El producto sigue en tránsito: intenta de nuevo en un momento.",
+        detail="No se pudo registrar la llegada en la cadena de certificación. El envío sigue en tránsito: intenta de nuevo en un momento.",
     )
+    if referencia is None:
+        url, cuerpo = f"{CERTIFICACION_URL}/certificacion/{producto_id}/llegada-almacen", {"datos": texto}
+    else:
+        url = f"{CERTIFICACION_URL}/certificacion/{producto_id}/eventos-productos"
+        cuerpo = {"evento": "llegada_almacen", "referencia": referencia, "datos": texto}
     try:
-        resp = httpx.post(
-            f"{CERTIFICACION_URL}/certificacion/{producto_id}/llegada-almacen",
-            json={"datos": texto},
-            headers={"X-Servicio-Secreto": PRODUCTOS_A_CERTIFICACION_SECRETO},
-            timeout=5,
-        )
+        resp = httpx.post(url, json=cuerpo, headers={"X-Servicio-Secreto": PRODUCTOS_A_CERTIFICACION_SECRETO}, timeout=5)
     except httpx.RequestError:
         raise error
     if resp.status_code != 200:
         raise error
+
+
+def _recibir_envio(db: Session, producto, envio, datos: LlegadaAlmacen, usuario: dict):
+    """La llegada de un envío al almacén, con el producto y el envío ya bloqueados (en ese orden).
+
+    - No puede recibirse más de lo mandado. En el primer envío eso es lo declarado, lo que certificó la cosecha aprobada.
+    - Si llegó menos, la diferencia (merma) queda escrita en su bloque y no vuelve a «Te queda por vender».
+    - El primer envío pone el stock en lo recibido (mientras viajaba, el stock era lo declarado) y el producto pasa a
+      "disponible"; los demás SUMAN lo recibido al stock del almacén.
+    - Avisa la llegada (Transporte cierra su recojo, si lo hubo) y a cada reserva que espera."""
+    if envio.estado != "en_camino":
+        raise HTTPException(status_code=400, detail="Este envío ya llegó al almacén")
+    unidad = producto.unidad_medida or "kg"
+    recibida = datos.cantidad_recibida
+    if recibida > envio.cantidad:
+        if envio.al_publicar:
+            detalle = (f"No puede llegar más de lo declarado por el productor ({envio.cantidad} {unidad}): esa es la "
+                       f"cantidad que certificó la cosecha.")
+        else:
+            detalle = f"No puede llegar más de lo que mandó el productor ({envio.cantidad} {unidad})."
+        raise HTTPException(status_code=422, detail=detalle)
+
+    if envio.al_publicar:
+        _registrar_llegada_en_la_cadena(producto.id, _texto_de_llegada(producto, envio.cantidad, recibida, datos.observaciones))
+        producto.stock = recibida
+    else:
+        _registrar_llegada_en_la_cadena(producto.id, _texto_de_otra_llegada(producto, envio, recibida, datos.observaciones),
+                                        referencia=str(envio.id))
+        producto.stock = (producto.stock or 0) + recibida
+    producto.estado = "disponible"
+    ahora = datetime.utcnow()
+    envio.estado = "recibido"
+    envio.cantidad_recibida = recibida
+    envio.observaciones = datos.observaciones
+    envio.fecha_llegada = ahora
+    envio.recibido_por = usuario.get("sub")
+    # Los avisos van en la MISMA transacción que la llegada (comun/bandeja_salida.py): salen aunque RabbitMQ esté caído.
+    # llegada_almacen: la cosecha ya está pesada; Transporte cierra su recojo en la chacra (si lo hubo) y recién ahí se
+    # le liquida al repartidor.
+    registrar_evento(db, "llegada_almacen", {
+        "producto_id": str(producto.id),
+        "productor_id": str(producto.productor_id),
+        "cantidad_recibida": recibida,
+        "envio_almacen_id": str(envio.id),
+    })
+    # Un producto_disponible por cada reserva que espera: Notificaciones le avisa a cada comprador.
+    reservas = db.query(models.Reserva).filter(models.Reserva.producto_id == producto.id,
+                                               models.Reserva.avisada_en.is_(None)).all()
+    for reserva in reservas:
+        registrar_evento(db, "producto_disponible", {
+            "usuario_id": str(reserva.comprador_id),
+            "producto_id": str(producto.id),
+            "nombre_producto": producto.nombre,
+        })
+        reserva.avisada_en = ahora
+    db.commit()
+    db.refresh(producto)
+    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
+    return producto
 
 
 @app.patch("/productos/{producto_id}/confirmar-llegada-almacen")
@@ -1701,62 +2104,43 @@ def confirmar_llegada_almacen(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
 ):
-    """El Admin confirma que un producto "en_transito" llegó físicamente al almacén central y cuánto llegó:
-    recién ahí pasa a "disponible" (comprable de verdad, no solo reservable) y su stock pasa a ser lo
-    recibido. Antes no se registraba ninguna cantidad (el stock seguía siendo lo que el productor declaró)
-    ni quedaba rastro en la cadena.
-
-    - No puede recibirse más de lo declarado: esa cantidad es la que certificó la cosecha aprobada.
-    - Si llegó menos, el stock es lo recibido y la diferencia queda escrita en la cadena.
-    - La fila se bloquea mientras se decide: dos confirmaciones simultáneas se turnan y la segunda ve el
-      producto ya "disponible" (400)."""
-    producto_id = str(producto_id)
+    """El Admin confirma que llegó al almacén el envío en camino de un producto y cuánto llegó (la pantalla de hoy lo usa
+    para el primero, el de cuando se publicó). Las reglas, en _recibir_envio. Un producto en tránsito sin su fila de envío
+    (los que se cargan directo en la base) la recibe aquí, con lo declarado.
+    La fila se bloquea mientras se decide: dos confirmaciones simultáneas se turnan y la segunda ya no encuentra nada en
+    camino (400)."""
     producto = db.query(models.Producto).filter(
-        models.Producto.id == producto_id
+        models.Producto.id == str(producto_id)
     ).with_for_update().first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
+    envio = _envio_en_camino(db, producto.id, bloquear=True)
+    if envio is None:
+        if producto.estado != "en_transito":
+            raise HTTPException(status_code=400, detail="Este producto no está en tránsito hacia el almacén")
+        envio = models.EnvioAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
+                                    cantidad=producto.stock, al_publicar=True, estado="en_camino",
+                                    fecha_creacion=producto.fecha_publicacion or datetime.utcnow())
+        db.add(envio)
+        db.flush()
+    return _recibir_envio(db, producto, envio, datos, usuario)
 
-    if producto.estado != "en_transito":
-        raise HTTPException(status_code=400, detail="Este producto no está en tránsito hacia el almacén")
 
-    declarada = producto.stock
-    if datos.cantidad_recibida > declarada:
-        raise HTTPException(
-            status_code=422,
-            detail=f"No puede llegar más de lo declarado por el productor ({declarada} {producto.unidad_medida or 'kg'}): esa es la cantidad que certificó la cosecha.",
-        )
+def _lo_que_viaja(db: Session, producto) -> int | None:
+    """Lo que viene en camino al almacén y se puede reservar (decisión del 2026-12-21: solo cuando el almacén está en 0):
+    el primer envío de un producto en tránsito (su stock, lo declarado), o el envío en camino de uno ya a la venta cuyo
+    almacén se quedó sin nada. None: no hay nada que reservar."""
+    if producto.estado == "en_transito":
+        return producto.stock
+    if producto.estado == "disponible" and (producto.stock or 0) <= 0:
+        envio = _envio_en_camino(db, producto.id)
+        return envio.cantidad if envio else None
+    return None
 
-    _registrar_llegada_en_la_cadena(
-        producto_id, _texto_de_llegada(producto, declarada, datos.cantidad_recibida, datos.observaciones)
-    )
 
-    producto.stock = datos.cantidad_recibida
-    producto.estado = "disponible"
-    # Los avisos van en la MISMA transacción que la llegada (comun/bandeja_salida.py): salen aunque RabbitMQ esté caído.
-    # llegada_almacen: la cosecha ya está pesada; Transporte cierra su recojo en la chacra (si lo hubo) y recién ahí se
-    # le liquida al repartidor.
-    registrar_evento(db, "llegada_almacen", {
-        "producto_id": str(producto.id),
-        "productor_id": str(producto.productor_id),
-        "cantidad_recibida": datos.cantidad_recibida,
-    })
-    # Un producto_disponible por cada reserva: Notificaciones le avisa a cada comprador que lo esperaba.
-    reservas = db.query(models.Reserva).filter(models.Reserva.producto_id == producto_id).all()
-    for reserva in reservas:
-        registrar_evento(db, "producto_disponible", {
-            "usuario_id": str(reserva.comprador_id),
-            "producto_id": str(producto.id),
-            "nombre_producto": producto.nombre,
-        })
-    db.commit()
-    db.refresh(producto)
-    cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))
-    return producto
-
-def _cantidad_de_la_reserva(producto, datos: ReservaCrear | None):
+def _cantidad_de_la_reserva(producto, datos: ReservaCrear | None, viaja: int):
     """H7: la cantidad y la unidad que pidió el comprador, validadas: la unidad tiene que ser una en que se vende el
-    producto (la base o una alternativa a la venta) y la cantidad no puede pasar de lo que viene en camino."""
+    producto (la base o una alternativa a la venta) y la cantidad no puede pasar de lo que viene en camino (viaja)."""
     if datos is None or datos.cantidad is None:
         return None, None
     unidad = datos.unidad or producto.unidad_medida
@@ -1769,9 +2153,9 @@ def _cantidad_de_la_reserva(producto, datos: ReservaCrear | None):
         if not alternativa:
             raise HTTPException(status_code=422, detail=f"{producto.nombre} no se vende por {unidad}.")
         factor = float(alternativa["factor_a_base"])
-    if producto.stock is not None and datos.cantidad * factor > float(producto.stock):
+    if viaja is not None and datos.cantidad * factor > float(viaja):
         raise HTTPException(status_code=422,
-                            detail=f"Solo vienen {producto.stock} {producto.unidad_medida}: reserva una cantidad menor.")
+                            detail=f"Solo vienen {viaja} {producto.unidad_medida}: reserva una cantidad menor.")
     return datos.cantidad, unidad
 
 
@@ -1782,14 +2166,17 @@ def reservar_producto(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("comprador")),
 ):
-    """Reserva de interés (sin monto, sin pago) sobre un producto todavía "en_transito" — no
-    tiene sentido reservar algo que ya está "disponible", ahí se compra directo. Puede decir cuánto
-    le interesa (H7): no aparta stock, solo le avisa al agricultor y al Admin cuánto se pide."""
+    """Reserva de interés (sin monto, sin pago) sobre lo que viene en camino al almacén: el primer envío de un
+    producto "en_transito" o, con el almacén en 0, el envío en camino de uno ya a la venta (ver _lo_que_viaja). Lo que
+    está en el almacén se compra directo. Puede decir cuánto le interesa (H7): no aparta stock, solo le avisa al
+    agricultor y al Admin cuánto se pide. Quien ya fue avisado de una llegada y vuelve a reservar (otro envío en camino)
+    reusa su reserva y espera de nuevo."""
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
-    if producto.estado != "en_transito":
+    viaja = _lo_que_viaja(db, producto)
+    if viaja is None:
         raise HTTPException(
             status_code=400,
             detail="Este producto no está en tránsito — si ya está disponible, cómpralo directamente",
@@ -1800,10 +2187,17 @@ def reservar_producto(
         models.Reserva.producto_id == producto_id,
         models.Reserva.comprador_id == comprador_id,
     ).first()
-    if ya_reservado:
+    if ya_reservado and ya_reservado.avisada_en is None:
         raise HTTPException(status_code=400, detail="Ya reservaste este producto")
 
-    cantidad, unidad = _cantidad_de_la_reserva(producto, datos)
+    cantidad, unidad = _cantidad_de_la_reserva(producto, datos, viaja)
+    if ya_reservado:
+        ya_reservado.cantidad, ya_reservado.unidad = cantidad, unidad
+        ya_reservado.fecha_creacion = datetime.utcnow()
+        ya_reservado.avisada_en = None
+        db.commit()
+        db.refresh(ya_reservado)
+        return ya_reservado
     nueva_reserva = models.Reserva(producto_id=producto_id, comprador_id=comprador_id, cantidad=cantidad, unidad=unidad)
     db.add(nueva_reserva)
     try:
@@ -1823,9 +2217,10 @@ def cancelar_reserva(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("comprador")),
 ):
-    """"Ya no me avises": el comprador quita SU reserva (nunca la de otro)."""
+    """"Ya no me avises": el comprador quita SU reserva (nunca la de otro) mientras espera."""
     borradas = db.query(models.Reserva).filter(models.Reserva.producto_id == producto_id,
-                                               models.Reserva.comprador_id == usuario.get("sub")).delete()
+                                               models.Reserva.comprador_id == usuario.get("sub"),
+                                               models.Reserva.avisada_en.is_(None)).delete()
     db.commit()
     if not borradas:
         raise HTTPException(status_code=404, detail="No tenías una reserva de este producto")
@@ -1853,8 +2248,9 @@ def listar_reservas(
         if resp.status_code != 200 or str(producto.productor_id) != str(resp.json().get("id")):
             raise HTTPException(status_code=403, detail="No tienes permiso para ver las reservas de este producto")
 
+    # Las que esperan lo que viene en camino; las ya avisadas de una llegada anterior no (2026-12-21: varios envíos).
     return db.query(models.Reserva).filter(
-        models.Reserva.producto_id == producto_id
+        models.Reserva.producto_id == producto_id, models.Reserva.avisada_en.is_(None)
     ).order_by(models.Reserva.fecha_creacion.asc()).all()
 
 @app.post("/productos/interno/crear-desde-cosecha")

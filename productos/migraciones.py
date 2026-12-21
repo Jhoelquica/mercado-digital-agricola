@@ -1,5 +1,7 @@
 """Migraciones propias de Productos: separar_fecha_de_creacion, que separa la fecha de creación de la de publicación
-en los productos de antes, y completar_cantidad_cosechada, que copia lo cosechado en los borradores de antes.
+en los productos de antes; completar_cantidad_cosechada, que copia lo cosechado en los borradores de antes;
+dar_plazo_a_los_pendientes_de_antes (retiros sin día de recojo); crear_envios_de_los_que_viajan (el primer envío al
+almacén de los productos en tránsito) y marcar_reservas_ya_avisadas.
 
 La de las columnas nuevas de una tabla que ya existe es común: agregar_columnas_faltantes, en comun/migraciones.py.
 """
@@ -73,3 +75,52 @@ def dar_plazo_a_los_pendientes_de_antes(engine, ahora=None):
     if con_plazo:
         logger.warning("Migración de los retiros: %s pendientes de antes con 7 días para recogerlos", con_plazo)
     return con_plazo
+
+
+def crear_envios_de_los_que_viajan(engine):
+    """2026-12-21 («Lo tengo yo»): cada envío al almacén es una fila de envios_almacen. Los productos que ya viajaban
+    (en_transito) reciben la suya: el envío de cuando se publicaron, con lo declarado (su stock). Idempotente: solo los
+    que no tienen un envío en camino, y el índice único de "uno en camino por producto" frena a dos réplicas a la vez.
+    Devuelve cuántos creó; nunca lanza."""
+    import uuid
+
+    try:
+        with engine.begin() as conexion:
+            sin_envio = conexion.execute(text(
+                "SELECT p.id, p.productor_id, p.stock, coalesce(p.fecha_publicacion, p.fecha_creacion) FROM productos p "
+                "WHERE p.estado = 'en_transito' AND p.stock > 0 AND NOT EXISTS ("
+                "  SELECT 1 FROM envios_almacen e WHERE e.producto_id = p.id AND e.estado = 'en_camino')")).fetchall()
+            creados = 0
+            for producto_id, productor_id, stock, fecha in sin_envio:
+                creados += conexion.execute(text(
+                    "INSERT INTO envios_almacen (id, producto_id, productor_id, cantidad, al_publicar, estado, fecha_creacion) "
+                    "VALUES (:id, :producto_id, :productor_id, :cantidad, true, 'en_camino', "
+                    "        coalesce(:fecha, now() at time zone 'utc')) "
+                    "ON CONFLICT (producto_id) WHERE estado = 'en_camino' DO NOTHING"),
+                    {"id": uuid.uuid4(), "producto_id": producto_id, "productor_id": productor_id, "cantidad": stock,
+                     "fecha": fecha}).rowcount
+    except Exception:
+        logger.exception("No se pudieron crear los envíos al almacén de los productos que ya viajaban")
+        return None
+    if creados:
+        logger.warning("Migración de los envíos al almacén: %s productos en tránsito con su primer envío", creados)
+    return creados
+
+
+def marcar_reservas_ya_avisadas(engine):
+    """2026-12-21: una reserva guarda cuándo se le avisó que su producto llegó (avisada_en), porque ahora un producto
+    puede llegar al almacén varias veces y cada llegada avisa solo a quien espera. Las reservas de antes cuyo producto ya
+    está disponible fueron avisadas en su llegada: se marcan. No toca las de un producto con un envío en camino (esas
+    esperan ese envío). Idempotente; devuelve cuántas marcó y nunca lanza."""
+    try:
+        with engine.begin() as conexion:
+            marcadas = conexion.execute(text(
+                "UPDATE reservas r SET avisada_en = now() at time zone 'utc' FROM productos p "
+                "WHERE r.producto_id = p.id AND p.estado = 'disponible' AND r.avisada_en IS NULL AND NOT EXISTS ("
+                "  SELECT 1 FROM envios_almacen e WHERE e.producto_id = p.id AND e.estado = 'en_camino')")).rowcount
+    except Exception:
+        logger.exception("No se pudieron marcar como avisadas las reservas de antes")
+        return None
+    if marcadas:
+        logger.warning("Migración de las reservas: %s de productos que ya llegaron, marcadas como avisadas", marcadas)
+    return marcadas

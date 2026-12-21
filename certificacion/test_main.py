@@ -540,6 +540,39 @@ def test_el_retiro_se_sella_al_final_de_la_cadena_con_su_referencia_dentro_del_h
         db.close()
 
 
+def test_cada_envio_al_almacen_sella_su_llegada_y_la_primera_sigue_siendo_una(monkeypatch):
+    """«Lo tengo yo» (2026-12-21): cada «Mandar al almacén» sella su propia llegada (con su referencia, una vez) y la
+    primera llegada, la de siempre, sigue siendo una sola por producto aunque haya llegadas con referencia antes."""
+    _con_secreto_de_productos(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    _sembrar_cadena(producto_id)
+    headers = {"X-Servicio-Secreto": SECRETO_PRODUCTOS}
+    envio = str(uuid.uuid4())
+    otra_llegada = {"evento": "llegada_almacen", "referencia": envio,
+                    "datos": "Llegaron al almacén 75 kg de Papa de los 80 que el productor mandó el 21/12/2026. Merma: 5 kg."}
+
+    assert client.post(_url_evento_productos(producto_id), json=otra_llegada, headers=headers).json() == \
+        {"creado": True, "indice": 2}
+    assert client.post(_url_evento_productos(producto_id), json=otra_llegada, headers=headers).json() == \
+        {"creado": False, "indice": 2}
+    # La primera llegada no confunde la de un envío con la suya: crea su bloque, y un reintento lo devuelve.
+    assert client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers).json() == \
+        {"creado": True, "indice": 3}
+    assert client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers).json() == \
+        {"creado": False, "indice": 3}
+    venta_directa = {"evento": "venta_directa", "referencia": str(uuid.uuid4()),
+                     "datos": "Papa en venta directo del agricultor QA desde el 21/12/2026."}
+    assert client.post(_url_evento_productos(producto_id), json=venta_directa, headers=headers).json() == \
+        {"creado": True, "indice": 4}
+    assert [b.evento for b in _bloques(producto_id)] == [
+        "cosecha_registrada", "certificado_productor", "llegada_almacen", "llegada_almacen", "venta_directa"]
+    db = main.SessionLocal()
+    try:
+        assert verificar_cadena(db, producto_id)["valido"] is True
+    finally:
+        db.close()
+
+
 def test_los_bloques_de_antes_sin_referencia_dan_el_mismo_hash_que_siempre():
     producto_id, fecha, anterior = str(uuid.uuid4()), "2026-10-01 10:00:00", logica_cadena.HASH_GENESIS
     import hashlib
@@ -597,7 +630,7 @@ def test_el_evento_de_productos_valida_evento_referencia_y_texto(monkeypatch):
     headers = {"X-Servicio-Secreto": SECRETO_PRODUCTOS}
     malos = [
         {"evento": "verificado_punto_venta", "referencia": "r", "datos": "x"},  # ese lo sella Transporte, no Productos
-        {"evento": "llegada_almacen", "referencia": "r", "datos": "x"},
+        {"evento": "cosecha_registrada", "referencia": "r", "datos": "x"},  # la sella Productores, al cosechar
         {"evento": "retiro_almacen", "referencia": "", "datos": "x"},
         {"evento": "retiro_almacen", "referencia": "r" * (main.REFERENCIA_MAXIMO + 1), "datos": "x"},
         {"evento": "retiro_almacen", "referencia": "r", "datos": "   "},
