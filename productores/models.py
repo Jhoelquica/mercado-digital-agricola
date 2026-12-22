@@ -1,6 +1,8 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, Integer, Numeric, Float, ForeignKey, UniqueConstraint, event
+from sqlalchemy import (
+    Boolean, CheckConstraint, Column, String, DateTime, Integer, Numeric, Float, ForeignKey, UniqueConstraint, event,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from comun.database import Base
 
@@ -66,19 +68,32 @@ class ChacraContornoVersion(Base):
     creado_en = Column(DateTime, default=datetime.utcnow)
 
 
+# Los datos del inicio de una siembra: o están los tres, o el registro es de «solo cosecha» y no está ninguno. Lo exige la
+# base (en una ya creada, la regla la agrega migraciones.permitir_solo_cosecha): así una siembra no pierde los suyos, y a
+# una cosecha registrada sin siembra nadie se los inventa.
+REGLA_SOLO_COSECHA = "ck_registro_siembra_o_solo_cosecha"
+DATOS_DE_LA_SIEMBRA = ("numero_parcelas", "fecha_siembra", "fecha_cosecha_estimada")
+CONDICION_SOLO_COSECHA = (
+    f"(solo_cosecha IS TRUE AND {' AND '.join(f'{c} IS NULL' for c in DATOS_DE_LA_SIEMBRA)}) OR "
+    f"(solo_cosecha IS NOT TRUE AND {' AND '.join(f'{c} IS NOT NULL' for c in DATOS_DE_LA_SIEMBRA)})"
+)
+
+
 class RegistroProduccion(Base):
-    """Módulo 1 de Gestión Económica: una siembra planificada que eventualmente se cosecha.
+    """Módulo 1 de Gestión Económica: una siembra planificada que eventualmente se cosecha, o una cosecha registrada sin
+    su siembra («Ya coseché», 2026-12-21: ver solo_cosecha).
     Tabla nueva — no requiere ALTER TABLE, Base.metadata.create_all() (ya se llama al arrancar
     este servicio) la crea sola la primera vez que no exista, igual que las demás tablas de
     este proyecto."""
     __tablename__ = "registros_produccion"
+    __table_args__ = (CheckConstraint(CONDICION_SOLO_COSECHA, name=REGLA_SOLO_COSECHA),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     productor_id = Column(UUID(as_uuid=True), ForeignKey("productores.id"), nullable=False)
     chacra_id = Column(UUID(as_uuid=True), ForeignKey("chacras.id"), nullable=False)
 
     cultivo = Column(String, nullable=False)
-    numero_parcelas = Column(Integer, nullable=False)
+    numero_parcelas = Column(Integer, nullable=True)  # nulo solo en solo_cosecha, como las dos fechas de abajo
     ubicacion_cosecha = Column(String, nullable=True)
 
     # Costos de siembra (semillas/insumos, conocidos de entrada) vs. el costo "final" que solo
@@ -97,13 +112,18 @@ class RegistroProduccion(Base):
     # unidad_medida != "kg" (validado en main.py, no acá).
     equivalencia_kg = Column(Numeric(10, 4), nullable=True)
 
-    fecha_siembra = Column(DateTime, nullable=False)
-    fecha_cosecha_estimada = Column(DateTime, nullable=False)
+    fecha_siembra = Column(DateTime, nullable=True)
+    fecha_cosecha_estimada = Column(DateTime, nullable=True)
     fecha_cosecha_real = Column(DateTime, nullable=True)
+    # «Ya coseché» (2026-12-21): el agricultor registró su cosecha después de cosechar, sin haberla seguido en ChakraShop
+    # desde la siembra. Nace «cosechado» y sin datos de siembra. Su cadena empieza con cosecha_sin_siembra (y no con
+    # cosecha_registrada), y no cuenta en "¿qué me conviene sembrar?". Nulo en las siembras de siempre.
+    solo_cosecha = Column(Boolean, nullable=True)
 
-    # Máquina de estados: planificado -> cosechado (o -> anulado). Al completar la cosecha (con su foto) el producto nace
-    # como borrador en el catálogo. "aprobado" es histórico (rol verificador retirado el 2026-10-01): lo tienen cosechas
-    # de antes, que ya tienen su producto y se tratan como "cosechado"; es de solo lectura (ver el guardián de abajo).
+    # Máquina de estados: planificado -> cosechado (o -> anulado); un registro de solo_cosecha nace ya cosechado. Al
+    # completar la cosecha (con su foto) el producto nace como borrador en el catálogo. "aprobado" es histórico (rol
+    # verificador retirado el 2026-10-01): lo tienen cosechas de antes, que ya tienen su producto y se tratan como
+    # "cosechado"; es de solo lectura (ver el guardián de abajo).
     estado = Column(String, nullable=False, default="planificado")  # planificado | cosechado | anulado | (histórico: aprobado)
     fecha_registro = Column(DateTime, default=datetime.utcnow)
 

@@ -480,7 +480,9 @@ def _capturar_post_a_certificacion(monkeypatch, status_code=200):
 
     def _post_falso(url, json=None, headers=None, timeout=None):
         capturado.update(url=url, json=json, headers=headers)
-        return SimpleNamespace(status_code=status_code)
+        # Como contesta Certificación: con el tipo de bloque que quedó en la cadena.
+        respuesta = {"creados": 1, "total_bloques": 1, "evento": json["evento"]}
+        return SimpleNamespace(status_code=status_code, json=lambda: respuesta)
 
     monkeypatch.setattr(main.httpx, "post", _post_falso)
     monkeypatch.setattr(main, "PRODUCTORES_A_CERTIFICACION_SECRETO", "secreto-de-prueba")
@@ -599,7 +601,7 @@ def test_si_productos_falla_la_cosecha_no_se_completa_y_se_puede_reintentar(monk
 
     assert resp.status_code == 502
     assert resp.json()["detail"] == (
-        "No se pudo crear el producto en el catálogo. Intenta completar la cosecha de nuevo en unos momentos."
+        "No se pudo crear el producto en el catálogo. Intenta de nuevo en unos momentos."
     )
     fila = _fila(registro_id)  # nada de lo que se mandó quedó guardado
     assert fila.estado == "planificado" and fila.cantidad_cosechada is None and fila.cosecha_distancia_km is None
@@ -620,7 +622,8 @@ def test_si_productos_falla_la_cosecha_no_se_completa_y_se_puede_reintentar(monk
 
 def test_un_409_de_productos_es_un_reintento_idempotente_y_no_se_certifica_sin_id(monkeypatch):
     # Productos ya había creado el producto en un intento anterior (UniqueConstraint sobre registro_produccion_id en
-    # productos/models.py), pero la respuesta nunca llegó a confirmarse acá.
+    # productos/models.py), pero la respuesta nunca llegó a confirmarse acá. El 409 sin id es el de un Productos de antes, o
+    # el de un producto que no es de este agricultor.
     registro_id = _crear_registro_con_foto()
     monkeypatch.setattr(main, "_pedir_crear_producto_desde_cosecha", lambda payload: _RespuestaFalsaProductos(409))
     mock_cert = MagicMock(return_value=True)
@@ -630,9 +633,25 @@ def test_un_409_de_productos_es_un_reintento_idempotente_y_no_se_certifica_sin_i
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["estado"] == "cosechado"
-    assert resp.json()["producto_id"] is None  # el 409 no devuelve el id del producto existente
+    assert resp.json()["producto_id"] is None
     assert resp.json()["certificacion_registrada"] is False
     mock_cert.assert_not_called()
+
+
+def test_un_409_de_productos_con_el_id_termina_la_cosecha_con_su_bloque(monkeypatch):
+    """El caso normal del reintento: Productos creó el producto y su respuesta se perdió. Antes, la cosecha quedaba sin
+    bloque en la cadena para siempre."""
+    registro_id = _crear_registro_con_foto()
+    monkeypatch.setattr(main, "_pedir_crear_producto_desde_cosecha",
+                        lambda payload: _RespuestaFalsaProductos(409, {"detail": "Ya existe…", "id": "producto-de-antes"}))
+    mock_cert = MagicMock(return_value=True)
+    monkeypatch.setattr(main, "_registrar_certificacion_cosecha", mock_cert)
+
+    resp = _completar_cosecha(registro_id)
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["producto_id"], resp.json()["certificacion_registrada"]) == ("producto-de-antes", True)
+    assert mock_cert.call_args.args[3] == "producto-de-antes"
 
 
 def test_aprobado_es_un_estado_historico_de_solo_lectura():
@@ -1579,18 +1598,23 @@ def _siembra_en_chacra_con_contorno():
     return registro_id, resp.json()
 
 
-def test_origen_publico_sin_token_solo_dice_la_chacra_su_area_y_si_tiene_contorno():
+def test_origen_publico_sin_token_solo_dice_la_chacra_su_area_si_tiene_contorno_y_el_dia_de_la_cosecha():
     registro_id, chacra = _siembra_en_chacra_con_contorno()
     _sin_sesion()
     resp = client.get(f"/productores/produccion/{registro_id}/origen")  # sin cabecera Authorization
     assert resp.status_code == 200, resp.text
     cuerpo = resp.json()
-    assert set(cuerpo) == {"chacra_codigo", "chacra_nombre", "area_m2", "tiene_contorno"}
-    assert cuerpo == {"chacra_codigo": chacra["codigo"], "chacra_nombre": chacra["nombre"], "area_m2": chacra["area_m2"], "tiene_contorno": True}
+    esperado = {"chacra_codigo": chacra["codigo"], "chacra_nombre": chacra["nombre"], "area_m2": chacra["area_m2"], "tiene_contorno": True}
+    assert cuerpo == {**esperado, "fecha_cosecha": None}  # todavía no se cosecha
     # Explícito: ni el polígono ni coordenadas, con ningún nombre de clave ni como texto suelto.
     assert _claves(cuerpo).isdisjoint(CLAVES_QUE_LO_PUBLICO_NO_TRAE)
     assert "coordinates" not in resp.text and "Polygon" not in resp.text
     assert str(chacra["ubicacion_latitud"]) not in resp.text and str(chacra["ubicacion_longitud"]) not in resp.text
+
+    # Ya cosechado: el día que declaró el agricultor, sin hora.
+    cosechado = _crear_registro_con_foto()
+    assert _completar_cosecha(cosechado).status_code == 200
+    assert client.get(f"/productores/produccion/{cosechado}/origen").json()["fecha_cosecha"] == "2026-05-01"
 
 
 def test_origen_publico_de_una_chacra_sin_contorno_no_inventa_el_area():

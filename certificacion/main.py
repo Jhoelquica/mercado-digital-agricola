@@ -115,11 +115,28 @@ class EventoDeProductos(BaseModel):
 
 FOTO_URL_MAXIMO = 500
 
+# Cómo empieza la cadena de un producto. El tipo entra en el hash, y de él (nunca de leer el texto) sale la etiqueta que ve
+# el comprador en el QR y en la página del producto:
+# - cosecha_registrada: una siembra seguida en ChakraShop que se cosechó → «Seguimiento desde la siembra». Todas las
+#   cosechas de antes del 2026-12-21 son de estas;
+# - cosecha_sin_siembra: «Ya coseché», una cosecha registrada después de cosechar → «Solo cosecha».
+# Un producto tiene una sola cosecha: uno de los dos bloques, y una sola vez.
+EVENTOS_DE_COSECHA = ("cosecha_registrada", "cosecha_sin_siembra")
+REFERENCIA_DE_LA_COSECHA = "cosecha"
+
 
 class CosechaAprobadaInterno(BaseModel):
+    evento: str = "cosecha_registrada"
     datos_cosecha: str | None = None
     # La foto de la cosecha (su huella SHA-256 viene dentro de datos_cosecha). Ver Bloque.foto_url.
     foto_url: str | None = None
+
+    @field_validator("evento")
+    @classmethod
+    def _evento_de_cosecha(cls, valor: str) -> str:
+        if valor not in EVENTOS_DE_COSECHA:
+            raise ValueError(f"Evento no permitido: {', '.join(EVENTOS_DE_COSECHA)}")
+        return valor
 
     @field_validator("foto_url")
     @classmethod
@@ -197,26 +214,31 @@ def registrar_cosecha_aprobada(
         db: Session = Depends(get_db),
         x_servicio_secreto: str = Header(None)
 ):
-    """Llamado por Productores al completar una cosecha (completar_cosecha): registra el primer evento de la cadena
-    del producto recién creado, cosecha_registrada, con la evidencia en origen (distancia a la chacra al sembrar y al
-    cosechar, y la huella de la foto) y la foto. Antes también se agregaba un certificado_productor firmado por el
-    verificador (histórico: rol verificador retirado el 2026-10-01); esos bloques se conservan tal cual. La ruta conserva su nombre
-    para no cambiar el contrato entre servicios.
+    """Llamado por Productores al completar una cosecha (completar_cosecha) y al registrar una ya cosechada («Ya coseché»):
+    sella el primer evento de la cadena del producto recién creado (ver EVENTOS_DE_COSECHA) con la evidencia en origen y
+    la foto. Antes también se agregaba un certificado_productor firmado por el verificador (histórico: rol verificador
+    retirado el 2026-10-01); esos bloques se conservan tal cual. La ruta conserva su nombre para no cambiar el contrato
+    entre servicios.
 
-    Idempotente: un reintento no duplica el bloque. Falla cerrado: si el secreto no está configurado en este
-    servicio, rechaza todo (a diferencia de comparar None == None)."""
+    Idempotente: si el producto ya tiene su cosecha, de cualquiera de los dos tipos, no se agrega otra; y dos llamadas a la
+    vez dejan un solo bloque (la referencia fija). `evento` es el tipo que quedó en la cadena: Productores comprueba que sea
+    el que pidió. Falla cerrado: si el secreto no está configurado en este servicio, rechaza todo (a diferencia de comparar
+    None == None)."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTORES_A_CERTIFICACION_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
 
-    existentes = {
-        b.evento for b in db.query(models.Bloque).filter(models.Bloque.producto_id == producto_id).all()
-    }
-    creados = []
-    if "cosecha_registrada" not in existentes:
-        creados.append(crear_bloque(db, producto_id, "cosecha_registrada", datos.datos_cosecha, foto_url=datos.foto_url))
+    # Por el tipo y no por la referencia: las cosechas de antes no la tienen.
+    bloque = db.query(models.Bloque).filter(
+        models.Bloque.producto_id == producto_id, models.Bloque.evento.in_(EVENTOS_DE_COSECHA),
+    ).order_by(models.Bloque.indice).first()
+    creado = False
+    if not bloque:
+        bloque, creado = crear_bloque_unico(db, producto_id, datos.evento, datos.datos_cosecha, REFERENCIA_DE_LA_COSECHA,
+                                            foto_url=datos.foto_url)
 
+    evento = bloque.evento
     total = db.query(models.Bloque).filter(models.Bloque.producto_id == producto_id).count()
-    return {"creados": len(creados), "total_bloques": total}
+    return {"creados": int(creado), "total_bloques": total, "evento": evento}
 
 @app.post("/certificacion/{producto_id}/llegada-almacen")
 def registrar_llegada_almacen(

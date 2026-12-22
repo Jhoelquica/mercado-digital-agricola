@@ -33,14 +33,14 @@ def bloque_con_referencia(db, producto_id, evento: str, referencia: str):
     ).first()
 
 
-def crear_bloque_unico(db, producto_id: str, evento: str, datos: str, referencia: str):
+def crear_bloque_unico(db, producto_id: str, evento: str, datos: str, referencia: str, foto_url: str = None):
     """Sella `referencia` una sola vez: (bloque, True) si lo crea, (el que ya estaba, False) si ya existía, aunque dos
     llamadas lleguen a la vez (la base impide el segundo y aquí se devuelve el primero)."""
     existente = bloque_con_referencia(db, producto_id, evento, referencia)
     if existente:
         return existente, False
     try:
-        return crear_bloque(db, producto_id, evento, datos, referencia=referencia), True
+        return crear_bloque(db, producto_id, evento, datos, foto_url=foto_url, referencia=referencia), True
     except BloqueYaExiste as ya:
         return ya.bloque, False
 

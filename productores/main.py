@@ -9,16 +9,17 @@ import sys
 import uuid
 import logging
 import httpx
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from prometheus_fastapi_instrumentator import Instrumentator
-from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Query
+from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from comun.auth import verificar_token, requiere_rol, security
 from fastapi.security import HTTPAuthorizationCredentials
 from comun.auth import secreto_de_servicio_valido
@@ -26,13 +27,13 @@ import pybreaker
 from validaciones import (
     Cantidad, CodigoChacra, Comunidad, Contacto, Cultivo, Equivalencia, Fecha, Latitud, LatitudTexto,
     Longitud, LongitudTexto, Monto, NombreChacra, NombreProductor, Parcelas, Ubicacion,
-    UnidadMedida, CICLO_MAXIMO_DIAS, COSECHA_FUTURA_TOLERANCIA_DIAS, FECHA_SIEMBRA_MINIMA,
-    SIEMBRA_FUTURA_MAXIMA_DIAS,
+    UnidadMedida, CICLO_MAXIMO_DIAS, COSECHA_FUTURA_TOLERANCIA_DIAS, COSECHA_PASADA_MAXIMA_DIAS, FECHA_SIEMBRA_MINIMA,
+    HORAS_PERU, SIEMBRA_FUTURA_MAXIMA_DIAS,
 )
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
 from minio_client import subir_foto_cosecha, asegurar_bucket_publico
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import pasar_entero_a_decimal
+from migraciones import pasar_entero_a_decimal, permitir_solo_cosecha
 import contornos
 from contornos import ContornoInvalido, validar_contorno
 import sugerencia_cosecha
@@ -47,6 +48,8 @@ Base.metadata.create_all(bind=engine)
 agregar_columnas_faltantes(engine, Base)
 # Los días de la mano de obra nacieron enteros (9f69abb) y ahora aceptan medio día (validación del 2026-10-14).
 pasar_entero_a_decimal(engine, "gastos_produccion", "dias", "NUMERIC(6, 2)")
+# «Ya coseché» (2026-12-21): un registro puede no tener siembra. Va después de agregar la columna solo_cosecha.
+permitir_solo_cosecha(engine)
 
 logger = logging.getLogger("productores.main")
 
@@ -54,12 +57,15 @@ app = FastAPI()
 
 Instrumentator().instrument(app).expose(app)
 
+# Los POST que traen una foto.
+RUTAS_CON_FOTO = ("/foto-cosecha", "/ya-coseche")
+
 
 @app.middleware("http")
 async def limitar_el_tamano_de_las_subidas(request, call_next):
     """Rechaza por su Content-Length una foto demasiado grande ANTES de leer el cuerpo (mismo criterio que
     productos/main.py). Va antes del middleware de CORS (queda por dentro) para que el 413 lleve las cabeceras CORS."""
-    if request.method == "POST" and request.url.path.endswith("/foto-cosecha"):
+    if request.method == "POST" and request.url.path.endswith(RUTAS_CON_FOTO):
         longitud = request.headers.get("content-length", "")
         if longitud.isdigit() and int(longitud) > LIMITE_CUERPO_BYTES:
             return JSONResponse(status_code=413, content={"detail": MENSAJE_MUY_GRANDE})
@@ -212,6 +218,8 @@ class GeocercaRegistro(BaseModel):
     el agricultor respecto de su chacra al sembrar y al cosechar. Nunca coordenadas ni el polígono."""
     registro_id: uuid.UUID
     estado: str
+    # «Ya coseché»: sin siembra, y la foto puede ser de donde guarda la cosecha (estar lejos no es una advertencia).
+    solo_cosecha: bool = False
     chacra_codigo: str | None = None
     chacra_nombre: str | None = None
     radio_km: float
@@ -222,15 +230,17 @@ class GeocercaRegistro(BaseModel):
 
 
 class OrigenPublico(BaseModel):
-    """Lo que cualquiera puede saber de la chacra de la que salió un producto (GET
-    /productores/produccion/{id}/origen, sin sesión): su código, su nombre, su área si el productor dibujó el contorno y
-    si lo dibujó. NUNCA el polígono ni coordenadas: lo público no expone la finca exacta (mismo criterio que
-    ProductorPublico, que redondea su punto). Tampoco "con sesión": cualquiera puede registrarse como comprador.
-    Si acá se agrega un campo, que no permita ubicar la chacra."""
+    """Lo que cualquiera puede saber del origen de un producto (GET /productores/produccion/{id}/origen, sin sesión): de
+    su chacra, el código, el nombre, el área si el productor dibujó el contorno y si lo dibujó; y el día de la cosecha,
+    para que el comprador sepa cuánto lleva guardado. NUNCA el polígono ni coordenadas: lo público no expone la finca
+    exacta (mismo criterio que ProductorPublico, que redondea su punto). Tampoco "con sesión": cualquiera puede
+    registrarse como comprador. Si acá se agrega un campo, que no permita ubicar la chacra.
+    Si se siguió desde la siembra o es «solo cosecha» no va aquí: lo dice el bloque de la cadena de certificación."""
     chacra_codigo: str
     chacra_nombre: str | None = None
     area_m2: float | None = None
     tiene_contorno: bool
+    fecha_cosecha: date | None = None
 
 # ============ Gestión Económica (Módulo 1) ============
 
@@ -314,6 +324,23 @@ class CompletarCosechaDatos(_ConUbicacionGps):
     gastos: list[GastoDatos] = Field(default_factory=list, max_length=60)
     # Ya no se pide el "costo de envío final": se confundía con el envío que paga el comprador (observación de la
     # presentación del 2026-10-01). Si un cliente viejo lo sigue mandando, se ignora.
+
+
+class YaCosecheDatos(_ConUbicacionGps):
+    """«Ya coseché»: lo que cosechó un agricultor que no registró su siembra en ChakraShop. No lleva ningún dato de la
+    siembra: no se pide ni se inventa."""
+    # Lo crea el teléfono, uno por formulario: si la respuesta se pierde y el agricultor vuelve a enviar, es la misma
+    # cosecha y no otra.
+    id: uuid.UUID
+    chacra_id: uuid.UUID
+    cultivo: Cultivo
+    plantilla: str | None = Field(default=None, max_length=40)
+    cantidad_cosechada: Cantidad
+    unidad_medida: UnidadMedida = "kg"
+    equivalencia_kg: Equivalencia | None = None
+    fecha_cosecha: date
+    # Opcionales, de cualquier etapa. Se anotan aquí o ya no: la cosecha nace cerrada.
+    gastos: list[GastoDatos] = Field(default_factory=list, max_length=60)
 
 PRODUCTOS_URL = os.getenv("PRODUCTOS_URL", "http://localhost:8002")
 # "¿Qué me conviene sembrar?": lo que se vende en la plataforma.
@@ -830,33 +857,73 @@ def _frases_de_ubicacion(momento_texto: str, momento: str, registro, lugar: str)
     return frases
 
 
-def _registrar_certificacion_cosecha(registro, productor, chacra, producto_id: str) -> bool:
-    """Deja en la cadena de Certificación el primer evento del producto (cosecha_registrada) con la evidencia en
-    origen: dónde estaba el agricultor al sembrar y al cosechar respecto de su chacra, y la huella SHA-256 de la foto
-    de la cosecha (va en el texto del bloque, así que queda sellada por el hash). Ver POST
-    /certificacion/{id}/cosecha-aprobada. Best-effort a propósito: para este punto el producto ya existe, y deshacer
-    eso porque Certificación no respondió sería peor que dejar el registro pendiente (el endpoint es idempotente, así
-    que se puede reintentar sin duplicar). Devuelve si se registró."""
+def _ubicacion_sin_siembra(palabras: dict, registro) -> str:
+    """«Ya coseché»: dónde estaba el agricultor al tomar la foto, respecto de su chacra. Nunca es una advertencia, porque
+    la cosecha puede estar guardada en su casa: si estaba dentro del contorno de su chacra, la frase de la geocerca lo
+    confirma; si no, se dice a qué distancia y nada más. Sin coordenadas."""
+    metodo, resultado = registro.cosecha_metodo_geocerca, registro.cosecha_resultado_geocerca
+    if metodo == contornos.METODO_POLIGONO and resultado in contornos.RESULTADOS_CONFIRMADOS:
+        return contornos.frase_de_geocerca("cosecha", metodo, resultado, registro.cosecha_distancia_borde_m,
+                                           registro.cosecha_precision_m, registro.cosecha_contorno_hash)
+    km = registro.cosecha_distancia_km
+    if km is None:
+        return f"Al {palabras['al_registrar']}: sin ubicación GPS."
+    if (registro.cosecha_precision_m or 0) > contornos.PRECISION_MAXIMA_M:
+        return f"Al {palabras['al_registrar']}: a unos {_km(km, '.1f')} km {palabras['del_lugar']} (ubicación poco precisa)."
+    return f"Al {palabras['al_registrar']}: a {_km(km, '.2f')} km {palabras['del_lugar']}."
+
+
+# El bloque con el que empieza la cadena de un producto dice cómo se registró su cosecha con su TIPO de evento, no solo con
+# el texto: de ahí salen las etiquetas «Seguimiento desde la siembra» y «Solo cosecha».
+COSECHA_CON_SIEMBRA = "cosecha_registrada"
+COSECHA_SIN_SIEMBRA = "cosecha_sin_siembra"
+
+
+def _texto_de_la_cosecha(registro, productor, chacra) -> str:
+    """Lo que se sella en la cadena: qué se cosechó, quién, dónde y cuándo; dónde estaba el agricultor respecto de su
+    chacra (al sembrar y al cosechar; o solo al registrar, si fue «Ya coseché») y la huella SHA-256 de la foto."""
     def _fecha(valor):
         return valor.strftime("%d/%m/%Y") if valor else "—"
 
     # Las palabras según cómo se obtiene: huevos "recogidos en la granja", queso "elaborado en el taller"...
-    t = plantillas.TIPOS.get(getattr(registro, "tipo_produccion", None) or "temporada", plantillas.TIPOS["temporada"])
+    tipo = getattr(registro, "tipo_produccion", None)
+    if tipo not in plantillas.TIPOS:
+        tipo = "temporada"
+    t = plantillas.TIPOS[tipo]
     lugar = t["lugar"]
     ubicacion = f"{lugar} {chacra.codigo}" + (f" ({chacra.nombre})" if chacra and chacra.nombre else "") if chacra else f"{lugar} no especificada"
-    partes = [
-        f"{float(registro.cantidad_cosechada):g} {registro.unidad_medida} de {registro.cultivo} {t['obtenidos']} en "
-        f"{ubicacion} por {productor.nombre} ({t['desde']} {_fecha(registro.fecha_siembra)}, "
-        f"{t['hasta']} {_fecha(registro.fecha_cosecha_real)}).",
-        *_frases_de_ubicacion(t["al_inicio"], "siembra", registro, lugar),
-        *_frases_de_ubicacion(t["al_fin"], "cosecha", registro, lugar),
-    ]
+    que_es = (f"{float(registro.cantidad_cosechada):g} {registro.unidad_medida} de {registro.cultivo} {t['obtenidos']} en "
+              f"{ubicacion} por {productor.nombre}")
+    if getattr(registro, "solo_cosecha", None):
+        s = plantillas.SOLO_COSECHA[tipo]
+        partes = [
+            f"{que_es} ({s['fecha']} {_fecha(registro.fecha_cosecha_real)}, fecha declarada).",
+            s["registrado"],
+            _ubicacion_sin_siembra(s, registro),
+        ]
+    else:
+        partes = [
+            f"{que_es} ({t['desde']} {_fecha(registro.fecha_siembra)}, {t['hasta']} {_fecha(registro.fecha_cosecha_real)}).",
+            *_frases_de_ubicacion(t["al_inicio"], "siembra", registro, lugar),
+            *_frases_de_ubicacion(t["al_fin"], "cosecha", registro, lugar),
+        ]
     if registro.foto_cosecha_sha256:
         partes.append(f"{t['foto']} (SHA-256 {registro.foto_cosecha_sha256}).")
+    return " ".join(partes)
+
+
+def _registrar_certificacion_cosecha(registro, productor, chacra, producto_id: str) -> bool:
+    """Deja en la cadena de Certificación el primer evento del producto con la evidencia en origen (_texto_de_la_cosecha;
+    va en el bloque, así que queda sellada por el hash): cosecha_registrada si se siguió desde la siembra, o
+    cosecha_sin_siembra si fue «Ya coseché». Ver POST /certificacion/{id}/cosecha-aprobada. Best-effort a propósito: para
+    este punto el producto ya existe, y deshacer eso porque Certificación no respondió sería peor que dejar el registro
+    pendiente (el endpoint es idempotente, así que se puede reintentar sin duplicar). Devuelve si se registró."""
+    evento = COSECHA_SIN_SIEMBRA if getattr(registro, "solo_cosecha", None) else COSECHA_CON_SIEMBRA
     try:
         resp = httpx.post(
             f"{CERTIFICACION_URL}/certificacion/{producto_id}/cosecha-aprobada",
-            json={"datos_cosecha": " ".join(partes), "foto_url": registro.foto_cosecha_url},
+            json={"evento": evento, "datos_cosecha": _texto_de_la_cosecha(registro, productor, chacra),
+                  "foto_url": registro.foto_cosecha_url},
             headers={"X-Servicio-Secreto": PRODUCTORES_A_CERTIFICACION_SECRETO},
             timeout=5,
         )
@@ -866,10 +933,15 @@ def _registrar_certificacion_cosecha(registro, productor, chacra, producto_id: s
     if resp.status_code != 200:
         logger.error("Certificación rechazó registrar la cosecha del producto %s (HTTP %s)", producto_id, resp.status_code)
         return False
+    # Un bloque no se corrige después: si quedó con otro tipo (p. ej. un Certificación de antes, que solo conoce
+    # cosecha_registrada), la etiqueta del producto dirá lo que no es. Que se vea en el log.
+    if evento == COSECHA_SIN_SIEMBRA and resp.json().get("evento") != evento:
+        logger.error("El producto %s es de solo cosecha, pero en su cadena quedó como %s", producto_id, resp.json().get("evento"))
     return True
 
 
 SIN_REFERENCIA_SUFICIENTE = "Sin precio de referencia suficiente"
+SIN_GASTOS_ANOTADOS = "No anotaste gastos en esta cosecha: sin ellos no se sabe cuánto ganaste"
 
 
 def _consultar_precio_referencia(cultivo: str):
@@ -946,6 +1018,11 @@ def _calcular_metricas(registro: models.RegistroProduccion, cache_precios: dict)
         else float(registro.cantidad_cosechada) * float(registro.equivalencia_kg)
     )
     ingreso_estimado = cantidad_kg * precio_kg
+    if registro.solo_cosecha and costo_total <= 0:
+        # Sin un solo gasto, la "ganancia" sería todo lo que se venda. En «Ya coseché» los gastos son opcionales y es lo
+        # habitual: se dice por qué falta el número en vez de dar ese.
+        return {**base, "precio_referencia_kg": round(precio_kg, 2), "ingreso_estimado": round(ingreso_estimado, 2),
+                "motivo_sin_calculo": SIN_GASTOS_ANOTADOS}
     ganancia_estimada = ingreso_estimado - costo_total
     margen_porcentaje = (ganancia_estimada / ingreso_estimado * 100) if ingreso_estimado else None
 
@@ -977,6 +1054,8 @@ def _serializar_registro(registro: models.RegistroProduccion, cache_precios: dic
         "fecha_cosecha_real": registro.fecha_cosecha_real,
         "estado": registro.estado,
         "fecha_registro": registro.fecha_registro,
+        # «Ya coseché»: sin siembra (el número de parcelas y las dos primeras fechas van nulos).
+        "solo_cosecha": bool(registro.solo_cosecha),
         # Evidencia en origen (ver models.RegistroProduccion): la distancia sirve para avisarle al agricultor si quedó
         # lejos de su chacra; las coordenadas no se devuelven.
         "siembra_distancia_km": registro.siembra_distancia_km,
@@ -1001,15 +1080,8 @@ def _validar_fecha_siembra(fecha_siembra: datetime):
         )
 
 
-def _validar_datos_de_siembra(datos) -> None:
-    """Las reglas de una siembra, al crearla y al corregirla."""
-    if datos.numero_parcelas <= 0:
-        raise HTTPException(status_code=422, detail="El número de parcelas debe ser mayor a 0")
-    if datos.fecha_cosecha_estimada < datos.fecha_siembra:
-        raise HTTPException(status_code=422, detail="La fecha de cosecha estimada no puede ser anterior a la de siembra")
-    _validar_fecha_siembra(datos.fecha_siembra)
-    if datos.fecha_cosecha_estimada > datos.fecha_siembra + timedelta(days=CICLO_MAXIMO_DIAS):
-        raise HTTPException(status_code=422, detail="La fecha de cosecha estimada no puede pasar de cinco años desde la siembra")
+def _validar_unidad_de_la_cosecha(datos) -> None:
+    """La unidad en que se mide una cosecha y, si no es kg, cuánto pesa cada una."""
     if datos.unidad_medida not in UNIDADES_COSECHA_VALIDAS:
         raise HTTPException(
             status_code=422,
@@ -1021,6 +1093,18 @@ def _validar_datos_de_siembra(datos) -> None:
             status_code=422,
             detail="Cuando la unidad de medida no es 'kg', debes indicar la equivalencia a kg (ej. 1 litro = X kg)",
         )
+
+
+def _validar_datos_de_siembra(datos) -> None:
+    """Las reglas de una siembra, al crearla y al corregirla."""
+    if datos.numero_parcelas <= 0:
+        raise HTTPException(status_code=422, detail="El número de parcelas debe ser mayor a 0")
+    if datos.fecha_cosecha_estimada < datos.fecha_siembra:
+        raise HTTPException(status_code=422, detail="La fecha de cosecha estimada no puede ser anterior a la de siembra")
+    _validar_fecha_siembra(datos.fecha_siembra)
+    if datos.fecha_cosecha_estimada > datos.fecha_siembra + timedelta(days=CICLO_MAXIMO_DIAS):
+        raise HTTPException(status_code=422, detail="La fecha de cosecha estimada no puede pasar de cinco años desde la siembra")
+    _validar_unidad_de_la_cosecha(datos)
 
 
 @app.post("/productores/produccion")
@@ -1183,10 +1267,11 @@ def _clave_del_alimento(registro) -> str | None:
 
 
 def _crear_producto_en_catalogo(registro, productor):
-    """Crea en Productos el borrador de la cosecha y devuelve su id. None si ya existía: un intento anterior llegó a
-    crearlo pero falló después, antes de confirmar acá (UniqueConstraint sobre registro_produccion_id en
-    productos/models.py); ese 409 es el resultado esperado de un reintento, no una falla, y no trae el id. Cualquier otra
-    respuesta es un 502: la cosecha no se da por completada sin un producto real detrás."""
+    """Crea en Productos el borrador de la cosecha y devuelve su id. Si ya existía (un intento anterior llegó a crearlo,
+    pero su respuesta no llegó o se falló después, antes de confirmar acá: UniqueConstraint sobre registro_produccion_id
+    en productos/models.py), el 409 es el resultado esperado de un reintento y trae el id de ese producto: sin él, la
+    cosecha se quedaría sin su bloque en la cadena. None si no lo trae. Cualquier otra respuesta es un 502: la cosecha no
+    se da por completada sin un producto real detrás."""
     payload = {
         "productor_id": str(registro.productor_id),
         "productor_nombre": productor.nombre,
@@ -1210,17 +1295,44 @@ def _crear_producto_en_catalogo(registro, productor):
     }
     error = HTTPException(
         status_code=502,
-        detail="No se pudo crear el producto en el catálogo. Intenta completar la cosecha de nuevo en unos momentos.",
+        detail="No se pudo crear el producto en el catálogo. Intenta de nuevo en unos momentos.",
     )
     try:
         resp = breaker_crear_producto.call(_pedir_crear_producto_desde_cosecha, payload)
     except (pybreaker.CircuitBreakerError, httpx.RequestError):
         raise error
-    if resp.status_code == 200:
+    if resp.status_code in (200, 409):
         return resp.json().get("id")
-    if resp.status_code == 409:
-        return None
     raise error
+
+
+def _respuesta_de_la_cosecha(registro, productor, chacra, producto_id, db: Session) -> dict:
+    """La cosecha ya guardada, con su producto y su bloque en la cadena (que se registra aquí, o ya estaba)."""
+    resultado = _serializar_registro(registro, {}, db)
+    resultado["producto_id"] = producto_id
+    # Solo si conocemos el producto.
+    resultado["certificacion_registrada"] = bool(producto_id) and _registrar_certificacion_cosecha(
+        registro, productor, chacra, producto_id
+    )
+    return resultado
+
+
+def _exigir_tipo_de_foto(archivo: UploadFile) -> None:
+    if archivo.content_type not in ["image/jpeg", "image/png", "image/webp"]:
+        raise HTTPException(status_code=422, detail="Solo se permiten fotos JPEG, PNG o WEBP")
+
+
+def _poner_foto_de_la_cosecha(registro, datos_foto: bytes, tipo_foto: str) -> None:
+    """Guarda la foto (ya validada) y deja en el registro su dirección y su huella SHA-256, calculada acá sobre los bytes
+    recibidos: es la que queda sellada en la cadena de Certificación."""
+    try:
+        url = subir_foto_cosecha(datos_foto, tipo_foto)
+    except Exception:
+        logger.error("No se pudo subir la foto de la cosecha %s", registro.id, exc_info=True)
+        raise HTTPException(status_code=502, detail="No se pudo guardar la foto. Intenta de nuevo en unos momentos.")
+    registro.foto_cosecha_url = url
+    registro.foto_cosecha_sha256 = hashlib.sha256(datos_foto).hexdigest()
+    registro.foto_cosecha_fecha = datetime.utcnow()
 
 
 @app.post("/productores/produccion/{registro_id}/foto-cosecha")
@@ -1231,26 +1343,16 @@ def subir_foto_de_cosecha(
     usuario: dict = Depends(requiere_rol("productor")),
 ):
     """Primer paso de completar la cosecha: la foto, tomada en la chacra. Se sube aparte (y antes) para que el
-    formulario de completar siga siendo JSON, y se puede repetir: vale la última. Su huella SHA-256 se calcula acá,
-    sobre los bytes recibidos, y es la que queda sellada en la cadena de Certificación al completar."""
-    if archivo.content_type not in ["image/jpeg", "image/png", "image/webp"]:
-        raise HTTPException(status_code=422, detail="Solo se permiten fotos JPEG, PNG o WEBP")
+    formulario de completar siga siendo JSON, y se puede repetir: vale la última."""
+    _exigir_tipo_de_foto(archivo)
     productor = _obtener_productor_del_token(usuario, db)
     registro = _registro_propio_por_completar(registro_id, productor, db)
 
     # Tamaño y contenido reales (ver comun/imagenes.py): el content-type de arriba solo lo declara el cliente.
     datos_foto, tipo_foto = leer_imagen_validada(archivo)
-    try:
-        url = subir_foto_cosecha(datos_foto, tipo_foto)
-    except Exception:
-        logger.error("No se pudo subir la foto de la cosecha %s", registro_id, exc_info=True)
-        raise HTTPException(status_code=502, detail="No se pudo guardar la foto. Intenta de nuevo en unos momentos.")
-
-    registro.foto_cosecha_url = url
-    registro.foto_cosecha_sha256 = hashlib.sha256(datos_foto).hexdigest()
-    registro.foto_cosecha_fecha = datetime.utcnow()
+    _poner_foto_de_la_cosecha(registro, datos_foto, tipo_foto)
     db.commit()
-    return {"foto_cosecha_url": url, "foto_cosecha_sha256": registro.foto_cosecha_sha256}
+    return {"foto_cosecha_url": registro.foto_cosecha_url, "foto_cosecha_sha256": registro.foto_cosecha_sha256}
 
 
 @app.patch("/productores/produccion/{registro_id}/completar-cosecha")
@@ -1305,14 +1407,115 @@ def completar_cosecha(
     registro.estado = "cosechado"
     db.commit()
     db.refresh(registro)
+    return _respuesta_de_la_cosecha(registro, productor, chacra, producto_id, db)
 
-    resultado = _serializar_registro(registro, {}, db)
-    resultado["producto_id"] = producto_id
-    # Solo si conocemos el producto: en el 409 idempotente (reintento) Productos no devuelve su id.
-    resultado["certificacion_registrada"] = bool(producto_id) and _registrar_certificacion_cosecha(
-        registro, productor, chacra, producto_id
+
+# ============ «Ya coseché»: una cosecha sin su siembra (decisión del usuario del 2026-12-21) ============
+
+def _leer_ya_coseche(crudo: str) -> YaCosecheDatos:
+    """El campo «datos» del formulario, en JSON. Sus errores salen igual que los de cualquier cuerpo JSON (422)."""
+    try:
+        return YaCosecheDatos.model_validate_json(crudo)
+    except ValidationError as error:
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in error.errors(include_url=False)])
+
+
+def _validar_ya_coseche(datos: YaCosecheDatos, plantilla: dict) -> None:
+    _validar_unidad_de_la_cosecha(datos)
+    _validar_unidad_de_la_plantilla(plantilla, datos.unidad_medida)
+    # El producto se vende en cantidades enteras (Producto.stock): lo que se redondea a cero no se podría vender.
+    if round(datos.cantidad_cosechada) < 1:
+        raise HTTPException(status_code=422, detail="La cantidad tiene que ser de 1 o más.")
+    # Estricta, por el día de Perú: aquí la fecha es lo único que dice cuánto lleva guardado el producto.
+    hoy = (datetime.utcnow() + HORAS_PERU).date()
+    if datos.fecha_cosecha > hoy:
+        raise HTTPException(status_code=422, detail="La fecha de la cosecha no puede estar en el futuro.")
+    if datos.fecha_cosecha < hoy - timedelta(days=COSECHA_PASADA_MAXIMA_DIAS):
+        raise HTTPException(status_code=422, detail="Esa cosecha es de hace más de un año: no se puede registrar.")
+
+
+def _repetir_ya_coseche(registro, datos: YaCosecheDatos, productor, db: Session) -> dict:
+    """El mismo formulario otra vez, porque la respuesta anterior se perdió: no se registra de nuevo, se contesta con lo
+    que ya quedó (y se termina lo que faltara: su bloque en la cadena)."""
+    if not registro.solo_cosecha or str(registro.productor_id) != str(productor.id):
+        # Ese id es de otro registro. No se dice de quién.
+        raise HTTPException(status_code=409, detail="No se pudo registrar: cierra este formulario y vuelve a empezar.")
+    es_la_misma = (
+        str(registro.chacra_id) == str(datos.chacra_id) and registro.cultivo == datos.cultivo
+        and registro.unidad_medida == datos.unidad_medida and registro.fecha_cosecha_real.date() == datos.fecha_cosecha
+        and abs(float(registro.cantidad_cosechada) - datos.cantidad_cosechada) < 0.01
     )
-    return resultado
+    if not es_la_misma:
+        raise HTTPException(status_code=409, detail=(
+            f"Esto ya quedó registrado: {float(registro.cantidad_cosechada):g} {registro.unidad_medida} de {registro.cultivo}. "
+            "Si quieres registrar otra cosecha, cierra este formulario y vuelve a empezar."))
+    chacra = db.query(models.Chacra).filter(models.Chacra.id == registro.chacra_id).first()
+    try:
+        producto_id = _crear_producto_en_catalogo(registro, productor)  # ya existe: devuelve su id
+    except HTTPException:
+        # La cosecha se guardó con su producto (se crea antes de confirmarla): que Productos no conteste ahora no la deshace.
+        producto_id = None
+    return _respuesta_de_la_cosecha(registro, productor, chacra, producto_id, db)
+
+
+@app.post("/productores/produccion/ya-coseche")
+def registrar_cosecha_sin_siembra(
+    datos: str = Form(...),
+    archivo: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(requiere_rol("productor")),
+):
+    """«Ya coseché»: el agricultor cosechó sin haber registrado la siembra en ChakraShop. Queda «cosechado» de una vez,
+    sin datos de siembra (no se inventan), con su foto obligatoria, y crea su borrador como cualquier cosecha. En la
+    cadena empieza con cosecha_sin_siembra: la fecha es declarada y no hay evidencia de siembra.
+
+    La foto y los datos (el campo «datos», en JSON: YaCosecheDatos) van en una sola petición: o queda todo, o nada."""
+    cosecha = _leer_ya_coseche(datos)
+    productor = _obtener_productor_del_token(usuario, db)
+    anterior = db.query(models.RegistroProduccion).filter(models.RegistroProduccion.id == cosecha.id).first()
+    if anterior:
+        return _repetir_ya_coseche(anterior, cosecha, productor, db)
+
+    chacra = _obtener_chacra_propia(str(cosecha.chacra_id), productor, db)
+    plantilla = _plantilla_pedida(cosecha.plantilla, cosecha.cultivo)
+    _validar_ya_coseche(cosecha, plantilla)
+    dia = datetime(cosecha.fecha_cosecha.year, cosecha.fecha_cosecha.month, cosecha.fecha_cosecha.day)
+    gastos = [_gasto_validado(plantilla, g, dia) for g in cosecha.gastos]
+    if archivo is None:
+        raise HTTPException(status_code=422, detail="Falta la foto: tómala donde tienes la cosecha.")
+    _exigir_tipo_de_foto(archivo)
+    datos_foto, tipo_foto = leer_imagen_validada(archivo)
+
+    registro = models.RegistroProduccion(
+        id=cosecha.id, productor_id=productor.id, chacra_id=chacra.id, cultivo=cosecha.cultivo,
+        plantilla=plantilla["clave"], tipo_produccion=plantilla["tipo"],
+        unidad_medida=cosecha.unidad_medida, equivalencia_kg=cosecha.equivalencia_kg,
+        cantidad_cosechada=cosecha.cantidad_cosechada, fecha_cosecha_real=dia,
+        solo_cosecha=True, estado="cosechado",
+        cosecha_latitud=cosecha.latitud, cosecha_longitud=cosecha.longitud,
+        cosecha_distancia_km=_distancia_a_la_chacra(chacra, cosecha.latitud, cosecha.longitud),
+    )
+    _poner_geocerca(registro, "cosecha", _geocerca_de(chacra, cosecha, db))
+    db.add(registro)
+    try:
+        # Primero la fila: si el mismo formulario llega dos veces a la vez, la segunda espera aquí a que termine la primera.
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        anterior = db.query(models.RegistroProduccion).filter(models.RegistroProduccion.id == cosecha.id).first()
+        if not anterior:
+            raise
+        return _repetir_ya_coseche(anterior, cosecha, productor, db)
+    for g in gastos:
+        db.add(models.GastoProduccion(registro_id=registro.id, **g))
+    db.flush()
+    _recalcular_costos(registro, db)
+    _poner_foto_de_la_cosecha(registro, datos_foto, tipo_foto)
+    # Como en completar_cosecha: el producto se crea ANTES de confirmar, y si falla no queda nada de lo de arriba.
+    producto_id = _crear_producto_en_catalogo(registro, productor)
+    db.commit()
+    db.refresh(registro)
+    return _respuesta_de_la_cosecha(registro, productor, chacra, producto_id, db)
 
 
 @app.delete("/productores/produccion/{registro_id}")
@@ -1503,7 +1706,7 @@ def geocerca_del_registro(
         raise HTTPException(status_code=404, detail="Registro de producción no encontrado")
     chacra = db.query(models.Chacra).filter(models.Chacra.id == registro.chacra_id).first()
     return GeocercaRegistro(
-        registro_id=registro.id, estado=registro.estado,
+        registro_id=registro.id, estado=registro.estado, solo_cosecha=bool(registro.solo_cosecha),
         chacra_codigo=chacra.codigo if chacra else None, chacra_nombre=chacra.nombre if chacra else None,
         radio_km=RADIO_CHACRA_KM, tolerancia_borde_m=contornos.TOLERANCIA_PUNTO_M,
         precision_maxima_m=contornos.PRECISION_MAXIMA_M,
@@ -1512,7 +1715,7 @@ def geocerca_del_registro(
 
 
 # Pública a propósito (la consume el detalle de producto, sin sesión): de qué chacra salió, sin decir dónde está.
-# response_model=OrigenPublico es la garantía: aunque acá se devolviera la fila entera, solo salen esos cuatro campos.
+# response_model=OrigenPublico es la garantía: aunque acá se devolviera la fila entera, solo salen sus campos.
 @app.get("/productores/produccion/{registro_id}/origen", response_model=OrigenPublico)
 def origen_publico(registro_id: uuid.UUID, db: Session = Depends(get_db)):
     registro = db.query(models.RegistroProduccion).filter(models.RegistroProduccion.id == registro_id).first()
@@ -1523,6 +1726,7 @@ def origen_publico(registro_id: uuid.UUID, db: Session = Depends(get_db)):
     return OrigenPublico(
         chacra_codigo=chacra.codigo, chacra_nombre=chacra.nombre,
         area_m2=chacra.area_m2 if tiene_contorno else None, tiene_contorno=tiene_contorno,
+        fecha_cosecha=registro.fecha_cosecha_real.date() if registro.fecha_cosecha_real else None,
     )
 
 
@@ -1706,8 +1910,10 @@ def que_me_conviene_sembrar(db: Session = Depends(get_db), usuario: dict = Depen
         clave = _clave_de(r)
         if clave:
             planificadas.setdefault(clave, []).append(r.fecha_cosecha_estimada)
+    # Las de «Ya coseché» no cuentan: sin la siembra, sus gastos (si los hay) no son lo que cuesta producir un kilo.
     cosechados = (db.query(models.RegistroProduccion)
-                  .filter(models.RegistroProduccion.estado.in_(("cosechado", "aprobado"))).all())
+                  .filter(models.RegistroProduccion.estado.in_(("cosechado", "aprobado")),
+                          models.RegistroProduccion.solo_cosecha.isnot(True)).all())
     costos_de_otros, costos_escasos = _costos_de_otros([r for r in cosechados if str(r.productor_id) != str(productor.id)])
     resultado = recomendacion_siembra.recomendar(
         mercado, _catalogo_por_alimento(), planificadas,

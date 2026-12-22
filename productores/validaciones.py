@@ -10,7 +10,7 @@ Los límites inferiores que ya tienen su propio mensaje en cada endpoint ("debe 
 no se repiten acá, para no cambiar esos mensajes.
 """
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from pydantic import AfterValidator
@@ -24,6 +24,8 @@ FECHA_SIEMBRA_MINIMA = datetime(2000, 1, 1)
 SIEMBRA_FUTURA_MAXIMA_DIAS = 730   # se puede planificar una siembra con hasta dos años de anticipación
 CICLO_MAXIMO_DIAS = 1_825          # de la siembra a la cosecha estimada: cinco años como máximo
 COSECHA_FUTURA_TOLERANCIA_DIAS = 1  # margen por la diferencia de zona horaria con el navegador
+COSECHA_PASADA_MAXIMA_DIAS = 366   # «Ya coseché»: lo mismo que una venta por su cuenta (productos/main.py)
+HORAS_PERU = timedelta(hours=-5)   # Perú no cambia de hora: UTC-5 todo el año
 
 
 def _finito(valor: float) -> float:

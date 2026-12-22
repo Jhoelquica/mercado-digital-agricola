@@ -12,7 +12,8 @@ Qué comprueba:
   - El frontend responde (/ y /healthz) y los 8 servicios contestan GET /salud.
   - Datos y rutas públicas: catálogo, condiciones de compra, una foto de producto y el QR (cadena íntegra).
   - Seguridad (gateway): una ruta protegida sin sesión da 401; una ruta pública con un token inválido da 401 (el
-    ForwardAuth corre también en las rutas generales); /docs, /openapi.json y /metrics dan 403. Con --contexto, toda
+    ForwardAuth corre también en las rutas generales); /docs, /openapi.json y /metrics dan 403; y ninguna ruta interna
+    (las que piden un secreto de servicio, sacadas del código) llega a su servicio desde fuera. Con --contexto, toda
     ruta de /api de los IngressRoute pasa por el ForwardAuth, auth-jwt o auth-sesion (FALLA si alguna no).
   - Tokens RS256 (con --contexto): la clave privada (Secret jwt-firma) solo la monta Usuarios y su archivo solo está en
     sus pods, ningún Deployment ni el Secret credenciales-app usan ya JWT_SECRET, la ConfigMap jwt-claves-publicas
@@ -31,7 +32,8 @@ Qué comprueba:
     servicios, y ningún evento espera más de 5 minutos en una bandeja de salida (AVISO si no).
   - Garantías en la base (en el clúster o en compose): existen los índices únicos de un pedido pendiente por comprador,
     un pago por pedido, un cargo de Culqi por pago, un retiro pendiente, una oferta directa y un envío al almacén en
-    camino por producto, y un sello por referencia en la cadena (FALLA si falta alguno).
+    camino por producto, y un sello por referencia en la cadena; y la regla que separa las siembras de las cosechas
+    registradas sin siembra (FALLA si falta alguno).
   - Transferencias: ninguna lleva más de HORAS_MAX_REVISION (12) horas en revisión esperando al admin (AVISO si no).
   - Venta directa (en el clúster o en compose): todas las copias de Productos y de Pedidos ven el mismo interruptor
     (FALLA si no); si la ConfigMap venta-directa ya dice otra cosa, falta reiniciarlos (AVISO). Y los dos la leen de esa
@@ -41,6 +43,7 @@ Qué comprueba:
 Código de salida: 0 = todo bien (los AVISO no cuentan), 1 = hay al menos un FALLA.
 """
 import argparse
+import ast
 import base64
 import hashlib
 import hmac
@@ -95,13 +98,13 @@ def contexto_tls(verificar):
     return contexto
 
 
-def pedir(url, timeout, verificar_tls=True, seguir_redirecciones=False, cabeceras=None):
+def pedir(url, timeout, verificar_tls=True, seguir_redirecciones=False, cabeceras=None, metodo="GET"):
     """(estado, cabeceras, cuerpo) — el estado es None si no se pudo conectar (con el motivo en cuerpo)."""
     manejadores = [urllib.request.HTTPSHandler(context=contexto_tls(verificar_tls))]
     if not seguir_redirecciones:
         manejadores.append(SinRedireccion())
     abrir = urllib.request.build_opener(*manejadores).open
-    peticion = urllib.request.Request(url, headers={"User-Agent": "verificar-despliegue/1.0", **(cabeceras or {})})
+    peticion = urllib.request.Request(url, headers={"User-Agent": "verificar-despliegue/1.0", **(cabeceras or {})}, method=metodo)
     try:
         with abrir(peticion, timeout=timeout) as r:
             return r.status, r.headers, r.read()
@@ -317,6 +320,38 @@ def comprobar_tokens_forjados(base, contexto_k, timeout, tls):
               "4 de 4 rechazados", "; ".join(aceptados))
 
 
+def rutas_internas(raiz=None) -> list:
+    """[(método, ruta de /api)] de los endpoints que solo usan otros servicios: los que reciben x_servicio_secreto. Salen
+    del código de cada servicio, para que uno nuevo no se olvide en la regla «bloqueados» de k8s/traefik-routes.yaml
+    (le pasó a eventos-productos en diciembre de 2026: el secreto lo protegía, pero se alcanzaba desde fuera)."""
+    raiz = raiz or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    rutas = []
+    for servicio in SERVICIOS:
+        with open(os.path.join(raiz, servicio, "main.py"), encoding="utf-8") as archivo:
+            arbol = ast.parse(archivo.read())
+        for funcion in ast.walk(arbol):
+            if not isinstance(funcion, ast.FunctionDef) or "x_servicio_secreto" not in [a.arg for a in funcion.args.args]:
+                continue
+            for decorador in funcion.decorator_list:
+                if isinstance(decorador, ast.Call) and isinstance(decorador.func, ast.Attribute) and decorador.args:
+                    ruta = re.sub(r"\{[^}]+\}", "00000000-0000-4000-8000-000000000000", decorador.args[0].value)
+                    rutas.append((decorador.func.attr.upper(), f"/api/{servicio}{ruta}"))
+    return rutas
+
+
+def comprobar_rutas_internas(base, timeout, tls):
+    """FALLA si una ruta interna llega a su servicio desde fuera. Se piden sin secreto: bloqueada, contesta el gateway
+    (403 sin JSON); si no, contesta el servicio («No autorizado», en JSON)."""
+    rutas = rutas_internas()
+    def llega(metodo_y_ruta):
+        estado, _, cuerpo = pedir(base + metodo_y_ruta[1], timeout, tls, metodo=metodo_y_ruta[0])
+        return estado != 403 or como_json(cuerpo) is not None
+    with ThreadPoolExecutor(max_workers=8) as hilos:
+        abiertas = [f"{metodo} {ruta}" for (metodo, ruta), abierta in zip(rutas, hilos.map(llega, rutas)) if abierta]
+    comprobar("Gateway bloquea las rutas internas (las que piden un secreto de servicio)", rutas and not abiertas,
+              f"{len(rutas)} rutas", f"llegan al servicio: {'; '.join(abiertas[:4])} (regla «bloqueados» de k8s/traefik-routes.yaml)")
+
+
 def rutas_de_api_sin_forwardauth(ingressroutes) -> list:
     """Las rutas del gateway que llegan a /api sin pasar por el ForwardAuth (k8s/traefik-middlewares.yaml): sin él, un
     token revocado seguiría valiendo ahí. No cuentan las que lo bloquean todo (denegar-todo) ni la del frontend, que es
@@ -416,8 +451,8 @@ def comprobar_conciliacion(consultar, donde, contexto):
               "; ".join(atascadas), "AVISO")
 
 
-# Garantías en la base: los índices únicos que las migraciones de cada servicio crean al arrancar (pedidos/migraciones.py y
-# pagos/migraciones.py). Si una migración no pudo (datos que ya la violan), el servicio arranca igual y la base deja de
+# Garantías en la base: los índices únicos y las reglas (CHECK) que las migraciones de cada servicio crean al arrancar
+# (<servicio>/migraciones.py). Si una migración no pudo (datos que ya la violan), el servicio arranca igual y la base deja de
 # impedir lo que garantiza el índice: un segundo pedido sin pagar del mismo comprador, dos pagos de un pedido o un cargo de
 # Culqi asignado a dos pagos. Por eso es FALLA.
 INDICES_DE_GARANTIA = {
@@ -429,6 +464,9 @@ INDICES_DE_GARANTIA = {
     "productos": ("uq_retiro_pendiente_por_producto", "uq_oferta_directa_producto",
                   "uq_envio_almacen_en_camino_por_producto"),
     "certificacion": ("uq_bloque_producto_indice", "uq_bloque_producto_evento_referencia"),
+    # Una siembra tiene todos sus datos de siembra y una cosecha de «Ya coseché», ninguno. Se crea junto con lo que permite
+    # que falten: sin ella, registrar una cosecha sin siembra falla.
+    "productores": ("ck_registro_siembra_o_solo_cosecha",),
 }
 
 
@@ -437,14 +475,16 @@ def comprobar_indices(consultar, donde):
     faltan = []
     try:
         for servicio, indices in INDICES_DE_GARANTIA.items():
-            presentes = {fila[0] for fila in consultar(servicio, "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")}
+            presentes = {fila[0] for fila in consultar(
+                servicio, "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' "
+                          "UNION SELECT conname FROM pg_constraint WHERE contype = 'c'")}
             faltan += [f"{servicio}.{indice}" for indice in indices if indice not in presentes]
     except Exception as error:  # noqa: BLE001 - se informa como FALLA, no rompe el resto del chequeo
-        return registrar("FALLA", f"{donde}: índices únicos de las garantías", f"no se pudieron leer: {error}")
+        return registrar("FALLA", f"{donde}: índices y reglas de las garantías", f"no se pudieron leer: {error}")
     total = sum(len(indices) for indices in INDICES_DE_GARANTIA.values())
-    comprobar(f"{donde}: índices únicos de las garantías (un pendiente por comprador, un pago por pedido, un cargo por pago, "
-              "un retiro pendiente por producto, una oferta directa y un envío en camino por producto, un sello por "
-              "referencia en la cadena)",
+    comprobar(f"{donde}: índices y reglas de las garantías (un pendiente por comprador, un pago por pedido, un cargo por "
+              "pago, un retiro pendiente por producto, una oferta directa y un envío en camino por producto, un sello por "
+              "referencia en la cadena, las siembras separadas de las cosechas sin siembra)",
               not faltan, f"{total} de {total}", "faltan: " + ", ".join(faltan))
 
 
@@ -602,6 +642,7 @@ def main():
         for ruta in ("/api/usuarios/docs", "/api/productos/openapi.json", "/api/productos/metrics"):
             estado, _, _ = pedir(base + ruta, args.timeout, tls)
             comprobar(f"Gateway bloquea {ruta}", estado == 403, "HTTP 403", f"HTTP {estado} (se esperaba 403)")
+        comprobar_rutas_internas(base, args.timeout, tls)
 
     email, clave = os.getenv("VERIFICAR_EMAIL"), os.getenv("VERIFICAR_PASSWORD")
     if email and clave:

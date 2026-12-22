@@ -36,6 +36,7 @@ POST /productos, para no depender de ese mock en cada test que no está probando
 puntual.
 """
 import uuid
+from datetime import datetime
 
 import pytest
 from unittest.mock import MagicMock
@@ -1019,7 +1020,62 @@ def test_crear_desde_cosecha_duplicado_falla_409():
 
     segunda = client.post("/productos/interno/crear-desde-cosecha", json=payload, headers=headers)
     assert segunda.status_code == 409
-    assert segunda.json()["detail"] == "Ya existe un producto para esta cosecha."
+    # Con el id: sin él, Productores no podría sellar el bloque de la cosecha que quedó a medias.
+    assert segunda.json() == {"detail": "Ya existe un producto para esta cosecha.", "id": primera.json()["id"]}
+
+    # A otro agricultor (un id que no es suyo) no se le dice cuál es.
+    ajena = client.post("/productos/interno/crear-desde-cosecha", json={**payload, "productor_id": str(uuid.uuid4())}, headers=headers)
+    assert ajena.status_code == 409 and "id" not in ajena.json()
+
+
+def test_el_reintento_de_una_cosecha_pone_al_dia_el_borrador_que_nadie_toco():
+    """La primera vez Productores no recibió la respuesta y no guardó la cosecha: el agricultor pudo corregir la cantidad
+    antes de volver a enviar. El borrador tiene que quedar con lo que se registró al final."""
+    headers = {"X-Servicio-Secreto": main.PRODUCTORES_A_PRODUCTOS_SECRETO}
+    base = {"productor_id": str(uuid.uuid4()), "productor_nombre": "Chacra de Juana", "nombre": "Huevos de campo",
+            "unidad_medida": "unidad", "equivalencia_kg": 0.06, "stock": 300, "cantidad_cosechada": 300,
+            "unidades_permitidas": ["unidad"], "categoria": "huevo"}
+
+    def crear(**cambios):
+        return client.post("/productos/interno/crear-desde-cosecha", json={**base, **cambios}, headers=headers)
+
+    def fila(producto_id):
+        db = main.SessionLocal()
+        try:
+            p = db.get(main.models.Producto, producto_id)
+            return p.nombre, p.stock, p.cantidad_cosechada, p.unidad_medida, float(p.equivalencia_kg or 0), p.estado
+        finally:
+            db.close()
+
+    registro = str(uuid.uuid4())
+    producto_id = crear(registro_produccion_id=registro).json()["id"]
+    corregido = crear(registro_produccion_id=registro, nombre="Huevos criollos", stock=360, cantidad_cosechada=360, equivalencia_kg=0.05)
+    assert corregido.status_code == 409 and corregido.json()["id"] == producto_id
+    assert fila(producto_id) == ("Huevos criollos", 360, 360, "unidad", 0.05, "borrador")
+
+    # Uno que el agricultor ya empezó a completar no se toca: con precio, con el reparto cambiado o con una venta anotada.
+    def con_precio(db, p):
+        p.precio = 1
+
+    def con_reparto(db, p):
+        p.stock = 100
+
+    def con_venta(db, p):
+        db.add(main.models.VentaFuera(producto_id=p.id, productor_id=p.productor_id, cantidad=5, fecha_venta=datetime.utcnow()))
+
+    for tocar in (con_precio, con_reparto, con_venta):
+        registro = str(uuid.uuid4())
+        producto_id = crear(registro_produccion_id=registro).json()["id"]
+        db = main.SessionLocal()
+        try:
+            tocar(db, db.get(main.models.Producto, producto_id))
+            db.commit()
+        finally:
+            db.close()
+        antes = fila(producto_id)
+        otra = crear(registro_produccion_id=registro, stock=360, cantidad_cosechada=360)
+        assert otra.status_code == 409 and otra.json()["id"] == producto_id
+        assert fila(producto_id) == antes, tocar.__name__
 
 
 # ============ Categoría validada en el servidor + POST /productos cerrado ============

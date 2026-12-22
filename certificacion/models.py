@@ -21,18 +21,21 @@ class Bloque(Base):
     verificador_id = Column(UUID(as_uuid=True), nullable=True)  # histórico: rol verificador retirado el 2026-10-01; nula en los bloques nuevos
     producto_id = Column(UUID(as_uuid=True), nullable=False)
     indice = Column(Integer, nullable=False)  # posición dentro de la cadena de ESE producto
-    evento = Column(String, nullable=False)   # cosecha_registrada, llegada_almacen, verificado_punto_venta (y el histórico certificado_productor)
+    # cosecha_registrada o cosecha_sin_siembra (ver EVENTOS_DE_COSECHA en main.py), llegada_almacen, retiro_almacen,
+    # venta_directa, verificado_punto_venta (y el histórico certificado_productor). Entra en el hash.
+    evento = Column(String, nullable=False)
     datos = Column(String, nullable=True)     # descripción libre del evento
     fecha = Column(DateTime, default=datetime.utcnow)
     hash_anterior = Column(String, nullable=False)
     hash_actual = Column(String, nullable=False)
-    # Foto de la cosecha (solo en cosecha_registrada), para mostrarla en la página del QR. Fuera del hash a propósito:
+    # Foto de la cosecha (solo en los bloques de cosecha), para mostrarla en la página del QR. Fuera del hash a propósito:
     # lo que sella la foto es su huella SHA-256, que va dentro de "datos" (y "datos" sí entra en el hash). Si alguien
     # cambiara el archivo o este enlace, la huella dejaría de coincidir. En una base ya creada la agrega migraciones.py.
     foto_url = Column(String, nullable=True)
-    # Qué cosa selló este bloque (el id del retiro, del envío al almacén o de la oferta), para no sellarla dos veces. A
-    # diferencia de foto_url, entra en el hash (al final, solo si existe: los bloques de antes no cambian) y el historial
-    # público la devuelve, así cualquiera puede recalcularlo. En una base ya creada la agrega migraciones.py.
+    # Qué cosa selló este bloque (el id del retiro, del envío al almacén o de la oferta; "cosecha" en la cosecha, que es
+    # una sola por producto), para no sellarla dos veces. A diferencia de foto_url, entra en el hash (al final, solo si
+    # existe: los bloques de antes no cambian) y el historial público la devuelve, así cualquiera puede recalcularlo. En
+    # una base ya creada la agrega migraciones.py.
     referencia = Column(String, nullable=True)
 
 class Verificador(Base):

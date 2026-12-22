@@ -2253,6 +2253,27 @@ def listar_reservas(
         models.Reserva.producto_id == producto_id, models.Reserva.avisada_en.is_(None)
     ).order_by(models.Reserva.fecha_creacion.asc()).all()
 
+def _producto_que_ya_existia(db: Session, valores: dict) -> JSONResponse:
+    """El 409 de una cosecha que ya tiene su producto: Productores reintenta porque no le llegó la respuesta anterior.
+    Lleva el id (si es del mismo agricultor) para que Productores termine lo que faltó: el bloque de la cosecha en la
+    cadena. Como aquella vez no quedó confirmada en Productores, el agricultor pudo corregir algo antes de reintentar: un
+    borrador que todavía no tocó queda con los datos de ahora; uno que ya empezó a completar, no."""
+    producto = db.query(models.Producto).filter(
+        models.Producto.registro_produccion_id == valores["registro_produccion_id"]).with_for_update().first()
+    respuesta = {"detail": "Ya existe un producto para esta cosecha."}
+    if producto is not None and str(producto.productor_id) == valores["productor_id"]:
+        respuesta["id"] = str(producto.id)
+        sin_tocar = (producto.estado == "borrador" and producto.precio is None
+                     and producto.stock == producto.cantidad_cosechada and not producto.unidades_alternativas
+                     and not db.query(models.VentaFuera.id).filter(models.VentaFuera.producto_id == producto.id).first()
+                     and not db.query(models.OfertaDirecta.id).filter(models.OfertaDirecta.producto_id == producto.id).first())
+        if sin_tocar:
+            for campo, valor in valores.items():
+                setattr(producto, campo, valor)
+    db.commit()
+    return JSONResponse(status_code=409, content=respuesta)
+
+
 @app.post("/productos/interno/crear-desde-cosecha")
 def crear_producto_desde_cosecha(
         datos: ProductoCrearDesdeCosecha,
@@ -2269,9 +2290,9 @@ def crear_producto_desde_cosecha(
 
     Idempotente por construcción: UniqueConstraint("registro_produccion_id") en el modelo
     (models.py) es quien de verdad evita duplicados si Productores reintenta esta llamada tras
-    un fallo de red — acá solo se traduce esa violación en un 409 legible, no se re-implementa
-    la unicidad a mano con un SELECT previo (que además sería vulnerable a una carrera entre
-    el chequeo y el insert)."""
+    un fallo de red — acá solo se traduce esa violación en un 409 legible (con el id del producto
+    que ya existía: ver _producto_que_ya_existia), no se re-implementa la unicidad a mano con un
+    SELECT previo (que además sería vulnerable a una carrera entre el chequeo y el insert)."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTORES_A_PRODUCTOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
 
@@ -2285,26 +2306,25 @@ def crear_producto_desde_cosecha(
     if cosechada < datos.stock:
         raise HTTPException(status_code=422, detail="Lo cosechado no puede ser menos que lo que se pone a la venta.")
 
-    nuevo = models.Producto(
-        productor_id=datos.productor_id,
-        productor_nombre=datos.productor_nombre,
-        nombre=datos.nombre,
-        categoria=normalizar_categoria(datos.categoria),
-        precio=None,
-        stock=datos.stock,
-        cantidad_cosechada=cosechada,
-        unidad_medida=datos.unidad_medida,
-        unidades_permitidas=",".join(datos.unidades_permitidas) if datos.unidades_permitidas else None,
-        estado="borrador",
-        registro_produccion_id=datos.registro_produccion_id,
-        equivalencia_kg=datos.equivalencia_kg,
-    )
+    valores = {
+        "productor_id": datos.productor_id,
+        "productor_nombre": datos.productor_nombre,
+        "nombre": datos.nombre,
+        "categoria": normalizar_categoria(datos.categoria),
+        "stock": datos.stock,
+        "cantidad_cosechada": cosechada,
+        "unidad_medida": datos.unidad_medida,
+        "unidades_permitidas": ",".join(datos.unidades_permitidas) if datos.unidades_permitidas else None,
+        "registro_produccion_id": datos.registro_produccion_id,
+        "equivalencia_kg": datos.equivalencia_kg,
+    }
+    nuevo = models.Producto(**valores, precio=None, estado="borrador")
     db.add(nuevo)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Ya existe un producto para esta cosecha.")
+        return _producto_que_ya_existia(db, valores)
     db.refresh(nuevo)
     # Sin invalidar CLAVE_CATALOGO: un producto en "borrador" no aparece en GET /productos de
     # todos modos (filtrado por estado == "publicado"), así que esta alta no le cambia el

@@ -112,11 +112,11 @@ spec:
       services:
         - name: productores
           port: 8001
-    # POST /productores/produccion/{id}/foto-cosecha exige rol "productor": una subida de hasta 5 MB, mejor rechazarla
-    # aquí sin sesión antes de que llegue al servicio.
+    # POST /productores/produccion/{id}/foto-cosecha y /productores/produccion/ya-coseche («Ya coseché») exigen rol
+    # "productor": son subidas de hasta 5 MB, mejor rechazarlas aquí sin sesión antes de que lleguen al servicio.
     - kind: Rule
       priority: 100
-      match: Method(`POST`) && PathRegexp(`^/api/productores/productores/produccion/[^/]+/foto-cosecha$`)
+      match: Method(`POST`) && PathRegexp(`^/api/productores/productores/produccion/([^/]+/foto-cosecha|ya-coseche)$`)
       middlewares:
         - name: rate-limit-global
         - name: cors-global
@@ -550,7 +550,7 @@ spec:
         || PathRegexp(`^/api/[a-z]+/[a-z]+/interno/`)
         || (Method(`POST`) && PathRegexp(`^/api/productos/productos/[^/]+/stock/reponer$`))
         || (Method(`PATCH`) && PathRegexp(`^/api/productos/productos/[^/]+/stock$`))
-        || (Method(`POST`) && PathRegexp(`^/api/certificacion/certificacion/([^/]+/(eventos-internos|cosecha-aprobada|llegada-almacen)|pedido/[^/]+/certificado)$`))
+        || (Method(`POST`) && PathRegexp(`^/api/certificacion/certificacion/([^/]+/(eventos-internos|eventos-productos|cosecha-aprobada|llegada-almacen)|pedido/[^/]+/certificado)$`))
         || (Method(`DELETE`) && PathRegexp(`^/api/(usuarios/usuarios|productores/productores|productores/productores/produccion|productos/productos|pedidos/pedidos|transporte/envios|transporte/repartidores|notificaciones/notificaciones|pagos/pagos)/[^/]+$`))
       middlewares:
         - name: denegar-todo

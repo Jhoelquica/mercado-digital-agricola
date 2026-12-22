@@ -38,6 +38,18 @@ TIPOS = {
                     "al_inicio": "registrar la elaboración", "al_fin": "registrar lo elaborado", "foto": "Foto de lo elaborado"},
 }
 
+# «Ya coseché»: lo que dice la cadena de una cosecha registrada después de cosechar, sin haberla seguido en ChakraShop.
+SOLO_COSECHA = {
+    "temporada": {"fecha": "cosechado el", "al_registrar": "registrar la cosecha", "del_lugar": "de la chacra",
+                  "registrado": "Cosecha registrada después de cosechar, sin siembra en ChakraShop."},
+    "frutal": {"fecha": "cosechado el", "al_registrar": "registrar la cosecha", "del_lugar": "del huerto",
+               "registrado": "Cosecha registrada después de cosechar, sin el inicio de la campaña en ChakraShop."},
+    "crianza": {"fecha": "recogido el", "al_registrar": "registrar lo recogido", "del_lugar": "de la granja",
+                "registrado": "Registrado después de recoger, sin el inicio del periodo en ChakraShop."},
+    "elaboracion": {"fecha": "listo el", "al_registrar": "registrar lo elaborado", "del_lugar": "del taller",
+                    "registrado": "Registrado después de elaborar, sin el inicio de la elaboración en ChakraShop."},
+}
+
 # Rubro: (nombre, ícono). La columna de siempre a la que suma (para la ganancia y los gráficos de antes): semilla →
 # costo_semillas, mano_obra → costo_mano_obra, todo lo demás → costo_insumos.
 RUBROS = {

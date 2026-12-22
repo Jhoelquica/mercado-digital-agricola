@@ -1,6 +1,7 @@
 """
 Tests de POST /certificacion/{producto_id}/cosecha-aprobada — el endpoint interno que Productores
-llama al completar una cosecha para dejar registrado cosecha_registrada, con la evidencia en origen.
+llama al completar una cosecha (cosecha_registrada) y al registrar una ya cosechada, «Ya coseché»
+(cosecha_sin_siembra), con la evidencia en origen.
 
 Cubre:
 - sin secreto / con secreto incorrecto -> 403 (y falla cerrado si el secreto no está configurado)
@@ -87,7 +88,7 @@ def test_crea_el_bloque_de_la_cosecha_con_su_foto_y_la_cadena_es_integra(monkeyp
     resp = client.post(_url(producto_id), json=_cuerpo(), headers={"X-Servicio-Secreto": SECRETO})
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"creados": 1, "total_bloques": 1}
+    assert resp.json() == {"creados": 1, "total_bloques": 1, "evento": "cosecha_registrada"}
     bloques = _bloques(producto_id)
     assert [b.evento for b in bloques] == ["cosecha_registrada"]  # ya no hay certificado_productor
     assert bloques[0].foto_url == FOTO_URL and "SHA-256" in bloques[0].datos
@@ -184,8 +185,125 @@ def test_es_idempotente_no_duplica_bloques(monkeypatch):
     resp = client.post(_url(producto_id), json=_cuerpo(), headers=headers)
 
     assert resp.status_code == 200
-    assert resp.json() == {"creados": 0, "total_bloques": 1}
+    assert resp.json() == {"creados": 0, "total_bloques": 1, "evento": "cosecha_registrada"}
     assert len(_bloques(producto_id)) == 1
+
+
+# ============ «Ya coseché»: una cosecha registrada sin siembra (cosecha_sin_siembra) ============
+
+def _cuerpo_sin_siembra():
+    return {
+        "evento": "cosecha_sin_siembra",
+        "datos_cosecha": "120 kg de Olluco cosechados en chacra CH-01 por QA. Cosecha registrada después de cosechar, sin "
+                         "siembra en ChakraShop. Foto de la cosecha (SHA-256 " + "b" * 64 + ").",
+        "foto_url": FOTO_URL,
+    }
+
+
+def test_ya_coseche_sella_su_propio_tipo_de_evento_con_su_foto_y_entra_en_el_hash(monkeypatch):
+    _con_secreto(monkeypatch)
+    producto_id = str(uuid.uuid4())
+
+    resp = client.post(_url(producto_id), json=_cuerpo_sin_siembra(), headers={"X-Servicio-Secreto": SECRETO})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"creados": 1, "total_bloques": 1, "evento": "cosecha_sin_siembra"}
+    bloques = _bloques(producto_id)
+    assert [b.evento for b in bloques] == ["cosecha_sin_siembra"]
+    assert bloques[0].foto_url == FOTO_URL and "sin siembra en ChakraShop" in bloques[0].datos
+    # La verificación pública y el historial del QR lo tratan como a cualquier bloque: de su tipo sale la etiqueta.
+    assert client.get(f"/certificacion/{producto_id}/verificar").json()["valido"] is True
+    historial = client.get(f"/certificacion/{producto_id}/historial").json()
+    assert [(b["evento"], b["foto_url"]) for b in historial] == [("cosecha_sin_siembra", FOTO_URL)]
+    # Hacerlo pasar por una cosecha con siembra rompe la cadena: el tipo está sellado.
+    db = main.SessionLocal()
+    try:
+        db.query(main.models.Bloque).filter(main.models.Bloque.producto_id == producto_id).update({"evento": "cosecha_registrada"})
+        db.commit()
+    finally:
+        db.close()
+    assert client.get(f"/certificacion/{producto_id}/verificar").json()["valido"] is False
+
+
+@pytest.mark.parametrize("primero, segundo", [
+    (_cuerpo_sin_siembra, _cuerpo_sin_siembra), (_cuerpo_sin_siembra, _cuerpo), (_cuerpo, _cuerpo_sin_siembra),
+])
+def test_un_producto_tiene_una_sola_cosecha_de_cualquiera_de_los_dos_tipos(monkeypatch, primero, segundo):
+    _con_secreto(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    headers = {"X-Servicio-Secreto": SECRETO}
+    tipo = primero().get("evento", "cosecha_registrada")
+
+    assert client.post(_url(producto_id), json=primero(), headers=headers).json()["creados"] == 1
+    repetida = client.post(_url(producto_id), json=segundo(), headers=headers)
+
+    # Devuelve el tipo que quedó en la cadena, aunque se haya pedido el otro: Productores lo compara con el suyo.
+    assert repetida.status_code == 200 and repetida.json() == {"creados": 0, "total_bloques": 1, "evento": tipo}
+    assert [b.evento for b in _bloques(producto_id)] == [tipo]
+
+
+def test_una_cosecha_de_antes_sin_referencia_no_se_sella_otra_vez(monkeypatch):
+    """Los bloques de cosecha de antes no llevan referencia: se reconocen por su tipo."""
+    _con_secreto(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    db = main.SessionLocal()
+    try:
+        assert main.crear_bloque(db, producto_id, "cosecha_registrada", "45 kg de papa").referencia is None
+    finally:
+        db.close()
+
+    resp = client.post(_url(producto_id), json=_cuerpo(), headers={"X-Servicio-Secreto": SECRETO})
+
+    assert resp.json() == {"creados": 0, "total_bloques": 1, "evento": "cosecha_registrada"}
+
+
+@pytest.mark.parametrize("cuerpo", [_cuerpo, _cuerpo_sin_siembra])
+def test_dos_registros_de_la_misma_cosecha_a_la_vez_dejan_un_solo_bloque(monkeypatch, cuerpo):
+    """El celular que reintenta mientras el primer envío sigue en curso: los dos llegan a Certificación."""
+    _con_secreto(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    respuestas = []
+    salida = threading.Barrier(4)
+
+    def sellar():
+        salida.wait()
+        respuestas.append(client.post(_url(producto_id), json=cuerpo(), headers={"X-Servicio-Secreto": SECRETO}))
+
+    hilos = [threading.Thread(target=sellar) for _ in range(4)]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join()
+
+    assert [r.status_code for r in respuestas] == [200] * 4, [r.text for r in respuestas]
+    assert sorted(r.json()["creados"] for r in respuestas) == [0, 0, 0, 1]
+    assert len(_bloques(producto_id)) == 1
+
+
+def test_el_endpoint_de_la_cosecha_solo_acepta_sus_dos_tipos(monkeypatch):
+    _con_secreto(monkeypatch)
+    producto_id = str(uuid.uuid4())
+    for evento in ("llegada_almacen", "certificado_productor", "cosecha", "", None):
+        resp = client.post(_url(producto_id), json={**_cuerpo(), "evento": evento}, headers={"X-Servicio-Secreto": SECRETO})
+        assert resp.status_code == 422, (evento, resp.text)
+    assert _bloques(producto_id) == []
+
+
+def test_el_certificado_del_pedido_incluye_un_producto_de_solo_cosecha(monkeypatch):
+    """El certificado del pedido toma el último bloque de cada producto, sea del tipo que sea."""
+    _con_secreto(monkeypatch)
+    monkeypatch.setattr(main, "TRANSPORTE_A_CERTIFICACION_SECRETO", "secreto-de-transporte")
+    con_siembra, solo_cosecha = str(uuid.uuid4()), str(uuid.uuid4())
+    for producto_id, cuerpo in ((con_siembra, _cuerpo()), (solo_cosecha, _cuerpo_sin_siembra())):
+        client.post(_url(producto_id), json=cuerpo, headers={"X-Servicio-Secreto": SECRETO})
+
+    pedido_id = str(uuid.uuid4())
+    resp = client.post(f"/certificacion/pedido/{pedido_id}/certificado", json={"productos_ids": [con_siembra, solo_cosecha]},
+                       headers={"X-Servicio-Secreto": "secreto-de-transporte"})
+
+    assert resp.status_code == 200, resp.text
+    detalle = client.get(f"/certificacion/pedido/{pedido_id}/certificado").json()["detalle"]
+    assert detalle == [{"producto_id": p, "hash": _bloques(p)[0].hash_actual} for p in (con_siembra, solo_cosecha)]
 
 
 def test_la_migracion_de_foto_url_es_idempotente():
