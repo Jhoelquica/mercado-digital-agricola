@@ -5,7 +5,7 @@ import type { Productor, RegistroProduccion } from '../../api/productores';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearFechaServidor, formatearHectareas, formatearMoneda } from '../../lib/formato';
 import { hayCoordenadas } from '../../lib/productos';
-import { calcularResumenEconomico } from '../productor/comun';
+import { calcularResumenEconomico, contarSiembras, sinGastosAnotados } from '../productor/comun';
 
 const MapaSoloLectura = lazy(() => import('../../components/Mapa').then((m) => ({ default: m.MapaSoloLectura })));
 
@@ -54,13 +54,16 @@ function TarjetaRegistro({ r, chacras }: { r: RegistroProduccion; chacras: Chacr
     <div className="card-panel produccion-card">
       <div className="produccion-card-header">
         <h4>{r.cultivo}</h4>
-        <span className="produccion-card-chips"><span className={`pill pill-estado ${estado.clase}`}><i className={`ti ti-${estado.icono}`} /> {estado.etiqueta}</span></span>
+        <span className="produccion-card-chips">
+          {r.solo_cosecha && <span className="pill pill-tipo-produccion"><i className="ti ti-basket" aria-hidden="true" /> Solo cosecha</span>}
+          <span className={`pill pill-estado ${estado.clase}`}><i className={`ti ti-${estado.icono}`} /> {estado.etiqueta}</span>
+        </span>
       </div>
       <div className="perfil-datos-grid">
         {dato('Chacra', chacra ? (chacra.nombre || chacra.codigo) : (r.ubicacion_cosecha || '—'))}
-        {dato('Siembra', fechaCorta(r.fecha_siembra))}
+        {!r.solo_cosecha && dato('Siembra', fechaCorta(r.fecha_siembra))}
         {dato(r.fecha_cosecha_real ? 'Cosecha' : 'Cosecha estimada', fechaCorta(r.fecha_cosecha_real || r.fecha_cosecha_estimada))}
-        {dato('Costo total', formatearMoneda(r.costo_total))}
+        {dato('Costo total', sinGastosAnotados(r) ? 'Sin gastos anotados' : formatearMoneda(r.costo_total))}
         {r.cantidad_cosechada != null && dato('Cosechado', `${Number(r.cantidad_cosechada).toFixed(2)} ${r.unidad_medida}`)}
       </div>
     </div>
@@ -76,7 +79,7 @@ function TarjetaChacra({ c, registros }: { c: Chacra; registros: RegistroProducc
         <span className="chacra-codigo-badge">{c.codigo}</span>
         <span className="chacra-card-banner-chips">
           {c.area_m2 != null && <span className="chacra-area-chip" title="Área del contorno dibujado"><i className="ti ti-ruler-measure" aria-hidden="true" /> {formatearHectareas(c.area_m2)} ha</span>}
-          <span className="chacra-siembras">{propias.length} siembra{propias.length === 1 ? '' : 's'}</span>
+          <span className="chacra-siembras">{contarSiembras(propias)}</span>
         </span>
       </div>
       <div className="chacra-card-body">

@@ -6,13 +6,13 @@ import { productores, type CatalogoPlantillas, type DetalleGastos, type Registro
 import { manejarError, toast } from '../../components/Toast';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
-import { textoDeGeocerca } from '../../lib/geocerca';
+import { dondeSeRegistro, textoDeGeocerca } from '../../lib/geocerca';
 import { baseDeReferencia, manoDeObra, SIN_REFERENCIA_SUFICIENTE } from '../../lib/reglas';
-import { abrirAsistenteCosecha, abrirAsistenteSiembra, puedeHablar } from './asistente/abrir';
+import { abrirAsistenteCosecha, abrirAsistenteSiembra, abrirAsistenteYaCoseche, puedeHablar } from './asistente/abrir';
 import { textoTotalJornales } from './asistente/piezas';
 import {
   badgeDeEstado, ESTADOS_POR_COMPLETAR, etapasDePlantilla, fechaIso, formatearDistancia, formatearFechaCorta, nombreRubro, palabrasDe,
-  RADIO_CHACRA_KM, textoPeonesDias, useChacras, usePlantillas, useRegistros,
+  RADIO_CHACRA_KM, sinGastosAnotados, textoPeonesDias, useChacras, usePlantillas, useRegistros,
 } from './comun';
 
 const recargarSiembras = (queryClient: ReturnType<typeof useQueryClient>) => queryClient.invalidateQueries({ queryKey: ['productor', 'registros'] });
@@ -42,12 +42,19 @@ function EvidenciaRegistro({ r }: { r: RegistroProduccion }) {
         <span><strong>{momento}:</strong> {d.texto}{d.advertencia ? ' — quedó como advertencia' : ''}</span></li>
     );
   };
+  const alRegistrar = dondeSeRegistro({ resultado: r.cosecha_resultado_geocerca, distanciaKm: r.cosecha_distancia_km, precisionM: r.cosecha_precision_m }, 'tu chacra');
   return (
     <div className="evidencia-resumen">
       {foto && <a className="evidencia-resumen-foto" href={foto} target="_blank" rel="noopener"><img src={foto} alt={`Foto de la cosecha de ${r.cultivo}`} loading="lazy" /></a>}
       <ul className="evidencia-resumen-lista">
-        {linea('Siembra', r.siembra_distancia_km, r.siembra_resultado_geocerca, r.siembra_distancia_borde_m, r.siembra_precision_m)}
-        {linea('Cosecha', r.cosecha_distancia_km, r.cosecha_resultado_geocerca, r.cosecha_distancia_borde_m, r.cosecha_precision_m)}
+        {r.solo_cosecha
+          ? <li><i className={`ti ti-${alRegistrar.icono}`} aria-hidden="true" /><span><strong>Al registrarla:</strong> {alRegistrar.texto}</span></li>
+          : (
+            <>
+              {linea('Siembra', r.siembra_distancia_km, r.siembra_resultado_geocerca, r.siembra_distancia_borde_m, r.siembra_precision_m)}
+              {linea('Cosecha', r.cosecha_distancia_km, r.cosecha_resultado_geocerca, r.cosecha_distancia_borde_m, r.cosecha_precision_m)}
+            </>
+          )}
       </ul>
     </div>
   );
@@ -224,7 +231,7 @@ function FormCorregir({ r, alCancelar, alGuardar }: { r: RegistroProduccion; alC
   const queryClient = useQueryClient();
   const fecha = (valor: string | null) => (valor ? String(valor).slice(0, 10) : '');
   const [v, setV] = useState({
-    cultivo: r.cultivo, numero_parcelas: String(r.numero_parcelas), fecha_siembra: fecha(r.fecha_siembra), fecha_cosecha_estimada: fecha(r.fecha_cosecha_estimada),
+    cultivo: r.cultivo, numero_parcelas: String(r.numero_parcelas ?? 1), fecha_siembra: fecha(r.fecha_siembra), fecha_cosecha_estimada: fecha(r.fecha_cosecha_estimada),
     costo_semillas: String(Number(r.costo_semillas) || 0), costo_insumos: String(Number(r.costo_insumos) || 0),
   });
   const [mensaje, setMensaje] = useState('');
@@ -344,8 +351,10 @@ function TarjetaRegistro({ r, indice, catalogo }: { r: RegistroProduccion; indic
           {dato(palabras.listo, `${Number(r.cantidad_cosechada).toFixed(2)} ${r.unidad_medida}`)}
           {dato('Precio de referencia', `${formatearMoneda(r.precio_referencia_kg)}/kg`)}
           {dato('Ingreso estimado', formatearMoneda(r.ingreso_estimado))}
-          <div className="perfil-dato"><span className="perfil-dato-label">Ganancia</span><span className={`perfil-dato-valor ${Number(r.ganancia_estimada) >= 0 ? 'ganancia-positiva' : 'ganancia-negativa'}`}>{formatearMoneda(r.ganancia_estimada)} ({r.margen_porcentaje}%)</span></div>
+          {r.ganancia_estimada == null ? dato('Ganancia', 'Sin calcular')
+            : <div className="perfil-dato"><span className="perfil-dato-label">Ganancia</span><span className={`perfil-dato-valor ${Number(r.ganancia_estimada) >= 0 ? 'ganancia-positiva' : 'ganancia-negativa'}`}>{formatearMoneda(r.ganancia_estimada)} ({r.margen_porcentaje}%)</span></div>}
         </div>
+        {r.ganancia_estimada == null && r.motivo_sin_calculo && <p className="produccion-sin-calculo"><i className="ti ti-info-circle" aria-hidden="true" /> {r.motivo_sin_calculo}.</p>}
         {baseDeReferencia(r.referencia_productos, r.referencia_productores) && (
           <p className="produccion-base-referencia"><i className="ti ti-info-circle" aria-hidden="true" /> Precio de referencia {baseDeReferencia(r.referencia_productos, r.referencia_productores)} de la tienda (últimos 90 días).</p>
         )}
@@ -380,17 +389,22 @@ function TarjetaRegistro({ r, indice, catalogo }: { r: RegistroProduccion; indic
         <h4>{r.cultivo}</h4>
         <span className="produccion-card-chips">
           {r.tipo_produccion && r.tipo_produccion !== 'temporada' && <span className="pill pill-tipo-produccion">{palabras.nombre}{r.alimento ? ` · ${r.alimento}` : ''}</span>}
+          {r.solo_cosecha && <span className="pill pill-tipo-produccion"><i className="ti ti-basket" aria-hidden="true" /> Solo cosecha</span>}
           <span className={`pill pill-estado ${badge.clase}`}><i className={`ti ti-${badge.icono}`} /> {etiquetaEstado}</span>
         </span>
       </div>
       <div className="perfil-datos-grid">
-        {palabras.cantidad && dato(palabras.cantidad, r.numero_parcelas)}
+        {!r.solo_cosecha && palabras.cantidad && dato(palabras.cantidad, r.numero_parcelas ?? '—')}
         {dato('Ubicación', r.ubicacion_cosecha || '—')}
-        {dato(palabras.inicio, formatearFechaCorta(r.fecha_siembra))}
-        {dato(palabras.fin, formatearFechaCorta(r.fecha_cosecha_estimada))}
-        {dato('Costo total', formatearMoneda(r.costo_total))}
+        {r.solo_cosecha ? dato(`${palabras.listo} el`, formatearFechaCorta(String(r.fecha_cosecha_real || '').slice(0, 10))) : (
+          <>
+            {dato(palabras.inicio, formatearFechaCorta(r.fecha_siembra))}
+            {dato(palabras.fin, formatearFechaCorta(r.fecha_cosecha_estimada))}
+          </>
+        )}
+        {dato('Costo total', sinGastosAnotados(r) ? 'Sin gastos anotados' : formatearMoneda(r.costo_total))}
       </div>
-      {r.gastos_por_etapa && <GastosPorEtapa r={r} editable={r.estado === 'planificado'} catalogo={catalogo} />}
+      {r.gastos_por_etapa && !sinGastosAnotados(r) && <GastosPorEtapa r={r} editable={r.estado === 'planificado'} catalogo={catalogo} />}
       {bloqueEstado}
     </div>
   );
@@ -410,6 +424,13 @@ export function TarjetaAbrirSiembra({ hayChacras }: { hayChacras: boolean }) {
             <Link className="btn btn-primary btn-abrir-asistente-siembra-chacra" id="btn-ir-a-chacras" to="/productor/chacras"><i className="ti ti-map-pin" aria-hidden="true" /> Registrar mi chacra</Link>
           </>
         )}
+      {hayChacras && (
+        <div className="siembra-cta-otra">
+          <h5>¿Ya cosechaste y no registraste la siembra?</h5>
+          <p>Registra solo la cosecha: qué fue, cuánto, qué día y una foto. De la siembra no te preguntamos nada.</p>
+          <button type="button" className="btn btn-outline btn-abrir-ya-coseche" onClick={abrirAsistenteYaCoseche}><i className="ti ti-basket" aria-hidden="true" /> Ya coseché</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -429,7 +450,7 @@ export default function SiembrasPage() {
             {registros.isLoading && <div className="skeleton-row-card"><div className="skeleton skeleton-line w-40" /><div className="skeleton skeleton-line tall w-70" /></div>}
             {!registros.isLoading && (lista.length
               ? lista.map((r, i) => <TarjetaRegistro key={r.id} r={r} indice={i} catalogo={catalogo} />)
-              : <p className="muted" style={{ textAlign: 'center', padding: '16px 0' }}>Aún no registraste ninguna siembra.</p>)}
+              : <p className="muted" style={{ textAlign: 'center', padding: '16px 0' }}>Aún no registraste ninguna siembra ni cosecha.</p>)}
           </div>
         </div>
       </div>

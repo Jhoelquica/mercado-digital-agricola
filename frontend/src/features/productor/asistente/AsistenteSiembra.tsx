@@ -1,47 +1,26 @@
 // ---- Registrar siembra o producción (de abrirAsistenteSiembra y pasosAsistenteSiembra de app.js) ----
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { chacras as apiChacras } from '../../../api/chacras';
 import { productores, type CatalogoPlantillas, type Plantilla, type SugerenciaCosecha } from '../../../api/productores';
-import { productos } from '../../../api/productos';
 import { toast } from '../../../components/Toast';
-import { formatearMoneda } from '../../../lib/formato';
-import { atajosDeCosecha, baseDeReferencia, opcionesPermitidas, SIN_REFERENCIA_SUFICIENTE, unidadDeCosecha } from '../../../lib/reglas';
-import { alimentoPorNombre, fechaIso, fechaLegible, palabrasDe, sumarDias } from '../comun';
-import { Asistente, CampoFecha, CampoNumero, CampoOpciones, CampoTexto, type AtajoFecha, type ConfigAsistente, type Paso, type PropsPaso } from './Asistente';
-import { CamposGastos, gastosParaEnviar, pasoUbicacion, recogerGastos, resumenGastos, validarGastos, type ConUbicacion, type GastoAsistente, type Lugar } from './piezas';
+import { atajosDeCosecha } from '../../../lib/reglas';
+import { fechaIso, fechaLegible, palabrasDe, sumarDias } from '../comun';
+import { Asistente, CampoFecha, CampoNumero, type AtajoFecha, type ConfigAsistente, type Paso, type PropsPaso } from './Asistente';
+import { lugaresDelAgricultor, pasoChacra, pasoCultivo, pasoUnidad, useChacraElegida, type ConCultivo } from './pasosComunes';
+import { CamposGastos, gastosParaEnviar, pasoUbicacion, recogerGastos, resumenGastos, validarGastos, type GastoAsistente, type Lugar } from './piezas';
 import { Voz } from './voz';
-
-// La parcela que el agricultor marcó en su perfil, ofrecida como chacra si todavía no registró ninguna (H2 de la
-// validación con usuarios: no volver a marcarla). Se crea de verdad recién al registrar la siembra.
-export const ID_CHACRA_DEL_PERFIL = 'chacra-del-perfil';
-
-const CULTIVOS_FRECUENTES = ['Papa', 'Maíz', 'Quinua', 'Habas', 'Arveja', 'Trigo', 'Cebada', 'Oca', 'Olluco', 'Kiwicha'];
-const OPCIONES_UNIDAD_SIEMBRA = [
-  { valor: 'kg', titulo: 'Por kilos', detalle: 'Lo vas a pesar en kilos (lo más común)', icono: 'scale' },
-  { valor: 'unidad', titulo: 'Por unidades', detalle: 'Se cuenta uno por uno, por ejemplo choclos o zapallos', icono: 'box' },
-  { valor: 'litro', titulo: 'Por litros', detalle: 'Por ejemplo leche o miel', icono: 'droplet' },
-];
 
 type Sugerencia = { clave: string; datos?: SugerenciaCosecha; error?: string };
 
-interface EstadoSiembra extends ConUbicacion {
-  cultivo: string;
-  tipo?: string;
-  unidadesCosecha?: string[] | null;
-  unidad?: string;
-  unidadTocada?: boolean;
+interface EstadoSiembra extends ConCultivo {
   parcelas: string;
   fechaSiembra: string;
   fechaCosecha: string;
   sugerenciaCosecha?: Sugerencia | null;
-  equivalencia: string;
   plantilla?: (Plantilla & { nombrePedido: string }) | null;
   gastosInicioValores: Record<string, string>;
   gastosInicio?: GastoAsistente[];
 }
-
-const nombreChacra = (chacra: Lugar | null) => (chacra ? `${chacra.codigo}${chacra.nombre ? ` — ${chacra.nombre}` : ''}` : '—');
 
 // ---- Sugerencia de la fecha de cosecha (observación de la presentación del 2026-10-01) ----
 // Productores la calcula con IA (Gemini) para el cultivo y la zona de la chacra, o con una tabla de ciclos típicos si la
@@ -122,51 +101,6 @@ function TarjetaSugerencia({ sugerencia, elegida, alUsar }: { sugerencia: Sugere
   );
 }
 
-// ---- paso "cultivo": la plantilla que reconoce y el precio de referencia de la tienda
-function PasoCultivo({ estado, cambiar }: PropsPaso<EstadoSiembra>) {
-  const [plantilla, setPlantilla] = useState<Plantilla | null>(null);
-  const [precio, setPrecio] = useState('');
-  const nombre = estado.cultivo.trim();
-
-  useEffect(() => {
-    if (nombre.length < 2) { setPlantilla(null); return undefined; }
-    let vigente = true;
-    const espera = setTimeout(() => {
-      productores.plantillaPara(nombre).then((p) => { if (vigente) setPlantilla(p); }).catch(() => { if (vigente) setPlantilla(null); });
-    }, 350);
-    return () => { vigente = false; clearTimeout(espera); };
-  }, [nombre]);
-
-  useEffect(() => {
-    if (nombre.length < 3) { setPrecio(''); return undefined; }
-    let vigente = true;
-    const espera = setTimeout(() => {
-      productos.precioReferencia(nombre)
-        .then((d) => {
-          if (!vigente) return;
-          setPrecio(d.precio_promedio != null
-            ? `En la tienda, "${nombre}" se vende a ${formatearMoneda(d.precio_promedio)} el kilo (${['promedio', baseDeReferencia(d.productos_usados, d.productores_usados)].filter(Boolean).join(', ')}).`
-            : `${SIN_REFERENCIA_SUFICIENTE} para "${nombre}".`);
-        })
-        .catch(() => { if (vigente) setPrecio(''); });
-    }, 500);
-    return () => { vigente = false; clearTimeout(espera); };
-  }, [nombre]);
-
-  const etapas = plantilla?.etapas.map((e) => e.nombre).join(' → ');
-  return (
-    <>
-      <CampoTexto id="asistente-cultivo" etiqueta="Nombre del cultivo o producto" valor={estado.cultivo} ejemplo="Ej. Papa amarilla" sugerencias={CULTIVOS_FRECUENTES} alCambiar={(cultivo) => cambiar({ cultivo })} />
-      <p className="asistente-plantilla" id="asistente-plantilla" aria-live="polite">
-        {plantilla && (plantilla.reconocido
-          ? <><i className="ti ti-circle-check" aria-hidden="true" /><span><strong>{plantilla.nombre}</strong> · {plantilla.etiquetas.nombre.toLowerCase()}. Etapas: {etapas}.</span></>
-          : <><i className="ti ti-info-circle" aria-hidden="true" /><span>No lo tenemos en la lista: usaremos las etapas de un cultivo común ({etapas}).</span></>)}
-      </p>
-      <p className="asistente-nota" id="asistente-precio-referencia" aria-live="polite">{precio}</p>
-    </>
-  );
-}
-
 // ---- paso "fecha de cosecha": con la sugerencia (solo los cultivos de temporada)
 function PasoFechaCosecha({ estado, cambiar }: PropsPaso<EstadoSiembra>) {
   const montado = useRef(true);
@@ -213,23 +147,6 @@ function PasoFechaCosecha({ estado, cambiar }: PropsPaso<EstadoSiembra>) {
   );
 }
 
-// ---- paso "unidad": cómo se mide la cosecha (y cuánto pesa una unidad o un litro)
-function PasoUnidad({ estado, cambiar }: PropsPaso<EstadoSiembra>) {
-  const unidad = estado.unidad || 'kg';
-  const caja = useRef<HTMLDivElement>(null);
-  return (
-    <>
-      <CampoOpciones nombre="asistente-unidad" valor={unidad} opciones={opcionesPermitidas(OPCIONES_UNIDAD_SIEMBRA, estado.unidadesCosecha)} alCambiar={(valor) => {
-        cambiar({ unidad: valor, unidadTocada: true });
-        if (valor !== 'kg') setTimeout(() => caja.current?.querySelector('input')?.focus());
-      }} />
-      <div ref={caja} className={`asistente-equivalencia ${unidad === 'kg' ? 'hidden' : ''}`}>
-        <CampoNumero id="asistente-equivalencia" etiqueta="¿Cuántos kilos pesa una unidad (o un litro)?" valor={estado.equivalencia} minimo={0} maximo={5000} paso={0.5} unidad="kg" alCambiar={(equivalencia) => cambiar({ equivalencia })} />
-      </div>
-    </>
-  );
-}
-
 // ---- paso "gastos": los de las etapas del inicio, según la plantilla del cultivo
 const etapasDelInicio = (e: EstadoSiembra) => (e.plantilla?.etapas || []).filter((x) => x.momento === 'inicio');
 
@@ -259,40 +176,18 @@ function PasoGastos({ estado, cambiar, catalogo }: PropsPaso<EstadoSiembra> & { 
 function pasosAsistenteSiembra(lugares: Lugar[], chacraPorId: (id: string | null) => Lugar | null, catalogo: CatalogoPlantillas | null): Paso<EstadoSiembra>[] {
   const hoy = new Date();
   return [
-    {
-      id: 'chacra',
+    pasoChacra<EstadoSiembra>(lugares, chacraPorId, {
       pregunta: '¿En qué chacra o granja es?',
       ayuda: 'Toca el lugar donde está esta siembra o tu producción (tu chacra, tu granja o tu taller). Si no aparece, primero regístralo en "Mis chacras".',
-      voz: () => `¿En qué chacra o granja es? Tus lugares son: ${lugares.map((c) => nombreChacra(c).replace(' — ', ', ')).join('; ')}. Toca uno.`,
-      Contenido: ({ estado, cambiar }) => (
-        <CampoOpciones nombre="asistente-chacra" valor={estado.chacraId} alCambiar={(chacraId) => cambiar({ chacraId })} opciones={lugares.map((c) => ({
-          valor: c.id, titulo: c.id === ID_CHACRA_DEL_PERFIL ? 'Usar mi chacra registrada' : c.codigo,
-          detalle: c.id === ID_CHACRA_DEL_PERFIL ? 'La parcela que marcaste en tu perfil' : (c.nombre || 'Sin nombre'), icono: 'map-pin',
-        }))} />
-      ),
-      validar: (e) => (e.chacraId ? null : 'Toca una de tus chacras para seguir.'),
-      resumen: (e) => ({ etiqueta: 'Lugar', valor: nombreChacra(chacraPorId(e.chacraId)), icono: 'map-2' }),
-    },
+    }),
     pasoUbicacion<EstadoSiembra>('registrar la siembra', 'siembra', chacraPorId),
-    {
-      id: 'cultivo',
+    pasoCultivo<EstadoSiembra>(catalogo, {
       pregunta: '¿Qué sembraste o qué produces?',
       ayuda: 'Escribe o di el nombre, por ejemplo "papa amarilla", "quinua", "huevos de gallina" o "queso fresco". '
         + 'También puedes tocar uno de la lista.',
-      Contenido: PasoCultivo,
-      recoger: (e) => {
-        const cultivo = e.cultivo.trim();
-        const alimento = alimentoPorNombre(catalogo, cultivo);
-        // H1 (validación con usuarios): cada alimento se mide solo en sus unidades (la papa en kilos, los huevos por unidad).
-        const unidadesCosecha = alimento?.unidades_cosecha || null;
-        return {
-          cultivo, tipo: alimento?.tipo || 'temporada', unidadesCosecha,
-          unidad: unidadDeCosecha(e.unidadTocada ? e.unidad : null, alimento?.unidad || 'kg', unidadesCosecha),
-        };
-      },
-      validar: (e) => (e.cultivo.length >= 2 ? null : 'Escribe o di qué sembraste o qué produces.'),
-      resumen: (e) => ({ etiqueta: ['temporada', 'frutal'].includes(e.tipo || 'temporada') ? 'Cultivo' : 'Producto', valor: e.cultivo, icono: 'plant' }),
-    },
+      falta: 'Escribe o di qué sembraste o qué produces.',
+      conEtapas: true,
+    }),
     {
       id: 'parcelas',
       omitir: (e) => e.tipo === 'elaboracion',
@@ -355,27 +250,7 @@ function pasosAsistenteSiembra(lugares: Lugar[], chacraPorId: (id: string | null
       },
       resumen: (e) => ({ etiqueta: palabrasDe(e.tipo).resumenFin, valor: fechaLegible(e.fechaCosecha), icono: 'calendar-event' }),
     },
-    {
-      id: 'unidad',
-      // Si el alimento solo se mide en kilos (papa, quinua...), no se pregunta: ya se sabe.
-      omitir: (e) => (e.unidadesCosecha || []).length === 1 && e.unidadesCosecha?.[0] === 'kg',
-      pregunta: (e) => palabrasDe(e.tipo).medir,
-      ayuda: 'Casi siempre es por kilos. Si la cuentas por unidades o por litros, dinos cuánto pesa cada una.',
-      voz: (e) => `¿Cómo vas a medir tu cosecha? Puedes elegir: ${opcionesPermitidas(OPCIONES_UNIDAD_SIEMBRA, e.unidadesCosecha).map((o) => o.titulo.toLowerCase()).join(', ')}.`,
-      Contenido: PasoUnidad,
-      recoger: (e) => ({ unidad: e.unidad || 'kg', unidadTocada: true }),
-      validar: (e) => {
-        if ((e.unidad || 'kg') === 'kg') return null;
-        const eq = Number(e.equivalencia);
-        return e.equivalencia !== '' && eq > 0 && eq <= 5000 ? null : 'Escribe cuántos kilos pesa una unidad (o un litro).';
-      },
-      resumen: (e) => ({
-        etiqueta: 'Se mide',
-        valor: (e.unidad || 'kg') === 'kg' ? 'Por kilos'
-          : `${e.unidad === 'litro' ? 'Por litros' : 'Por unidades'} (1 = ${String(Number(e.equivalencia)).replace('.', ',')} kg)`,
-        icono: 'scale',
-      }),
-    },
+    pasoUnidad<EstadoSiembra>((e) => palabrasDe(e.tipo).medir),
     {
       id: 'gastos',
       pregunta: '¿Cuánto gastaste para empezar?',
@@ -394,36 +269,26 @@ function pasosAsistenteSiembra(lugares: Lugar[], chacraPorId: (id: string | null
 
 export function AsistenteSiembra({ chacras, chacraDelPerfil, catalogo, alCerrar }: { chacras: Lugar[]; chacraDelPerfil: Lugar | null; catalogo: CatalogoPlantillas | null; alCerrar: () => void }) {
   const queryClient = useQueryClient();
-  const lugares = chacraDelPerfil ? [chacraDelPerfil] : chacras;
-  const chacraPorId = (id: string | null) => (id === ID_CHACRA_DEL_PERFIL ? chacraDelPerfil : chacras.find((c) => String(c.id) === String(id)) || null);
-  // Si la chacra del perfil ya se creó y falló la siembra, el reintento usa esa chacra (no crea otra).
-  const chacraCreada = useRef<string | null>(null);
+  const chacraElegida = useChacraElegida(chacraDelPerfil);
+  const { lugares, chacraPorId, chacraInicial } = lugaresDelAgricultor(chacras, chacraDelPerfil);
   const [config] = useState<ConfigAsistente<EstadoSiembra>>(() => ({
     titulo: 'Registrar siembra o producción',
     icono: 'seedling',
     textoFinal: 'Registrar',
     estadoInicial: {
-      chacraId: chacraDelPerfil ? ID_CHACRA_DEL_PERFIL : (chacras.length === 1 ? chacras[0]!.id : null),
+      chacraId: chacraInicial,
       cultivo: '', parcelas: '1', fechaSiembra: '', fechaCosecha: '', equivalencia: '', gastosInicioValores: {},
     },
     pasos: pasosAsistenteSiembra(lugares, chacraPorId, catalogo),
     alCerrar,
     enviar: async (estado, ui) => {
       ui.progreso('Registrando tu siembra…');
-      let chacraId = estado.chacraId === ID_CHACRA_DEL_PERFIL && chacraCreada.current ? chacraCreada.current : estado.chacraId as string;
-      if (chacraId === ID_CHACRA_DEL_PERFIL && chacraDelPerfil) {
-        try {
-          const nueva = await apiChacras.crear({
-            codigo: 'CH-01', nombre: 'Mi chacra',
-            ubicacion_latitud: chacraDelPerfil.ubicacion_latitud, ubicacion_longitud: chacraDelPerfil.ubicacion_longitud,
-          });
-          chacraId = nueva.id;
-          chacraCreada.current = nueva.id;
-          void queryClient.invalidateQueries({ queryKey: ['productor', 'chacras'] });
-        } catch (err) {
-          ui.error((err as Error).message || 'No se pudo guardar tu chacra. Intenta de nuevo.');
-          return false;
-        }
+      let chacraId: string;
+      try {
+        chacraId = await chacraElegida(estado.chacraId);
+      } catch (err) {
+        ui.error((err as Error).message || 'No se pudo guardar tu chacra. Intenta de nuevo.');
+        return false;
       }
       const unidad = estado.unidad || 'kg';
       try {

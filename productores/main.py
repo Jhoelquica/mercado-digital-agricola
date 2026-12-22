@@ -241,6 +241,8 @@ class OrigenPublico(BaseModel):
     area_m2: float | None = None
     tiene_contorno: bool
     fecha_cosecha: date | None = None
+    # Para decirlo con sus palabras: unos huevos se recogen y un queso se elabora. None en un registro de antes.
+    tipo_produccion: str | None = None
 
 # ============ Gestión Económica (Módulo 1) ============
 
@@ -1727,6 +1729,7 @@ def origen_publico(registro_id: uuid.UUID, db: Session = Depends(get_db)):
         chacra_codigo=chacra.codigo, chacra_nombre=chacra.nombre,
         area_m2=chacra.area_m2 if tiene_contorno else None, tiene_contorno=tiene_contorno,
         fecha_cosecha=registro.fecha_cosecha_real.date() if registro.fecha_cosecha_real else None,
+        tipo_produccion=registro.tipo_produccion,
     )
 
 

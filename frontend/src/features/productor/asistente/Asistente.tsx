@@ -1,8 +1,9 @@
 // ============ ASISTENTE PASO A PASO CON VOZ (de js/asistente.js) ============
-// Para los formularios del agricultor (registrar la siembra, completar la cosecha), pensados para personas mayores de
+// Para los formularios del agricultor (la siembra, la cosecha y «Ya coseché»), pensados para personas mayores de
 // 65 años (presentación del 2026-10-01): una pregunta por pantalla, letra y botones grandes, y voz en las dos
 // direcciones: la app lee la pregunta en voz alta y el agricultor puede responder hablando. Nada depende de la voz: todo
-// se puede hacer tocando. Este archivo es genérico: los pasos de cada asistente están en AsistenteSiembra/AsistenteCosecha.
+// se puede hacer tocando. Este archivo es genérico: los pasos de cada asistente están en AsistenteSiembra, AsistenteCosecha
+// y AsistenteYaCoseche.
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Texto, useIdioma } from '../../../idioma/IdiomaContext';
 import { atraparFoco } from '../../../lib/foco';
@@ -30,7 +31,10 @@ export interface Paso<E> {
   // Lo que se deduce de lo respondido al dejar el paso (con "Siguiente" o "Atrás").
   recoger?: (e: E) => Partial<E>;
   validar?: (e: E) => string | null;
-  resumen?: (e: E) => ResumenPaso;
+  // true = lo que sigue es en otro asistente (que este paso ya abrió): este se queda quieto.
+  desviar?: (e: E) => boolean;
+  // null = esa respuesta no necesita su línea en "Revisa y confirma".
+  resumen?: (e: E) => ResumenPaso | null;
 }
 
 export interface UiEnvio { progreso: (texto: string) => void; error: (mensaje: string) => void }
@@ -39,6 +43,8 @@ export interface ConfigAsistente<E> {
   titulo: string;
   icono: string;
   textoFinal: string;
+  // Lo que hay que saber antes de confirmar (por ejemplo, que después no se puede corregir).
+  notaFinal?: string;
   estadoInicial: E;
   pasos: Paso<E>[];
   enviar: (estado: E, ui: UiEnvio) => Promise<boolean>;
@@ -233,11 +239,8 @@ export function Asistente<E extends object>({ config }: { config: ConfigAsistent
   function textoParaLeer(e: E): string {
     const lista = config.pasos.filter((p) => !p.omitir?.(e));
     if (indice >= lista.length) {
-      const lineas = lista.filter((p) => p.resumen).map((p) => {
-        const r = p.resumen!(e);
-        return `${r.etiqueta}: ${r.textoVoz || r.valor}.`;
-      });
-      return `Revisa y confirma. ${lineas.join(' ')} Si todo está bien, toca ${config.textoFinal}.`;
+      const lineas = lista.map((p) => p.resumen?.(e)).filter((r) => r != null).map((r) => `${r.etiqueta}: ${r.textoVoz || r.valor}.`);
+      return `Revisa y confirma. ${lineas.join(' ')} ${config.notaFinal ? `${config.notaFinal} ` : ''}Si todo está bien, toca ${config.textoFinal}.`;
     }
     const p = lista[indice]!;
     return p.voz ? p.voz(e) : `${textoDelPaso(p.pregunta, e)}. ${textoDelPaso(p.ayuda, e) || ''}`;
@@ -286,7 +289,7 @@ export function Asistente<E extends object>({ config }: { config: ConfigAsistent
     const recogido = recoger();
     const mensaje = paso?.validar?.(recogido) || '';
     mostrarError(mensaje);
-    if (mensaje) return;
+    if (mensaje || paso?.desviar?.(recogido)) return;
     if (!esUltimo) {
       const lista = config.pasos.filter((p) => !p.omitir?.(recogido));
       setVolverAlResumen(false);
@@ -363,7 +366,7 @@ export function Asistente<E extends object>({ config }: { config: ConfigAsistent
               <div className="asistente-contenido">
                 {Contenido
                   ? <Contenido key={paso.id} estado={estado} cambiar={cambiar} />
-                  : <Revisar pasos={visibles} estado={estado} cambiarTexto={t('asistente.cambiar', 'Cambiar')} alCambiar={(i) => { setVolverAlResumen(true); irA(i); }} />}
+                  : <Revisar pasos={visibles} estado={estado} nota={config.notaFinal} cambiarTexto={t('asistente.cambiar', 'Cambiar')} alCambiar={(i) => { setVolverAlResumen(true); irA(i); }} />}
               </div>
               <p ref={cajaError} className={`asistente-error ${error ? '' : 'hidden'}`} role="alert">{error && <><i className="ti ti-alert-circle" aria-hidden="true" /><span>{error}</span></>}</p>
               <p className="asistente-estado sr-only" role="status" aria-live="polite">{aviso}</p>
@@ -392,20 +395,23 @@ export function Asistente<E extends object>({ config }: { config: ConfigAsistent
   );
 }
 
-function Revisar<E>({ pasos, estado, cambiarTexto, alCambiar }: { pasos: Paso<E>[]; estado: E; cambiarTexto: string; alCambiar: (i: number) => void }) {
+function Revisar<E>({ pasos, estado, nota, cambiarTexto, alCambiar }: { pasos: Paso<E>[]; estado: E; nota?: string; cambiarTexto: string; alCambiar: (i: number) => void }) {
   return (
-    <ul className="asistente-resumen">
-      {pasos.map((p, i) => {
-        if (!p.resumen) return null;
-        const r = p.resumen(estado);
-        return (
-          <li key={p.id} className={r.advertencia ? 'es-advertencia' : ''}>
-            <span className="asistente-resumen-icono"><i className={`ti ti-${r.icono || 'point'}`} aria-hidden="true" /></span>
-            <span className="asistente-resumen-texto"><small>{r.etiqueta}</small><strong>{r.valor}</strong></span>
-            <button type="button" className="asistente-cambiar" aria-label={`Cambiar ${r.etiqueta}`} onClick={() => alCambiar(i)}>{cambiarTexto}</button>
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      <ul className="asistente-resumen">
+        {pasos.map((p, i) => {
+          const r = p.resumen?.(estado);
+          if (!r) return null;
+          return (
+            <li key={p.id} className={r.advertencia ? 'es-advertencia' : ''}>
+              <span className="asistente-resumen-icono"><i className={`ti ti-${r.icono || 'point'}`} aria-hidden="true" /></span>
+              <span className="asistente-resumen-texto"><small>{r.etiqueta}</small><strong>{r.valor}</strong></span>
+              <button type="button" className="asistente-cambiar" aria-label={`Cambiar ${r.etiqueta}`} onClick={() => alCambiar(i)}>{cambiarTexto}</button>
+            </li>
+          );
+        })}
+      </ul>
+      {nota && <p className="asistente-nota-final"><i className="ti ti-info-circle" aria-hidden="true" /><span>{nota}</span></p>}
+    </>
   );
 }

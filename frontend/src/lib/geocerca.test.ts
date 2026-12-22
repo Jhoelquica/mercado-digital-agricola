@@ -2,7 +2,7 @@
 // agricultor, y la lectura de la frase sellada para la página del QR.   npm test
 import type { Polygon } from 'geojson';
 import { expect, test } from 'vitest';
-import { distanciaAlBordeM, etiquetaDeGeocercaDelAlmacen, evaluarGeocerca, leerFraseDeGeocerca, textoDeGeocerca, textoPublicoDeGeocerca } from './geocerca';
+import { distanciaAlBordeM, dondeSeRegistro, etiquetaDeGeocercaDelAlmacen, evaluarGeocerca, leerFraseDeGeocerca, textoDeGeocerca, textoPublicoDeGeocerca } from './geocerca';
 
 const LAT = -13.16;
 const LNG = -74.22;
@@ -89,4 +89,27 @@ test('Geocerca: lo que lee el agricultor y la etiqueta del almacén', () => {
   expect(etiquetaDeGeocercaDelAlmacen({ resultado: 'radio', distancia_km: 0.03 }, 1.5)?.texto).toBe('Chacra sin contorno: cosecha registrada a 30 m de su punto');
   expect(etiquetaDeGeocercaDelAlmacen({ resultado: null, distancia_km: 3.1 }, 1.5)).toMatchObject({ resultado: 'radio', advertencia: true });
   expect(etiquetaDeGeocercaDelAlmacen({ resultado: null, distancia_km: null }, 1.5)).toBeNull();
+});
+
+test('Geocerca de «Ya coseché»: estar lejos de la chacra se dice, pero nunca es una advertencia', () => {
+  const lejos = { resultado: 'radio', distanciaKm: 4.45, precisionM: 12 };
+  expect(dondeSeRegistro(lejos, 'tu chacra')).toEqual({ caso: 'distancia', texto: 'a 4,5 km de tu chacra', icono: 'map-pin' });
+  expect(dondeSeRegistro({ resultado: 'fuera', distanciaKm: 0.8 }, 'tu chacra').texto).toBe('a 800 m de tu chacra');
+  expect(dondeSeRegistro({ resultado: 'cerca', distanciaKm: 0.12 }, 'tu chacra')).toMatchObject({ caso: 'chacra', texto: 'en tu chacra' });
+  expect(dondeSeRegistro({ resultado: 'precision_baja', distanciaKm: 4.45, precisionM: 850 }, 'tu chacra')).toMatchObject({ caso: 'imprecisa', texto: 'a unos 4,5 km de tu chacra (ubicación poco precisa)' });
+  expect(dondeSeRegistro({ resultado: 'sin_gps', distanciaKm: null }, 'tu chacra')).toMatchObject({ caso: 'sin_gps', texto: 'sin ubicación' });
+
+  const casos = [
+    [{ resultado: 'dentro', distancia_borde_m: 0, distancia_km: 0.1 }, 'Se registró en la chacra'],
+    [{ resultado: 'fuera', distancia_borde_m: 4300, distancia_km: 4.45 }, 'Se registró a 4,5 km de la chacra'],
+    [{ resultado: 'radio', distancia_km: 4.45 }, 'Se registró a 4,5 km de la chacra'],
+    [{ resultado: 'precision_baja', precision_m: 850, distancia_km: 4.45 }, 'a unos 4,5 km de la chacra (ubicación poco precisa)'],
+    [{ resultado: 'sin_gps', distancia_km: null }, 'Se registró sin ubicación'],
+  ] as const;
+  for (const [cosecha, texto] of casos) {
+    const etiqueta = etiquetaDeGeocercaDelAlmacen(cosecha, 1.5, true);
+    expect(etiqueta).toMatchObject({ advertencia: false });
+    expect(etiqueta?.texto).toContain('Solo cosecha, sin siembra registrada.');
+    expect(etiqueta?.texto).toContain(texto);
+  }
 });

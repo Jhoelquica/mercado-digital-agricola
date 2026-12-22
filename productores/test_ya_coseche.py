@@ -246,6 +246,7 @@ def test_el_origen_publico_dice_el_dia_y_el_admin_ve_que_es_solo_cosecha():
     _sin_sesion()
     origen = client.get(f"/productores/produccion/{datos['id']}/origen").json()
     assert origen["fecha_cosecha"] == dia.isoformat() and _claves(origen).isdisjoint(COORDENADAS_QUE_NUNCA_SALEN)
+    assert origen["tipo_produccion"] == "temporada"
     # Si se siguió o no desde la siembra lo dice el tipo de su bloque en la cadena, no este endpoint.
     assert "solo_cosecha" not in origen
     _auth(str(uuid.uuid4()), "admin")

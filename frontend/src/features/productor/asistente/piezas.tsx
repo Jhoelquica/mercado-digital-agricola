@@ -1,9 +1,9 @@
-// Piezas que comparten los dos asistentes del agricultor: el paso "¿Estás en tu chacra?" (GPS) y los gastos por etapa.
+// Piezas que comparten los asistentes del agricultor: dónde está (el GPS) y los gastos por etapa.
 import type { Polygon } from 'geojson';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CatalogoPlantillas, Etapa } from '../../../api/productores';
 import { formatearMoneda } from '../../../lib/formato';
-import { evaluarGeocerca, type PuntoGps } from '../../../lib/geocerca';
+import { dondeSeRegistro, evaluarGeocerca, type PuntoGps } from '../../../lib/geocerca';
 import { manoDeObra } from '../../../lib/reglas';
 import { distanciaKm, formatearDistancia, nombreRubro, RADIO_CHACRA_KM, textoPeonesDias } from '../comun';
 import type { Paso, PropsPaso, ResumenPaso } from './Asistente';
@@ -40,14 +40,13 @@ function pedirUbicacionGps(): Promise<PuntoGps> {
   });
 }
 
-function mensajeSinUbicacion(err: { code?: number | string } | null): string {
+function mensajeSinUbicacion(err: { code?: number | string } | null, queda: string): string {
   if (err?.code === 1) {
-    return 'No diste permiso para usar tu ubicación. Se registrará igual, pero quedará como advertencia. '
+    return `No diste permiso para usar tu ubicación. ${queda} `
       + 'Para darlo, toca el candado junto a la dirección de la página y vuelve a intentarlo.';
   }
-  if (err?.code === 'sin-soporte') return 'Este navegador no puede dar tu ubicación aquí. Se registrará igual, pero quedará como advertencia.';
-  return 'No se pudo obtener tu ubicación (poca señal de GPS). Se registrará igual, pero quedará como advertencia. '
-    + 'Puedes intentarlo otra vez.';
+  if (err?.code === 'sin-soporte') return `Este navegador no puede dar tu ubicación aquí. ${queda}`;
+  return `No se pudo obtener tu ubicación (poca señal de GPS). ${queda} Puedes intentarlo otra vez.`;
 }
 
 // Con la ubicación ya tomada, dice si el agricultor está dentro de su chacra: contra su contorno si lo dibujó (la
@@ -71,25 +70,25 @@ function evaluarUbicacion(ubicacion: PuntoGps, chacra: Lugar | null): [EstadoGps
     + 'pero quedará como advertencia en el certificado. Si puedes, hazlo desde tu chacra.'];
 }
 
-function AvisoEnLaChacra({ momento }: { momento: 'siembra' | 'cosecha' }) {
-  const texto = momento === 'siembra'
-    ? 'Registra la siembra estando en tu chacra: tu ubicación queda como constancia en el certificado del producto.'
-    : 'Toma la foto de tu cosecha y confirma estando en tu chacra: la foto y tu ubicación quedan selladas en el '
-      + 'certificado que ve el comprador.';
-  return (
-    <div className="aviso-en-chacra">
-      <i className="ti ti-plant-2" aria-hidden="true" />
-      <div>
-        <strong>Hazlo dentro de tu chacra</strong>
-        <p>{texto} Si estás a más de {String(RADIO_CHACRA_KM).replace('.', ',')} km, se registra igual, pero queda como advertencia.</p>
-      </div>
-    </div>
-  );
+// Lo que cambia entre "¿Estás en tu chacra?" (siembra y cosecha) y "¿Estás donde tienes tu cosecha?" («Ya coseché»).
+interface TextosUbicacion {
+  momento: string;
+  aviso: { icono: string; titulo: string; texto: string };
+  espera: string;
+  // Qué pasa si se sigue sin ubicación.
+  sinUbicacion: string;
+  evaluar: (ubicacion: PuntoGps, chacra: Lugar | null) => [EstadoGps, string];
 }
+
+const AVISO_EN_LA_CHACRA = {
+  siembra: 'Registra la siembra estando en tu chacra: tu ubicación queda como constancia en el certificado del producto.',
+  cosecha: 'Toma la foto de tu cosecha y confirma estando en tu chacra: la foto y tu ubicación quedan selladas en el '
+    + 'certificado que ve el comprador.',
+};
 
 // El bloque de ubicación de antes; lo tomado se guarda en el estado del asistente para no perderlo al ir y volver entre
 // pasos. Nunca bloquea: lejos o sin GPS se sigue igual.
-function PasoUbicacion<E extends ConUbicacion>({ estado, cambiar, momento, tipoAviso, chacraPorId }: PropsPaso<E> & { momento: string; tipoAviso: 'siembra' | 'cosecha'; chacraPorId: (id: string | null) => Lugar | null }) {
+function PasoUbicacion<E extends ConUbicacion>({ estado, cambiar, textos, chacraPorId }: PropsPaso<E> & { textos: TextosUbicacion; chacraPorId: (id: string | null) => Lugar | null }) {
   const chacra = chacraPorId(estado.chacraId);
   const [buscando, setBuscando] = useState(false);
   const montado = useRef(true);
@@ -102,9 +101,9 @@ function PasoUbicacion<E extends ConUbicacion>({ estado, cambiar, momento, tipoA
     try {
       const ubicacion = await pedirUbicacionGps();
       cambiar({ ubicacion, sinUbicacion: undefined } as Partial<E>, false);
-      texto = evaluarUbicacion(ubicacion, chacra)[1];
+      texto = textos.evaluar(ubicacion, chacra)[1];
     } catch (err) {
-      texto = mensajeSinUbicacion(err as { code?: number });
+      texto = mensajeSinUbicacion(err as { code?: number }, textos.sinUbicacion);
       cambiar({ ubicacion: null, sinUbicacion: texto } as Partial<E>, false);
     }
     if (!montado.current) return;
@@ -121,16 +120,22 @@ function PasoUbicacion<E extends ConUbicacion>({ estado, cambiar, momento, tipoA
   }, []);
 
   const [gps, mensaje]: [EstadoGps, string] = buscando ? ['buscando', 'Buscando tu ubicación… puede tardar unos segundos.']
-    : estado.ubicacion ? evaluarUbicacion(estado.ubicacion, chacra)
+    : estado.ubicacion ? textos.evaluar(estado.ubicacion, chacra)
       : estado.sinUbicacion ? ['sin-gps', estado.sinUbicacion]
-        : ['espera', 'Toca el botón estando dentro de tu chacra. Si no lo haces, se pedirá al enviar.'];
+        : ['espera', textos.espera];
   const info = ESTADOS_UBICACION[gps];
   return (
     <>
-      <AvisoEnLaChacra momento={tipoAviso} />
+      <div className="aviso-en-chacra">
+        <i className={`ti ti-${textos.aviso.icono}`} aria-hidden="true" />
+        <div>
+          <strong>{textos.aviso.titulo}</strong>
+          <p>{textos.aviso.texto}</p>
+        </div>
+      </div>
       <div className="evidencia-gps" data-estado={gps}>
         <div className="evidencia-gps-cabecera">
-          <span className="evidencia-gps-titulo" id="gps-titulo-asistente">Tu ubicación al {momento}</span>
+          <span className="evidencia-gps-titulo" id="gps-titulo-asistente">Tu ubicación al {textos.momento}</span>
           <span className="evidencia-gps-estado"><i className={`ti ti-${info.icono}`} aria-hidden="true" /> {info.etiqueta}</span>
         </div>
         <p className="evidencia-gps-texto" role="status" aria-live="polite">{mensaje}</p>
@@ -144,6 +149,16 @@ function PasoUbicacion<E extends ConUbicacion>({ estado, cambiar, momento, tipoA
 
 // Paso "¿Estás en tu chacra?" (siembra y cosecha).
 export function pasoUbicacion<E extends ConUbicacion>(momento: string, tipoAviso: 'siembra' | 'cosecha', chacraPorId: (id: string | null) => Lugar | null): Paso<E> {
+  const textos: TextosUbicacion = {
+    momento,
+    aviso: {
+      icono: 'plant-2', titulo: 'Hazlo dentro de tu chacra',
+      texto: `${AVISO_EN_LA_CHACRA[tipoAviso]} Si estás a más de ${String(RADIO_CHACRA_KM).replace('.', ',')} km, se registra igual, pero queda como advertencia.`,
+    },
+    espera: 'Toca el botón estando dentro de tu chacra. Si no lo haces, se pedirá al enviar.',
+    sinUbicacion: 'Se registrará igual, pero quedará como advertencia.',
+    evaluar: evaluarUbicacion,
+  };
   const resumen = (estado: E): ResumenPaso => {
     const chacra = chacraPorId(estado.chacraId);
     if (estado.ubicacion && chacra?.contorno) {
@@ -165,8 +180,49 @@ export function pasoUbicacion<E extends ConUbicacion>(momento: string, tipoAviso
       + 'el certificado del producto. Si estás lejos o no hay señal, igual puedes seguir, pero queda como advertencia.',
     voz: (estado) => `¿Estás en tu chacra ${chacraPorId(estado.chacraId)?.codigo || ''}? Hazlo estando dentro de tu chacra. `
       + 'Vamos a tomar tu ubicación con el GPS del teléfono.',
-    Contenido: (props) => <PasoUbicacion {...props} momento={momento} tipoAviso={tipoAviso} chacraPorId={chacraPorId} />,
+    Contenido: (props) => <PasoUbicacion {...props} textos={textos} chacraPorId={chacraPorId} />,
     resumen,
+  };
+}
+
+// ---- «Ya coseché»: la cosecha puede estar en la chacra o guardada en su casa (ver dondeSeRegistro).
+const dondeLaTiene = (ubicacion: PuntoGps, chacra: Lugar) => dondeSeRegistro({
+  resultado: evaluarGeocerca(chacra.contorno, ubicacion).resultado, precisionM: ubicacion.precision,
+  distanciaKm: distanciaKm(ubicacion.lat, ubicacion.lng, chacra.ubicacion_latitud, chacra.ubicacion_longitud),
+}, 'tu chacra');
+
+function evaluarDondeLaTiene(ubicacion: PuntoGps, chacra: Lugar | null): [EstadoGps, string] {
+  if (!chacra) return ['tomada', 'Ubicación tomada.'];
+  const donde = dondeLaTiene(ubicacion, chacra);
+  if (donde.caso === 'imprecisa') return ['imprecisa', `Estás ${donde.texto}. Puedes seguir así o, si quieres, salir a un lugar abierto y tocar «Volver a tomar».`];
+  if (donde.caso === 'chacra') return ['dentro', 'Estás en tu chacra.'];
+  return ['tomada', `Estás ${donde.texto}. Está bien si ahí guardas tu cosecha: solo queda anotada la distancia.`];
+}
+
+const TEXTOS_DONDE_LA_TIENE: TextosUbicacion = {
+  momento: 'registrar',
+  aviso: {
+    icono: 'basket', titulo: 'Hazlo donde tienes tu cosecha',
+    texto: 'Puede ser tu chacra o donde la guardas, por ejemplo tu casa. El comprador solo ve a qué distancia de tu chacra la registraste, nunca el lugar.',
+  },
+  espera: 'Toca el botón donde tienes tu cosecha.',
+  sinUbicacion: 'Se registrará igual, sin tu ubicación.',
+  evaluar: evaluarDondeLaTiene,
+};
+
+export function pasoDondeLaTiene<E extends ConUbicacion>(chacraPorId: (id: string | null) => Lugar | null): Paso<E> {
+  return {
+    id: 'ubicacion',
+    pregunta: '¿Estás donde tienes tu cosecha?',
+    ayuda: 'Vamos a ver con el GPS del teléfono a qué distancia estás de tu chacra. Si la guardas en tu casa, está bien. '
+      + 'Si no hay señal, igual puedes seguir.',
+    voz: () => '¿Estás donde tienes tu cosecha? Puede ser tu chacra o donde la guardas. Vamos a tomar tu ubicación con el GPS del teléfono.',
+    Contenido: (props) => <PasoUbicacion {...props} textos={TEXTOS_DONDE_LA_TIENE} chacraPorId={chacraPorId} />,
+    resumen: (e) => {
+      const chacra = chacraPorId(e.chacraId);
+      const donde = e.ubicacion && chacra ? dondeLaTiene(e.ubicacion, chacra) : { texto: 'sin ubicación', icono: 'map-pin-off' };
+      return { etiqueta: 'Tu ubicación', valor: donde.texto.replace(/^./, (c) => c.toUpperCase()), icono: donde.icono };
+    },
   };
 }
 
@@ -184,7 +240,8 @@ export function textoTotalJornales(peones: unknown, dias: unknown, pago: unknown
 }
 
 // Un campo de gasto por rubro de cada etapa; la mano de obra va en peones × días × pago de cada peón por día.
-export function CamposGastos({ etapas, valores, catalogo, alCambiar }: { etapas: Etapa[]; valores: Record<string, string>; catalogo: CatalogoPlantillas | null; alCambiar: (valores: Record<string, string>) => void }) {
+// plegables: cada etapa se abre con un toque (cuando van todas las del cultivo, abiertas serían una lista muy larga).
+export function CamposGastos({ etapas, valores, catalogo, alCambiar, plegables = false }: { etapas: Etapa[]; valores: Record<string, string>; catalogo: CatalogoPlantillas | null; alCambiar: (valores: Record<string, string>) => void; plegables?: boolean }) {
   const fijar = (id: string, valor: string) => alCambiar({ ...valores, [id]: valor });
   const campo = (id: string, etiqueta: string) => (
     <label className="ag-campo" htmlFor={id} key={id}><span>{etiqueta}</span>
@@ -193,9 +250,8 @@ export function CamposGastos({ etapas, valores, catalogo, alCambiar }: { etapas:
   );
   return (
     <>
-      {etapas.map((e) => (
-        <fieldset className="ag-etapa" key={e.clave}>
-          <legend>{e.nombre}</legend>
+      {etapas.map((e, i) => (
+        <EtapaDeGastos key={e.clave} etapa={e} valores={valores} plegable={plegables} abierta={i === 0}>
           <p>{e.que_se_hace}</p>
           <div className="ag-campos">
             {e.rubros.map((r) => {
@@ -218,9 +274,20 @@ export function CamposGastos({ etapas, valores, catalogo, alCambiar }: { etapas:
               );
             })}
           </div>
-        </fieldset>
+        </EtapaDeGastos>
       ))}
     </>
+  );
+}
+
+function EtapaDeGastos({ etapa, valores, plegable, abierta, children }: { etapa: Etapa; valores: Record<string, string>; plegable: boolean; abierta: boolean; children: ReactNode }) {
+  if (!plegable) return <fieldset className="ag-etapa"><legend>{etapa.nombre}</legend>{children}</fieldset>;
+  const total = totalGastos(recogerGastos([etapa], valores));
+  return (
+    <details className="ag-etapa ag-plegable" open={abierta}>
+      <summary><i className="ti ti-chevron-right" aria-hidden="true" /><span>{etapa.nombre}</span><strong>{total > 0 ? formatearMoneda(total) : ''}</strong></summary>
+      {children}
+    </details>
   );
 }
 

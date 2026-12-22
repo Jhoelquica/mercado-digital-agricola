@@ -7,6 +7,7 @@ import { productores, type OrigenPublico, type ProductorPublico } from '../../ap
 import { productos, type MisReservas, type ProductoDetalle, type Resena } from '../../api/productos';
 import { useAuth } from '../../auth/AuthContext';
 import { toast } from '../../components/Toast';
+import { textoDeLaCosecha } from '../../lib/cosecha';
 import { alternarFavorito, esFavorito } from '../../lib/favoritos';
 import { formatearHectareas, formatearMoneda } from '../../lib/formato';
 import {
@@ -16,7 +17,7 @@ import {
 import { ProductoMega } from '../catalogo/TarjetasProducto';
 import { useAbrirProducto, useCatalogo, type EstadoDetalle } from '../catalogo/useCatalogo';
 import { fotosProducto, GaleriaDetalle } from './GaleriaDetalle';
-import { LineaTiempoCertificacion, QrCertificacion } from './LineaTiempoCertificacion';
+import { EtiquetaSeguimiento, LineaTiempoCertificacion, QrCertificacion } from './LineaTiempoCertificacion';
 import { BotonReservaSticky, PanelReserva, useReserva } from './Reserva';
 import { useAgregarAlCarrito } from '../checkout/useAgregarAlCarrito';
 import { Estrellas, ResenasDetalle } from './ResenasDetalle';
@@ -29,7 +30,7 @@ interface DatosDetalle {
   producto: ProductoDetalle;
   resenas: Resena[];
   productor: ProductorPublico | null;
-  // La chacra de la que salió (solo si el producto nació de una siembra): nombre, área y si tiene contorno.
+  // La chacra de la que salió (nombre, área y si tiene contorno) y qué día se cosechó. Solo si nació de una cosecha.
   origen: OrigenPublico | null;
   recibidos: Set<string> | null;
   reservas: MisReservas | null;
@@ -132,6 +133,7 @@ function CertificacionDetalle({ productoId }: { productoId: string }) {
           <p className="muted">Escanea el código para comprobar en cualquier momento de dónde viene este producto. También puedes compartirlo.</p>
         </div>
       </div>
+      <EtiquetaSeguimiento historial={historial} />
       <h4 className="timeline-titulo">Historial de la cadena</h4>
       <LineaTiempoCertificacion historial={historial} />
     </>
@@ -418,6 +420,7 @@ function ContenidoDetalle({ datos, alPublicarResena }: { datos: DatosDetalle; al
   const agotado = unidad ? sinStockEnUnidad : sinStock;
   const nombreProductor = productor?.nombre || p.productor_nombre || 'Productor local';
   const ubicacion = productor?.comunidad || productor?.ubicacion || '';
+  const cosecha = textoDeLaCosecha(origen?.fecha_cosecha, origen?.tipo_produccion);
 
   function cambiarUnidad(nueva: string | null) {
     setUnidad(nueva);
@@ -486,6 +489,12 @@ function ContenidoDetalle({ datos, alPublicarResena }: { datos: DatosDetalle; al
             <span className="product-price">{precioHtml}</span>
             <span className={`product-stock detalle-stock ${claseStock}`}>{textoStock}</span>
           </div>
+          {cosecha && (
+            <p className="detalle-cosecha">
+              <i className="ti ti-calendar-event" aria-hidden="true" />
+              <span>{cosecha.dia}{cosecha.hace && <> · <strong>{cosecha.hace}</strong></>}</span>
+            </p>
+          )}
 
           {enCamino && <div className="detalle-accion-principal detalle-reserva" id="detalle-reserva"><PanelReserva producto={p} reserva={reserva} /></div>}
 
@@ -580,7 +589,7 @@ export default function DetallePage() {
       const [resenas, productor, origen, recibidos, reservas] = await Promise.all([
         productos.listarResenas(id).catch(() => [] as Resena[]), // sin reseñas disponibles por ahora
         productores.obtener(producto.productor_id).catch(() => null), // seguimos sin mapa
-        // Solo los productos que nacieron de una siembra; si falla, la página sigue igual, sin esa línea.
+        // Solo los productos que nacieron de una cosecha; si falla, la página sigue igual, sin esas líneas.
         producto.registro_produccion_id ? productores.produccion.origen(producto.registro_produccion_id).catch(() => null) : null,
         esComprador ? pedidos.productosRecibidos().catch(() => null) : null,
         esComprador && producto.estado === 'en_transito' ? productos.misReservas().catch(() => null) : null,

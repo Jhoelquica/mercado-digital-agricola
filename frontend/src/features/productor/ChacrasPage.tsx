@@ -8,7 +8,7 @@ import { Texto } from '../../idioma/IdiomaContext';
 import { formatearHectareas } from '../../lib/formato';
 import { hayCoordenadas } from '../../lib/productos';
 import { BotonMiUbicacion, TEXTO_UN_SOLO_PIN } from './AltaPerfil';
-import { usePerfilProductor, useChacras, useRegistros } from './comun';
+import { contarSiembras, usePerfilProductor, useChacras, useRegistros } from './comun';
 import { DialogoContorno } from './ContornoChacra';
 
 const MapaSeleccionable = lazy(() => import('../../components/Mapa').then((m) => ({ default: m.MapaSeleccionable })));
@@ -25,7 +25,7 @@ function MapaMini({ lat, lng, nombre, id, contorno, areaM2 }: { lat: number | st
 
 // Primer toque: pregunta en la misma tarjeta (Sí / No); segundo: elimina. El servidor no deja eliminar una chacra con
 // siembras y dice por qué.
-function TarjetaChacra({ c, indice, cultivos, siembras, alEditar, alEliminar, alDibujar }: { c: Chacra; indice: number; cultivos: string[]; siembras: number; alEditar: () => void; alEliminar: () => Promise<boolean>; alDibujar: () => void }) {
+function TarjetaChacra({ c, indice, cultivos, siembras, alEditar, alEliminar, alDibujar }: { c: Chacra; indice: number; cultivos: string[]; siembras: string; alEditar: () => void; alEliminar: () => Promise<boolean>; alDibujar: () => void }) {
   const [confirmando, setConfirmando] = useState(false);
   const [borrando, setBorrando] = useState(false);
   const no = useRef<HTMLButtonElement>(null);
@@ -35,7 +35,7 @@ function TarjetaChacra({ c, indice, cultivos, siembras, alEditar, alEliminar, al
         <span className="chacra-codigo-badge">{c.codigo}</span>
         <span className="chacra-card-banner-chips">
           {c.area_m2 != null && <span className="chacra-area-chip" title="Área del contorno dibujado"><i className="ti ti-ruler-measure" aria-hidden="true" /> {formatearHectareas(c.area_m2)} ha</span>}
-          <span className="chacra-siembras">{siembras} {siembras === 1 ? 'siembra' : 'siembras'}</span>
+          <span className="chacra-siembras">{siembras}</span>
         </span>
       </div>
       <div className="chacra-card-body">
@@ -210,7 +210,7 @@ export default function ChacrasPage() {
             {chacras.isLoading && [0, 1].map((i) => <div className="skeleton-row-card" key={i}><div className="skeleton skeleton-line w-40" /><div className="skeleton skeleton-line tall w-70" /><div className="skeleton skeleton-line w-60" /></div>)}
             {lista.map((c, i) => {
               const propias = deRegistros.filter((r) => r.chacra_id === c.id);
-              return <TarjetaChacra key={c.id} c={c} indice={i} siembras={propias.length} cultivos={[...new Set(propias.map((r) => r.cultivo))]} alEditar={() => editar(c)} alEliminar={() => eliminar(c)} alDibujar={() => setContornoDe(c)} />;
+              return <TarjetaChacra key={c.id} c={c} indice={i} siembras={contarSiembras(propias)} cultivos={[...new Set(propias.map((r) => r.cultivo))]} alEditar={() => editar(c)} alEliminar={() => eliminar(c)} alDibujar={() => setContornoDe(c)} />;
             })}
             {parcelaDelPerfil && <ParcelaDelPerfil lat={parcelaDelPerfil.lat} lng={parcelaDelPerfil.lng} alGuardar={() => guardarParcelaDelPerfil(parcelaDelPerfil.lat, parcelaDelPerfil.lng)} />}
           </div>

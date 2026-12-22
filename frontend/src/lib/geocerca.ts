@@ -115,13 +115,31 @@ export function textoDeGeocerca(resultado: string | null | undefined, datos: { d
   }
 }
 
+// «Ya coseché»: dónde estaba el agricultor al registrar. Puede tener la cosecha guardada en su casa, así que estar lejos no
+// es una advertencia: se dice a qué distancia y nada más, igual que lo sellado (_ubicacion_sin_siembra en
+// productores/main.py). `chacra`: "la chacra" para el admin, "tu chacra" para el agricultor.
+export function dondeSeRegistro(
+  { resultado, distanciaKm, precisionM }: { resultado?: string | null; distanciaKm?: number | null; precisionM?: number | null },
+  chacra: string,
+): { caso: 'chacra' | 'distancia' | 'imprecisa' | 'sin_gps'; texto: string; icono: string } {
+  if (RESULTADOS_CONFIRMADOS.includes(resultado || '')) return { caso: 'chacra', texto: `en ${chacra}`, icono: 'map-pin-check' };
+  if (distanciaKm == null) return { caso: 'sin_gps', texto: 'sin ubicación', icono: 'map-pin-off' };
+  if ((precisionM ?? 0) > PRECISION_MAXIMA_M) return { caso: 'imprecisa', texto: `a unos ${kilometros(distanciaKm)} de ${chacra} (ubicación poco precisa)`, icono: 'map-pin' };
+  return { caso: 'distancia', texto: `a ${kilometros(distanciaKm)} de ${chacra}`, icono: 'map-pin' };
+}
+
 // Para el admin, al recibir la cosecha en el almacén: una sola etiqueta con el resultado de la geocerca de la cosecha.
 // null si no hay nada que decir (un registro de antes y sin distancia).
 export function etiquetaDeGeocercaDelAlmacen(
   cosecha: { resultado?: string | null; distancia_borde_m?: number | null; precision_m?: number | null; distancia_km?: number | null },
   radioKm: number,
+  soloCosecha = false,
 ): (TextoGeocerca & { resultado: string }) | null {
   const resultado = cosecha.resultado || 'radio';
+  if (soloCosecha) {
+    const donde = dondeSeRegistro({ resultado, distanciaKm: cosecha.distancia_km, precisionM: cosecha.precision_m }, 'la chacra');
+    return { resultado, texto: `Solo cosecha, sin siembra registrada. Se registró ${donde.texto}`, icono: donde.icono, advertencia: false };
+  }
   switch (resultado) {
     case 'dentro': return { resultado, texto: 'Cosecha registrada dentro de la chacra', icono: 'map-pin-check', advertencia: false };
     case 'cerca': return { resultado, texto: `Cosecha registrada a ${metros(cosecha.distancia_borde_m)} del borde de la chacra (dentro de la tolerancia)`, icono: 'map-pin-check', advertencia: false };

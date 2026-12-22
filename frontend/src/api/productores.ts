@@ -4,7 +4,8 @@ import type { components } from './esquemas/productores';
 type Esquemas = components['schemas'];
 
 export type ProductorPublico = Esquemas['ProductorPublico'];
-// De qué chacra salió un producto (público, sin sesión): su nombre, su área y si tiene contorno. Nunca dónde está.
+// De qué chacra salió un producto (público, sin sesión): su nombre, su área, si tiene contorno y qué día se cosechó.
+// Nunca dónde está.
 export type OrigenPublico = Esquemas['OrigenPublico'];
 // La geocerca de una siembra y su cosecha para el admin (llegada al almacén): resultados, sin coordenadas.
 export type GeocercaRegistro = Esquemas['GeocercaRegistro'];
@@ -122,7 +123,7 @@ export interface RegistroProduccion {
   productor_id: string;
   chacra_id: string;
   cultivo: string;
-  numero_parcelas: number;
+  numero_parcelas: number | null;
   ubicacion_cosecha: string | null;
   costo_semillas: number;
   costo_mano_obra: number;
@@ -130,10 +131,12 @@ export interface RegistroProduccion {
   cantidad_cosechada: number | null;
   unidad_medida: string;
   equivalencia_kg: number | null;
-  fecha_siembra: string;
-  fecha_cosecha_estimada: string;
+  fecha_siembra: string | null;
+  fecha_cosecha_estimada: string | null;
   fecha_cosecha_real: string | null;
   estado: string;
+  // «Ya coseché»: se registró después de cosechar. No tiene parcelas, fecha de siembra ni cosecha estimada (van nulas).
+  solo_cosecha: boolean;
   fecha_registro: string | null;
   siembra_distancia_km: number | null;
   cosecha_distancia_km: number | null;
@@ -166,6 +169,24 @@ export interface RegistroProduccion {
   referencia_productos: number | null;
   referencia_productores: number | null;
   sin_referencia_suficiente: boolean;
+}
+
+// «Ya coseché»: viaja como texto en el campo «datos» de un formulario, junto con la foto, así que no sale en los esquemas
+// generados. Es YaCosecheDatos en productores/main.py.
+export interface YaCosecheDatos {
+  // Lo crea el teléfono, uno por formulario: si la respuesta se pierde y se vuelve a enviar, es la misma cosecha.
+  id: string;
+  chacra_id: string;
+  cultivo: string;
+  plantilla: string | null;
+  cantidad_cosechada: number;
+  unidad_medida: string;
+  equivalencia_kg: number | null;
+  fecha_cosecha: string;
+  gastos: Esquemas['GastoDatos'][];
+  latitud?: number;
+  longitud?: number;
+  precision_m?: number | null;
 }
 
 export interface CosechaCompletada extends RegistroProduccion {
@@ -238,6 +259,13 @@ export const productores = {
     sugerirCosecha: (datos: Esquemas['SugerirCosechaDatos']) => request<SugerenciaCosecha>('productores', '/productores/produccion/sugerir-cosecha', { method: 'POST', body: datos, auth: true }),
     listarMe: () => request<RegistroProduccion[]>('productores', '/productores/produccion/me', { auth: true }),
     completarCosecha: (id: string, datos: Esquemas['CompletarCosechaDatos']) => request<CosechaCompletada>('productores', `/productores/produccion/${id}/completar-cosecha`, { method: 'PATCH', body: datos, auth: true }),
+    // «Ya coseché»: la foto y los datos en una sola petición. Sin foto solo si esa cosecha (el mismo id) ya quedó guardada.
+    yaCoseche: (datos: YaCosecheDatos, foto: File | null) => {
+      const formData = new FormData();
+      formData.append('datos', JSON.stringify(datos));
+      if (foto) formData.append('archivo', foto);
+      return requestFormData<CosechaCompletada>('productores', '/productores/produccion/ya-coseche', formData);
+    },
     // Mientras no se cosecha: corregir un dato mal puesto o anular la siembra (no se borra, queda su rastro).
     corregir: (id: string, datos: Esquemas['RegistroProduccionEditar']) => request<RegistroProduccion>('productores', `/productores/produccion/${id}`, { method: 'PUT', body: datos, auth: true }),
     anular: (id: string) => request<{ id: string; estado: string }>('productores', `/productores/produccion/${id}/anular`, { method: 'POST', auth: true }),

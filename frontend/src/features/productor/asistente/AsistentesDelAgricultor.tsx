@@ -1,4 +1,4 @@
-// Dibuja el asistente que esté abierto (lo abren Inicio y "Mis siembras" con abrirAsistenteSiembra/abrirAsistenteCosecha).
+// Dibuja el asistente que esté abierto (lo abren Inicio y "Mis siembras" con las funciones de abrir.ts).
 import { useEffect, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from '../../../components/Toast';
@@ -6,7 +6,9 @@ import { hayCoordenadas } from '../../../lib/productos';
 import { useChacras, usePerfilProductor, usePlantillas, useRegistros } from '../comun';
 import { cerrarAsistente, leerAsistente, suscribirAsistente } from './abrir';
 import { AsistenteCosecha } from './AsistenteCosecha';
-import { AsistenteSiembra, ID_CHACRA_DEL_PERFIL } from './AsistenteSiembra';
+import { AsistenteSiembra } from './AsistenteSiembra';
+import { AsistenteYaCoseche } from './AsistenteYaCoseche';
+import { ID_CHACRA_DEL_PERFIL } from './pasosComunes';
 import type { Lugar } from './piezas';
 
 export function AsistentesDelAgricultor() {
@@ -25,7 +27,8 @@ export function AsistentesDelAgricultor() {
     ? { id: ID_CHACRA_DEL_PERFIL, codigo: 'Mi chacra registrada', nombre: 'la que marcaste en tu perfil', ubicacion_latitud: Number(p.latitud), ubicacion_longitud: Number(p.longitud) }
     : null;
   const registro = abierto?.tipo === 'cosecha' ? (registros.data ?? []).find((r) => String(r.id) === String(abierto.registroId)) : undefined;
-  const sinLugar = abierto?.tipo === 'siembra' && !cargando && !lista.length && !chacraDelPerfil;
+  const pideLugar = abierto?.tipo === 'siembra' || abierto?.tipo === 'ya-coseche';
+  const sinLugar = pideLugar && !cargando && !lista.length && !chacraDelPerfil;
   const sinRegistro = abierto?.tipo === 'cosecha' && !cargando && !registro;
 
   useEffect(() => {
@@ -41,5 +44,6 @@ export function AsistentesDelAgricultor() {
 
   if (!abierto || cargando || sinLugar || sinRegistro) return null;
   if (abierto.tipo === 'siembra') return <AsistenteSiembra chacras={lista} chacraDelPerfil={chacraDelPerfil} catalogo={catalogo.data ?? null} alCerrar={cerrarAsistente} />;
+  if (abierto.tipo === 'ya-coseche') return <AsistenteYaCoseche chacras={lista} chacraDelPerfil={chacraDelPerfil} registros={registros.data ?? []} catalogo={catalogo.data ?? null} alCerrar={cerrarAsistente} />;
   return registro ? <AsistenteCosecha key={registro.id} registro={registro} chacras={lista} catalogo={catalogo.data ?? null} alCerrar={cerrarAsistente} /> : null;
 }

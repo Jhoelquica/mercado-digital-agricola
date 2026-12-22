@@ -1,22 +1,18 @@
 // ---- Completar cosecha (de abrirAsistenteCosecha y pasosAsistenteCosecha de app.js) ----
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
-import { normalizarUrlImagen } from '../../../api/imagenes';
+import { useRef, useState } from 'react';
 import { productores, type CatalogoPlantillas, type RegistroProduccion } from '../../../api/productores';
 import { toast } from '../../../components/Toast';
 import { formatearMoneda } from '../../../lib/formato';
-import { formatearTamanoArchivo, problemaDeFoto } from '../../../lib/fotos';
 import { unidadCorta, unidadPlural } from '../../../lib/productos';
 import { gastosYaRegistrados } from '../../../lib/reglas';
 import { etapasDePlantilla, fechaIso, fechaLegible, palabrasDe, sumarDias } from '../comun';
-import { Asistente, CampoFecha, CampoNumero, type ConfigAsistente, type Paso, type PropsPaso } from './Asistente';
+import { Asistente, CampoFecha, CampoNumero, type ConfigAsistente, type Paso } from './Asistente';
+import { PasoFoto, type ConFoto } from './pasosComunes';
 import { CamposGastos, GastosYaRegistrados, gastosParaEnviar, pasoUbicacion, recogerGastos, resumenGastos, validarGastos, type ConUbicacion, type GastoAsistente, type Lugar } from './piezas';
 import { Voz } from './voz';
 
-interface EstadoCosecha extends ConUbicacion {
-  archivoFoto: File | null;
-  errorFoto: string;
-  fotoGuardadaUrl: string | null;
+interface EstadoCosecha extends ConUbicacion, ConFoto {
   cantidad: string;
   fecha: string;
   manoObra: string;
@@ -25,72 +21,6 @@ interface EstadoCosecha extends ConUbicacion {
 }
 
 const firmaArchivo = (archivo: File) => `${archivo.name}|${archivo.size}|${archivo.lastModified}`;
-
-// La foto es el mismo selector de la foto de entrega del repartidor: aquí solo se guarda el archivo en el estado.
-function PasoFoto({ estado, cambiar }: PropsPaso<EstadoCosecha>) {
-  const entrada = useRef<HTMLInputElement>(null);
-  const botonCambiar = useRef<HTMLButtonElement>(null);
-  const [previa, setPrevia] = useState('');
-  const [recienElegida, setRecienElegida] = useState(false);
-  const guardada = !estado.archivoFoto && estado.fotoGuardadaUrl ? normalizarUrlImagen(estado.fotoGuardadaUrl) : null;
-
-  useEffect(() => {
-    if (!estado.archivoFoto) { setPrevia(''); return undefined; }
-    const url = URL.createObjectURL(estado.archivoFoto);
-    setPrevia(url);
-    return () => URL.revokeObjectURL(url);
-  }, [estado.archivoFoto]);
-
-  function alElegir() {
-    const archivo = entrada.current?.files?.[0];
-    if (!archivo) { cambiar({ archivoFoto: null, errorFoto: '' }); return; }
-    const problema = problemaDeFoto(archivo);
-    if (problema) {
-      if (entrada.current) entrada.current.value = '';
-      cambiar({ archivoFoto: null, errorFoto: problema });
-      return;
-    }
-    cambiar({ archivoFoto: archivo, errorFoto: '' });
-    setRecienElegida(true);
-    setTimeout(() => botonCambiar.current?.focus({ preventScroll: true })); // el foco no se pierde con la zona oculta
-    if (Voz.leerSolo) Voz.hablar('Foto lista. Toca Siguiente.');
-  }
-
-  function quitar() {
-    if (entrada.current) entrada.current.value = '';
-    cambiar({ archivoFoto: null, errorFoto: '', fotoGuardadaUrl: null }); // quitada la foto guardada, hay que tomar otra
-    entrada.current?.focus({ preventScroll: true });
-  }
-
-  const vista = estado.errorFoto ? 'error' : estado.archivoFoto || guardada ? 'lista' : 'vacia';
-  const mensaje = estado.errorFoto || (estado.archivoFoto ? (recienElegida ? 'Foto lista para enviar.' : 'Foto lista.') : '');
-  return (
-    <div className="foto-entrega asistente-foto" data-estado={vista}>
-      {/* En el celular "capture" abre la cámara directamente. */}
-      <input ref={entrada} className="foto-entrega-input" id="asistente-foto-cosecha" type="file" name="foto" accept="image/jpeg,image/png,image/webp"
-        capture="environment" aria-labelledby="asistente-pregunta" aria-describedby="asistente-foto-ayuda" onChange={alElegir} />
-      <label className="foto-entrega-zona" htmlFor="asistente-foto-cosecha">
-        <span className="foto-entrega-icono"><i className="ti ti-camera" aria-hidden="true" /></span>
-        <span className="foto-entrega-texto">
-          <strong>Tomar foto de la cosecha</strong>
-          <small>Hazlo en tu chacra · JPG, PNG o WEBP · máx. 5 MB</small>
-        </span>
-      </label>
-      <div className="foto-entrega-previa">
-        <img alt="Vista previa de la foto de la cosecha" src={previa || guardada || undefined} />
-        <div className="foto-entrega-datos">
-          <strong className="foto-nombre">{estado.archivoFoto ? estado.archivoFoto.name : guardada ? 'Foto ya guardada' : ''}</strong>
-          <small className="foto-peso">{estado.archivoFoto ? formatearTamanoArchivo(estado.archivoFoto.size) : ''}</small>
-        </div>
-        <div className="foto-entrega-botones">
-          <button ref={botonCambiar} type="button" className="btn btn-ghost foto-cambiar" onClick={() => entrada.current?.click()}><i className="ti ti-refresh" aria-hidden="true" /> Cambiar</button>
-          <button type="button" className="btn btn-ghost foto-quitar" onClick={quitar}><i className="ti ti-trash" aria-hidden="true" /> Quitar</button>
-        </div>
-      </div>
-      <p className={`foto-entrega-ayuda${vista === 'error' ? ' error' : estado.archivoFoto ? ' ok' : ''}`} id="asistente-foto-ayuda" role={vista === 'error' ? 'alert' : 'status'} aria-live="polite">{mensaje}</p>
-    </div>
-  );
-}
 
 // Con etapas: lo que se gastó al final (cosechar, trillar, recoger los huevos, empacar el queso...).
 function pasoGastosFinales(registro: RegistroProduccion, catalogo: CatalogoPlantillas | null): Paso<EstadoCosecha> {
@@ -133,7 +63,7 @@ function pasosAsistenteCosecha(registro: RegistroProduccion, chacraPorId: (id: s
       pregunta: palabras.foto,
       ayuda: 'Toca el botón grande: se abre la cámara del teléfono. Toma la foto ahí mismo, donde se vea lo que '
         + 'obtuviste. La foto queda en el certificado que ve el comprador.',
-      Contenido: PasoFoto,
+      Contenido: (props) => <PasoFoto {...props} titulo="Tomar foto de la cosecha" donde="Hazlo en tu chacra" />,
       validar: (e) => (e.archivoFoto || e.fotoGuardadaUrl ? null : 'Falta la foto: tómala aquí, donde está lo que obtuviste.'),
       resumen: (e) => ({ etiqueta: 'Foto', valor: e.archivoFoto ? 'Foto tomada' : 'Foto ya guardada', icono: 'camera' }),
     },

@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { certificacion, type Bloque } from '../../api/certificacion';
 import { productos } from '../../api/productos';
-import { LineaTiempoCertificacion, QrCertificacion } from './LineaTiempoCertificacion';
+import { EtiquetaSeguimiento, LineaTiempoCertificacion, QrCertificacion } from './LineaTiempoCertificacion';
 
 let productoAbierto: string | null = null;
 const oyentes = new Set<() => void>();
@@ -57,6 +57,7 @@ function CuerpoModal({ productoId }: { productoId: string }) {
           : <QrCertificacion url={certificacion.qrUrl(productoId)} alFallar={() => setFalloQr(true)} />}
         <p className="muted certificacion-qr-nota">Comparte este QR con tus compradores para que verifiquen el origen del producto.</p>
       </div>
+      <EtiquetaSeguimiento historial={contenido.historial} />
       <h4 className="timeline-titulo">Historial de la cadena</h4>
       <LineaTiempoCertificacion historial={contenido.historial} />
     </>

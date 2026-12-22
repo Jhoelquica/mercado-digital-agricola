@@ -195,6 +195,11 @@ export interface components {
             registro_id: string;
             /** Estado */
             estado: string;
+            /**
+             * Solo Cosecha
+             * @default false
+             */
+            solo_cosecha?: boolean;
             /** Chacra Codigo */
             chacra_codigo?: string | null;
             /** Chacra Nombre */
@@ -215,11 +220,12 @@ export interface components {
         };
         /**
          * OrigenPublico
-         * @description Lo que cualquiera puede saber de la chacra de la que salió un producto (GET
-         *     /productores/produccion/{id}/origen, sin sesión): su código, su nombre, su área si el productor dibujó el contorno y
-         *     si lo dibujó. NUNCA el polígono ni coordenadas: lo público no expone la finca exacta (mismo criterio que
-         *     ProductorPublico, que redondea su punto). Tampoco "con sesión": cualquiera puede registrarse como comprador.
-         *     Si acá se agrega un campo, que no permita ubicar la chacra.
+         * @description Lo que cualquiera puede saber del origen de un producto (GET /productores/produccion/{id}/origen, sin sesión): de
+         *     su chacra, el código, el nombre, el área si el productor dibujó el contorno y si lo dibujó; y el día de la cosecha,
+         *     para que el comprador sepa cuánto lleva guardado. NUNCA el polígono ni coordenadas: lo público no expone la finca
+         *     exacta (mismo criterio que ProductorPublico, que redondea su punto). Tampoco "con sesión": cualquiera puede
+         *     registrarse como comprador. Si acá se agrega un campo, que no permita ubicar la chacra.
+         *     Si se siguió desde la siembra o es «solo cosecha» no va aquí: lo dice el bloque de la cadena de certificación.
          */
         OrigenPublico: {
             /** Chacra Codigo */
@@ -230,6 +236,10 @@ export interface components {
             area_m2?: number | null;
             /** Tiene Contorno */
             tiene_contorno: boolean;
+            /** Fecha Cosecha */
+            fecha_cosecha?: string | null;
+            /** Tipo Produccion */
+            tipo_produccion?: string | null;
         };
         /** ProductorCrear */
         ProductorCrear: {

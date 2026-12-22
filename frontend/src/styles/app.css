@@ -448,3 +448,47 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
   /* Dos botones por fila: con tres, "Certificación" y "Venta fuera" no entran y se cortan con "…". */
   #mis-productos-grid .productor-card-acciones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ===== «Ya coseché» y la etiqueta «Seguimiento desde la siembra» / «Solo cosecha» =====
+   ui-ux-pro-max: una sola acción principal (la siembra) y esta como alternativa, las etapas de los gastos plegadas para no
+   abrumar, lo que no se puede deshacer dicho antes de confirmar, y las etiquetas con ícono y texto (nunca solo color).
+   "Solo cosecha" es un dato, no un aviso: lleva un tono neutro. */
+.siembra-cta-otra { display: grid; gap: 12px; margin-top: 6px; padding-top: 18px; border-top: 1px solid var(--borde); }
+.siembra-cta-otra h5 { margin: 0; font-size: 1.08rem; line-height: 1.35; color: var(--color-primario); }
+
+.asistente-nota-final {
+  display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 12px 14px; border-radius: 14px;
+  background: var(--acento-cosecha-suave); color: var(--texto); font-size: 1.02rem; line-height: 1.5;
+}
+.asistente-nota-final i { flex: none; margin-top: 2px; font-size: 1.3rem; color: var(--acento-cosecha-texto); }
+
+.ag-plegable { padding: 0; }
+.ag-plegable summary {
+  display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 8px 14px; border-radius: 14px;
+  list-style: none; cursor: pointer; font-weight: 800; font-size: 1.08rem; color: var(--color-primario);
+}
+.ag-plegable summary::-webkit-details-marker { display: none; }
+.ag-plegable summary:focus-visible { outline: 3px solid var(--acento-cosecha); outline-offset: 2px; }
+.ag-plegable summary i { flex: none; font-size: 1.2rem; transition: transform 0.2s ease; }
+.ag-plegable[open] summary i { transform: rotate(90deg); }
+.ag-plegable summary strong { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ag-plegable > p, .ag-plegable > .ag-campos { margin-inline: 14px; }
+.ag-plegable > .ag-campos { margin-bottom: 14px; }
+@media (prefers-reduced-motion: reduce) { .ag-plegable summary i { transition: none; } }
+
+.seguimiento {
+  display: flex; align-items: flex-start; gap: 12px; margin: 0 0 20px; padding: 14px 16px; border-radius: 14px; text-align: left;
+  background: var(--color-superficie); border: 1px solid var(--color-borde);
+}
+.seguimiento > i {
+  flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px;
+  background: var(--blanco); color: var(--color-primario); font-size: 1.3rem;
+}
+.seguimiento strong { display: block; font-family: var(--font-titulo); font-size: 1.05rem; color: var(--color-primario); }
+.seguimiento p { margin: 2px 0 0; font-size: 0.92rem; line-height: 1.5; color: var(--texto); }
+.seguimiento[data-seguimiento="solo-cosecha"] { background: var(--blanco); border-color: var(--borde); }
+.seguimiento[data-seguimiento="solo-cosecha"] > i { background: var(--color-fondo-secundario); }
+
+.detalle-cosecha { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 1rem; line-height: 1.45; color: var(--texto); }
+.detalle-cosecha i { flex: none; margin-top: 2px; font-size: 1.15rem; color: var(--color-primario); }
+.detalle-cosecha strong { color: var(--color-primario); }

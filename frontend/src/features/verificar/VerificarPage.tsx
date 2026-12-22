@@ -5,16 +5,21 @@ import { ApiError } from '../../api/errors';
 import { normalizarUrlImagen } from '../../api/imagenes';
 import { productos, type ProductoDetalle } from '../../api/productos';
 import { Logo } from '../../components/Logo';
+import { COSECHA_SIN_SIEMBRA } from '../../lib/cosecha';
 import { formatearFechaServidor, hashCorto } from '../../lib/formato';
-import { DatosDeBloque, FotoDeBloque } from '../producto/LineaTiempoCertificacion';
+import { DatosDeBloque, EtiquetaSeguimiento, FotoDeBloque } from '../producto/LineaTiempoCertificacion';
 
 const EVENTOS_LABEL: Record<string, { icono: string; texto: string }> = {
   // Vale para todo lo que se obtiene: una cosecha, los huevos de un periodo o un queso (el texto del bloque lo detalla).
   cosecha_registrada: { icono: 'ti-seedling', texto: 'Registrado en el origen' },
+  // «Ya coseché»: el agricultor no había registrado la siembra.
+  [COSECHA_SIN_SIEMBRA]: { icono: 'ti-basket', texto: 'Registrado después de cosechar' },
   certificado_productor: { icono: 'ti-certificate', texto: 'Certificado por el productor' },
   llegada_almacen: { icono: 'ti-building-warehouse', texto: 'Llegada al almacén' },
   // Parte del producto volvió a su agricultor desde el almacén (el texto del bloque dice cuánto y cuándo).
   retiro_almacen: { icono: 'ti-package-export', texto: 'Retiro del almacén' },
+  // Salió a la venta sin pasar por el almacén: lo entrega el agricultor.
+  venta_directa: { icono: 'ti-tractor', texto: 'A la venta directo del agricultor' },
   verificado_punto_venta: { icono: 'ti-building-store', texto: 'Verificado en punto de venta' },
 };
 
@@ -93,8 +98,8 @@ function LineaTiempo({ historial }: { historial: Bloque[] }) {
               </div>
               <div className="timeline-fecha"><i className="ti ti-calendar-event" /> {formatearFechaServidor(b.fecha)}</div>
               <LineaVerificador bloque={b} />
-              {b.datos && <DatosDeBloque datos={b.datos} />}
-              {b.foto_url && <FotoDeBloque url={normalizarUrlImagen(b.foto_url)} />}
+              {b.datos && <DatosDeBloque datos={b.datos} evento={b.evento} />}
+              {b.foto_url && <FotoDeBloque url={normalizarUrlImagen(b.foto_url)} evento={b.evento} />}
               <div className="timeline-hash"><i className="ti ti-fingerprint" /> <code>{hashCorto(b.hash_actual)}</code></div>
             </div>
           </div>
@@ -179,6 +184,8 @@ export default function VerificarPage() {
                 <p className="verificar-producto-productor"><i className="ti ti-tractor" /> {estado.producto.productor_nombre || 'Productor no especificado'}</p>
               </div>
               <Sello verificacion={estado.verificacion} />
+              {/* Con la cadena alterada no se afirma nada de ella. */}
+              {estado.verificacion.valido && <EtiquetaSeguimiento historial={estado.historial} />}
               <h2 className="timeline-titulo"><i className="ti ti-timeline-event" /> Historial de la cadena</h2>
               <LineaTiempo historial={estado.historial} />
               <div className="verificar-nota">

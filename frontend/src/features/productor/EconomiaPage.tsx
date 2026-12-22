@@ -14,7 +14,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
 import { VentasProductor } from '../ventas/ventas';
-import { badgeDeEstado, calcularResumenEconomico, useMisProductos, useRegistros } from './comun';
+import { badgeDeEstado, calcularResumenEconomico, contarSiembras, sinGastosAnotados, useMisProductos, useRegistros } from './comun';
 import { cantidadCon } from './productos/FueraDeChakraShop';
 import { useRecojos } from './productos/LlegadasAlmacen';
 
@@ -27,8 +27,9 @@ interface FilaGanancia {
   bruto: number;      // lo pagado por sus compradores en ChakraShop
   neto: number;       // lo que le toca después de la comisión
   fuera: number;      // soles de lo vendido por su cuenta (solo con precio)
-  costo: number;      // lo anotado al sembrar + el recojo, si lo pidió
+  costo: number;      // lo que anotó de esa cosecha + el recojo, si lo pidió
   recojo: number;
+  sinGastos: boolean; // «Ya coseché» sin gastos: lo que sale no es toda su ganancia, y se dice
   ganancia: number;
 }
 
@@ -43,7 +44,7 @@ function filasDeGanancia(lista: ProductoMio[], registros: RegistroProduccion[], 
       const recojo = recojos.filter((r) => String(r.producto_id) === String(p.id) && r.estado === 'completado').reduce((s, r) => s + (Number(r.costo) || 0), 0);
       const costo = (Number(registro?.costo_total) || 0) + recojo;
       const fuera = Number(p.fuera?.ingreso ?? 0);
-      return { p, bruto, neto, fuera, costo, recojo, ganancia: Math.round((neto + fuera - costo) * 100) / 100 };
+      return { p, bruto, neto, fuera, costo, recojo, sinGastos: Boolean(registro && sinGastosAnotados(registro)), ganancia: Math.round((neto + fuera - costo) * 100) / 100 };
     })
     .sort((a, b) => String(b.p.fecha_creacion ?? '').localeCompare(String(a.p.fecha_creacion ?? '')));
 }
@@ -82,8 +83,8 @@ function GananciaReal() {
                   </th>
                   <td className="num">{formatearMoneda(f.neto)}<span className="celda-sub">{f.bruto > 0 ? `de ${formatearMoneda(f.bruto)} vendidos` : 'aún sin ventas'}</span></td>
                   <td className="num">{vendidoFuera > 0 ? formatearMoneda(f.fuera) : '—'}<span className="celda-sub">{vendidoFuera > 0 ? `${cantidadCon(vendidoFuera, unidad)}${sinPrecio > 0 ? ` (${cantidadCon(sinPrecio, unidad)} sin precio)` : ''}` : 'nada anotado'}</span></td>
-                  <td className="num">{formatearMoneda(f.costo)}{f.recojo > 0 && <span className="celda-sub">con {formatearMoneda(f.recojo)} de recojo</span>}</td>
-                  <td className="num"><strong className={signo(f.ganancia)}>{formatearMoneda(f.ganancia)}</strong></td>
+                  <td className="num">{formatearMoneda(f.costo)}{f.recojo > 0 && <span className="celda-sub">{f.sinGastos ? 'solo el recojo' : `con ${formatearMoneda(f.recojo)} de recojo`}</span>}{f.sinGastos && <span className="celda-sub">no anotaste tus gastos</span>}</td>
+                  <td className="num"><strong className={signo(f.ganancia)}>{formatearMoneda(f.ganancia)}</strong>{f.sinGastos && <span className="celda-sub">sin restar tus gastos</span>}</td>
                 </tr>
               );
             })}
@@ -98,7 +99,8 @@ function GananciaReal() {
       <p className="ganancia-real-nota">
         <strong>En ChakraShop</strong>: lo que te toca de tus pedidos pagados de los últimos {MESES_GANANCIA_REAL} meses, ya sin la comisión del {Math.round(comision * 100)} %.{' '}
         <strong>Por tu cuenta</strong>: solo las ventas en las que pusiste precio (se anotan en <em>Mis productos → Venta fuera</em>).{' '}
-        <strong>Costos</strong>: lo que anotaste al sembrar, más el recojo de tu cosecha si lo pediste.
+        <strong>Costos</strong>: lo que anotaste que gastaste en esa cosecha, más el recojo si lo pediste.
+        {filas.some((f) => f.sinGastos) && <>{' '}<strong>Sin restar tus gastos</strong>: registraste solo la cosecha y no anotaste lo que gastaste, así que ganaste menos de lo que dice ahí.</>}
       </p>
     </>
   );
@@ -145,11 +147,11 @@ function EconomiaStats({ registros }: { registros: RegistroProduccion[] }) {
     </div>
   );
   const pieGanancia = margen === null
-    ? <span className="economia-stat-sub">Aún sin cosechas verificadas</span>
+    ? <span className="economia-stat-sub">Aún sin ganancias calculadas</span>
     : <span className={`economia-badge ${margen >= 0 ? 'positivo' : 'negativo'}`}><i className={`ti ti-trending-${margen >= 0 ? 'up' : 'down'}`} aria-hidden="true" /> {margen >= 0 ? '+' : '-'}{Math.abs(margen).toFixed(1)}% de margen</span>;
   return (
     <div className="economia-stats">
-      {tarjeta('coin', 'Total invertido', formatearMoneda(totalInvertido), <span className="economia-stat-sub">en {plural(registros.length, 'siembra', 'siembras')}</span>)}
+      {tarjeta('coin', 'Total invertido', formatearMoneda(totalInvertido), <span className="economia-stat-sub">en {contarSiembras(registros)}</span>)}
       {tarjeta('scale', 'Total cosechado', cosechados.length ? `${totalCosechadoKg.toFixed(2)} kg` : '—', <span className="economia-stat-sub">{cosechados.length ? `de ${plural(cosechados.length, 'cosecha', 'cosechas')}` : 'Aún sin cosechas'}</span>)}
       {tarjeta(gananciaAcumulada >= 0 ? 'trending-up' : 'trending-down', 'Ganancia acumulada', conGanancia.length ? formatearMoneda(gananciaAcumulada) : '—', pieGanancia, gananciaAcumulada >= 0 ? 'ganancia-positiva' : 'ganancia-negativa')}
     </div>
@@ -223,7 +225,7 @@ function DistribucionCostos({ registros }: { registros: RegistroProduccion[] }) 
 }
 
 function HistorialCosechas({ registros }: { registros: RegistroProduccion[] }) {
-  if (!registros.length) return <p className="muted">Todavía no registraste ninguna siembra.</p>;
+  if (!registros.length) return <p className="muted">Todavía no registraste ninguna siembra ni cosecha.</p>;
   const signo = (v: number | string | null) => (Number(v) >= 0 ? 'ganancia-positiva' : 'ganancia-negativa');
   return (
     <table className="tabla-simple tabla-numerica">
@@ -233,8 +235,8 @@ function HistorialCosechas({ registros }: { registros: RegistroProduccion[] }) {
           const badge = badgeDeEstado(r.estado);
           return (
             <tr key={r.id}>
-              <td>{r.cultivo}</td>
-              <td className="num">{formatearMoneda(r.costo_total)}</td>
+              <td>{r.cultivo}{r.solo_cosecha && <span className="celda-sub">Solo cosecha</span>}</td>
+              <td className="num">{sinGastosAnotados(r) ? <>—<span className="celda-sub">sin gastos anotados</span></> : formatearMoneda(r.costo_total)}</td>
               <td className="num">{r.cantidad_cosechada != null ? `${Number(r.cantidad_cosechada).toFixed(2)} ${r.unidad_medida}` : '—'}</td>
               <td className="num">{r.ingreso_estimado != null ? formatearMoneda(r.ingreso_estimado) : '—'}</td>
               <td className="num">{r.ganancia_estimada != null ? <span className={signo(r.ganancia_estimada)}>{formatearMoneda(r.ganancia_estimada)}</span> : '—'}</td>

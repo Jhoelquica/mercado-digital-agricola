@@ -9,7 +9,7 @@ import { useGrafico } from '../../components/Grafico';
 import { manejarError, toast } from '../../components/Toast';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearFechaServidor } from '../../lib/formato';
-import { abrirAsistenteSiembra, puedeHablar } from './asistente/abrir';
+import { abrirAsistenteSiembra, abrirAsistenteYaCoseche, puedeHablar } from './asistente/abrir';
 import { badgeDeEstado, ESTADOS_POR_COMPLETAR, formatearFechaCorta, useChacras, useEntregasDirectas, useMisProductos, useRegistros } from './comun';
 
 // 21st.dev "call to action": una sola acción principal, grande, con lo que pasa al tocarla, y el acceso a lo que ya está en
@@ -28,6 +28,7 @@ function CtaSiembra({ registros, chacras }: { registros: RegistroProduccion[]; c
         {chacras.length
           ? <button type="button" className="btn btn-primary btn-cta-siembra btn-abrir-asistente-siembra" onClick={abrirAsistenteSiembra}><i className="ti ti-seedling" aria-hidden="true" /> <Texto clave="cta.registrar">Registrar siembra o producción</Texto></button>
           : <Link className="btn btn-primary btn-cta-siembra" to="/productor/chacras"><i className="ti ti-map-pin" aria-hidden="true" /> <Texto clave="cta.chacra_primero">Primero registra tu chacra</Texto></Link>}
+        {chacras.length > 0 && <button type="button" className="btn btn-outline cta-siembra-ver btn-abrir-ya-coseche" onClick={abrirAsistenteYaCoseche}><i className="ti ti-basket" aria-hidden="true" /> Ya coseché, no registré la siembra</button>}
         <Link className="btn btn-outline cta-siembra-ver" to="/productor/que-sembrar"><i className="ti ti-bulb" aria-hidden="true" /> <Texto clave="cta.que_sembrar">¿Qué me conviene sembrar?</Texto></Link>
         {enCurso > 0 && <Link className="btn btn-ghost cta-siembra-ver" to="/productor/siembras"><i className="ti ti-list-check" aria-hidden="true" /> {enCurso === 1 ? 'Ver la que está en curso' : `Ver las ${enCurso} en curso`}</Link>}
       </div>
@@ -41,7 +42,7 @@ function Resumen({ registros, chacras, disponibles, entregas, alVerEntregas }: {
   // La próxima cosecha solo puede ser de una siembra que todavía no se cosechó.
   const proxima = registros
     .filter((r) => r.estado === 'planificado' && r.fecha_cosecha_estimada)
-    .sort((a, b) => new Date(a.fecha_cosecha_estimada).getTime() - new Date(b.fecha_cosecha_estimada).getTime())[0];
+    .sort((a, b) => String(a.fecha_cosecha_estimada).localeCompare(String(b.fecha_cosecha_estimada)))[0];
   const stat = (icono: string, valor: number, etiqueta: string, destacado = false) => (
     <div className={`resumen-stat ${destacado ? 'resumen-stat-destacado' : ''}`}>
       <span className="resumen-stat-icono"><i className={`ti ti-${icono}`} /></span>
@@ -130,8 +131,8 @@ function GraficoSiembrasPorMes({ registros }: { registros: RegistroProduccion[] 
 }
 
 function UltimasSiembras({ registros, chacras }: { registros: RegistroProduccion[]; chacras: Chacra[] }) {
-  const ultimas = [...registros].filter((r) => r.fecha_siembra)
-    .sort((a, b) => new Date(b.fecha_siembra).getTime() - new Date(a.fecha_siembra).getTime()).slice(0, 5);
+  const ultimas = registros.filter((r) => r.fecha_siembra)
+    .sort((a, b) => String(b.fecha_siembra).localeCompare(String(a.fecha_siembra))).slice(0, 5);
   if (!ultimas.length) return <p className="muted">Todavía no registraste ninguna siembra.</p>;
   return (
     <table className="tabla-simple">

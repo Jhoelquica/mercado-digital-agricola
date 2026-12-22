@@ -102,6 +102,20 @@ export const BADGES_ESTADO_REGISTRO: Record<string, { clase: string; icono: stri
 };
 export const badgeDeEstado = (estado: string) => BADGES_ESTADO_REGISTRO[estado] ?? BADGE_PLANIFICADO;
 
+// ---- «Ya coseché»: lo que se registró después de cosechar no es una siembra ----
+// "3 siembras", "1 cosecha" o "3 siembras · 1 cosecha".
+export function contarSiembras(registros: RegistroProduccion[]): string {
+  const cosechas = registros.filter((r) => r.solo_cosecha).length;
+  const siembras = registros.length - cosechas;
+  return [
+    siembras || !cosechas ? `${siembras} ${siembras === 1 ? 'siembra' : 'siembras'}` : '',
+    cosechas ? `${cosechas} ${cosechas === 1 ? 'cosecha' : 'cosechas'}` : '',
+  ].filter(Boolean).join(' · ');
+}
+
+// Los gastos de «Ya coseché» son opcionales: S/ 0.00 parecería que no le costó nada.
+export const sinGastosAnotados = (r: RegistroProduccion) => r.solo_cosecha && !(Number(r.costo_total) > 0);
+
 // ---- Evidencia en origen: igual que RADIO_CHACRA_KM en productores/main.py ----
 export const RADIO_CHACRA_KM = 1.5;
 

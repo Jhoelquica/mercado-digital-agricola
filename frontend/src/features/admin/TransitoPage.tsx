@@ -202,7 +202,7 @@ function EtiquetaGeocerca({ registroId }: { registroId: string }) {
     queryFn: () => productores.produccion.geocerca(registroId).catch(() => null),
     staleTime: 5 * 60_000,
   });
-  const etiqueta = data ? etiquetaDeGeocercaDelAlmacen(data.cosecha, data.radio_km) : null;
+  const etiqueta = data ? etiquetaDeGeocercaDelAlmacen(data.cosecha, data.radio_km, data.solo_cosecha) : null;
   if (!etiqueta) return null;
   return (
     <p className={`alm-admin-geocerca${etiqueta.advertencia ? ' es-advertencia' : ''}`} data-resultado={etiqueta.resultado}>

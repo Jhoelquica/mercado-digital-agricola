@@ -1605,7 +1605,7 @@ def test_origen_publico_sin_token_solo_dice_la_chacra_su_area_si_tiene_contorno_
     assert resp.status_code == 200, resp.text
     cuerpo = resp.json()
     esperado = {"chacra_codigo": chacra["codigo"], "chacra_nombre": chacra["nombre"], "area_m2": chacra["area_m2"], "tiene_contorno": True}
-    assert cuerpo == {**esperado, "fecha_cosecha": None}  # todavía no se cosecha
+    assert cuerpo == {**esperado, "fecha_cosecha": None, "tipo_produccion": "temporada"}  # todavía no se cosecha
     # Explícito: ni el polígono ni coordenadas, con ningún nombre de clave ni como texto suelto.
     assert _claves(cuerpo).isdisjoint(CLAVES_QUE_LO_PUBLICO_NO_TRAE)
     assert "coordinates" not in resp.text and "Polygon" not in resp.text
