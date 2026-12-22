@@ -78,7 +78,7 @@ def dar_plazo_a_los_pendientes_de_antes(engine, ahora=None):
 
 
 def crear_envios_de_los_que_viajan(engine):
-    """2026-12-21 («Lo tengo yo»): cada envío al almacén es una fila de envios_almacen. Los productos que ya viajaban
+    """2026-12-21 (los envíos al almacén): cada envío al almacén es una fila de envios_almacen. Los productos que ya viajaban
     (en_transito) reciben la suya: el envío de cuando se publicaron, con lo declarado (su stock). Idempotente: solo los
     que no tienen un envío en camino, y el índice único de "uno en camino por producto" frena a dos réplicas a la vez.
     Devuelve cuántos creó; nunca lanza."""

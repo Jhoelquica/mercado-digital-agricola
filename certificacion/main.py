@@ -82,7 +82,8 @@ class LlegadaAlmacenInterno(BaseModel):
 #   vencidos no sellan nada);
 # - llegada_almacen: la llegada de cada «Mandar al almacén» (2026-12-21), con su merma si llegó menos. La primera llegada
 #   (el envío de cuando se publicó) va por /llegada-almacen, sin referencia;
-# - venta_directa: el producto salió a la venta directo del agricultor, sin pasar por el almacén («Lo tengo yo»).
+# - venta_directa: el producto salió a la venta directo del agricultor, sin pasar por el almacén (su agricultor eligió «En
+#   ChakraShop, lo entrego yo»).
 EVENTOS_DE_PRODUCTOS = ("retiro_almacen", "llegada_almacen", "venta_directa")
 REFERENCIA_MAXIMO = 80
 

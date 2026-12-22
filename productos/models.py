@@ -46,7 +46,10 @@ class Producto(Base):
     # llamaba "publicado"): un Admin confirmó que llegó al almacén (PATCH
     # /productos/{id}/confirmar-llegada-almacen) — recién ahí es comprable de verdad. Mismo
     # patrón de nomenclatura que pagos.estado / transporte Envio.estado.
-    estado = Column(String, nullable=False, default="borrador")  # borrador | en_transito | disponible
+    # cerrado (2026-12-21): un borrador que el agricultor vendió entero por su cuenta, sin poner nada en ChakraShop. No
+    # queda nada que publicar, así que sale de sus borradores pendientes; sus ventas siguen contando en sus cuentas. Si
+    # anula una de esas ventas, vuelve a ser borrador. Tan privado como un borrador (SIN_PUBLICAR).
+    estado = Column(String, nullable=False, default="borrador")  # borrador | en_transito | disponible | cerrado
     # NO es un ForeignKey real a pesar del nombre: RegistroProduccion vive en la base de datos
     # del servicio Productores, una BD completamente distinta — mismo caso que
     # Envio.pedido_id en Transporte. Nulo para productos creados a mano (el flujo de siempre);
@@ -68,10 +71,15 @@ class Producto(Base):
     cantidad_cosechada = Column(Integer, nullable=True)
     cantidad_publicada = Column(Integer, nullable=True)
 
+# Los productos que nunca salieron a la venta aquí: solo los ven su agricultor y el admin, y lo que pusieron en
+# ChakraShop es su stock (cantidad_publicada queda nula).
+SIN_PUBLICAR = ("borrador", "cerrado")
+
+
 @event.listens_for(Producto, "before_insert")
 def _fecha_de_publicacion_al_insertar_a_la_venta(_mapper, _conexion, producto):
     """Un producto que se inserta directamente a la venta (no como borrador) se publica en ese momento."""
-    if producto.estado not in (None, "borrador") and producto.fecha_publicacion is None:
+    if producto.estado not in (None, *SIN_PUBLICAR) and producto.fecha_publicacion is None:
         producto.fecha_publicacion = producto.fecha_creacion or datetime.utcnow()
 
 
@@ -215,9 +223,9 @@ class RetiroAlmacen(Base):
 
 
 class OfertaDirecta(Base):
-    """«Lo tengo yo» (decisiones del usuario del 2026-12-21): la parte de su cosecha que el agricultor ofrece en
-    ChakraShop y entrega él mismo, sin pasar por el almacén. Una por producto, con su propio stock: sale de «Te queda por
-    vender» (lo que tiene él) y quitarla lo devuelve ahí; una venta por su cuenta nunca la toca.
+    """«En ChakraShop, lo entrego yo» (decisiones del usuario del 2026-12-21): la parte de su cosecha que el agricultor
+    ofrece en ChakraShop y entrega él mismo, sin pasar por el almacén. Una por producto, con su propio stock: sale de «Te
+    queda por vender» (lo que tiene él) y quitarla lo devuelve ahí; una venta por su cuenta nunca la toca.
     Sin ubicación a propósito: dónde está y hasta dónde llega lo guarda Pedidos en el perfil de entrega del agricultor,
     que solo ve él. Los compradores la ven solo con la venta directa abierta (ofertas.venta_directa_activa).
     - stock: lo que se puede comprar ahora. Baja con cada pedido directo y vuelve si el pedido se cancela.

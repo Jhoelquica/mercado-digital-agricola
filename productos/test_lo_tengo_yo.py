@@ -1,10 +1,12 @@
 """
-«Lo tengo yo»: la oferta directa del agricultor y los envíos al almacén por lote (decisiones del usuario del 2026-12-21).
+«En ChakraShop, lo entrego yo» (al principio «Lo tengo yo»): la oferta directa del agricultor y los envíos al almacén por
+lote (decisiones del usuario del 2026-12-21).
 
 - PUT /productos/{id}/oferta-directa: cuánto ofrece el agricultor para entregarlo él mismo. Sale de «Te queda por
   vender» y, al bajarla o quitarla, vuelve ahí (lo ya vendido así no vuelve). La venta por su cuenta nunca la toca.
 - descontar/reponer con origen "directo" usan el stock de la oferta, no el del almacén. Con la venta directa cerrada (el
-  interruptor VENTA_DIRECTA_ACTIVA, apagado por defecto) los compradores no la ven y nada descuenta de ella.
+  interruptor VENTA_DIRECTA_ACTIVA, apagado por defecto) los compradores no la ven, nada descuenta de ella y el
+  agricultor no la puede subir; bajar o quitar la que ya tenía, sí.
 - El borrador puede mandar 0 al almacén; publicar crea el primer envío al almacén (o, con 0, pasa directo a la venta).
 - POST /productos/{id}/envios-almacen («Mandar al almacén»): solo de lo que le queda y uno en camino a la vez. Su llegada
   suma al stock y sella su propio bloque, con la merma si llegó menos; nunca se recibe más de lo mandado.
@@ -84,6 +86,10 @@ def _abrir_venta_directa(monkeypatch):
     monkeypatch.setenv("VENTA_DIRECTA_ACTIVA", "true")
 
 
+def _cerrar_venta_directa(monkeypatch):
+    monkeypatch.delenv("VENTA_DIRECTA_ACTIVA")
+
+
 class _Cadena:
     """Certificación simulada: responde 200 y, como la de verdad, deja un solo bloque por referencia (y una sola primera
     llegada por producto). Con rota=True no responde."""
@@ -148,6 +154,17 @@ def _borrador_listo(productor_id, stock, cosechado=1000):
     finally:
         db.close()
     return borrador
+
+
+def _con_oferta(producto, cantidad):
+    """Una oferta que ya estaba (de cuando la venta directa estuvo abierta), todavía sin su bloque en la cadena."""
+    db = main.SessionLocal()
+    try:
+        db.add(main.models.OfertaDirecta(producto_id=producto.id, productor_id=producto.productor_id, stock=cantidad,
+                                         asignada=cantidad))
+        db.commit()
+    finally:
+        db.close()
 
 
 def _leer(modelo, *condiciones, todas=False):
@@ -258,12 +275,15 @@ def test_la_venta_por_su_cuenta_no_toca_lo_ofrecido(monkeypatch):
     productor_id = uuid.uuid4()
     producto = _producto(productor_id=productor_id)
     _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
     assert _ofrecer(producto.id, 300).status_code == 200
 
     de_mas = _vender_fuera(producto.id, 150)
     assert de_mas.status_code == 422
-    assert "Solo te quedan 100 kg" in de_mas.json()["detail"]
-    assert "bájalo primero de tu oferta" in de_mas.json()["detail"]
+    assert de_mas.json()["detail"].startswith("Solo te quedan 100 kg por vender.")
+    assert ("Tienes 300 kg en «En ChakraShop, lo entrego yo»: si vendiste de ahí, bájalos primero."
+            in de_mas.json()["detail"])
     assert _vender_fuera(producto.id, 100).status_code == 200
     assert _oferta(producto.id).stock == 300
     assert _resumen(producto.id)["disponible"] == 0
@@ -291,15 +311,19 @@ def test_no_se_ofrece_mas_de_lo_que_le_queda(monkeypatch):
     productor_id = uuid.uuid4()
     producto = _producto(productor_id=productor_id)
     _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
 
     de_mas = _ofrecer(producto.id, 401)
     assert de_mas.status_code == 422
-    assert de_mas.json()["detail"] == "Solo te quedan 400 kg por vender: es lo más que puedes agregar a tu oferta."
+    assert de_mas.json()["detail"] == ("Solo te quedan 400 kg por vender: es lo más que puedes agregar en «En ChakraShop, "
+                                       "lo entrego yo».")
     assert _oferta(producto.id) is None
     assert _ofrecer(producto.id, 400).status_code == 200
     nada = _ofrecer(producto.id, 401)
     assert nada.status_code == 422
-    assert nada.json()["detail"] == "No te queda nada por vender de esta cosecha para agregar a tu oferta."
+    assert nada.json()["detail"] == ("No te queda nada por vender de esta cosecha para agregar en «En ChakraShop, lo "
+                                     "entrego yo».")
     assert _ofrecer(producto.id, 10).status_code == 200  # bajar siempre se puede
     assert _ofrecer(producto.id, -1).status_code == 422
 
@@ -316,13 +340,41 @@ def test_la_oferta_solo_la_cambia_su_agricultor(monkeypatch):
     assert _oferta(producto.id) is None
 
 
+def test_con_la_venta_directa_cerrada_la_oferta_no_se_sube_pero_si_se_baja(monkeypatch):
+    """El interruptor también es un freno: apagado, nadie agrega a «lo entrego yo», pero lo que ya estaba ahí lo puede
+    sacar su agricultor para venderlo de otra forma."""
+    productor_id = uuid.uuid4()
+    producto, borrador = _producto(productor_id=productor_id), _borrador_listo(productor_id, stock=0)
+    _soy_productor(monkeypatch, productor_id)
+
+    for sin_oferta in (producto, borrador):
+        apagada = _ofrecer(sin_oferta.id, 10)
+        assert apagada.status_code == 409
+        assert "«En ChakraShop, lo entrego yo» por ahora no está disponible" in apagada.json()["detail"]
+        assert _oferta(sin_oferta.id) is None
+        assert _ofrecer(sin_oferta.id, 0).status_code == 200  # guardar «0 así» no es agregar
+        assert _oferta(sin_oferta.id) is None
+
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
+    assert _ofrecer(producto.id, 100).status_code == 200
+    _cerrar_venta_directa(monkeypatch)
+    assert _ofrecer(producto.id, 101).status_code == 409
+    assert _ofrecer(producto.id, 100).status_code == 200  # dejarla igual tampoco es agregar
+    bajar = _ofrecer(producto.id, 40)
+    assert bajar.status_code == 200, bajar.text
+    assert (_oferta(producto.id).stock, bajar.json()["resumen"]["disponible"]) == (40, 360)
+    quitar = _ofrecer(producto.id, 0)
+    assert quitar.status_code == 200, quitar.text
+    assert (_oferta(producto.id).stock, quitar.json()["resumen"]["disponible"]) == (0, 400)
+
+
 def test_con_la_venta_directa_cerrada_nadie_la_ve_ni_compra_de_ella(monkeypatch):
     productor_id = uuid.uuid4()
     producto = _producto(productor_id=productor_id)
-    _soy_productor(monkeypatch, productor_id)
+    _con_oferta(producto, 100)
     cadena = _cadena(monkeypatch)
     assert client.get("/productos/venta-directa").json() == {"activa": False}
-    assert _ofrecer(producto.id, 100).status_code == 200  # el agricultor sí la prepara
 
     cerrada = _descontar([(producto.id, 5)], origen="directo")
     assert cerrada.status_code == 409
@@ -421,14 +473,44 @@ def test_el_borrador_prepara_la_oferta_sin_pasarse_de_lo_cosechado(monkeypatch):
     productor_id = uuid.uuid4()
     borrador = _producto(productor_id=productor_id, estado="borrador", stock=600, cantidad_publicada=None)
     _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
 
     assert _ofrecer(borrador.id, 401).status_code == 422  # 1000 cosechados − 600 para el almacén
     assert _ofrecer(borrador.id, 300).status_code == 200
     de_mas = client.patch(f"/productos/{borrador.id}", json={"stock": 701}, headers=AUTH)
     assert de_mas.status_code == 422
-    assert "Como mucho puedes poner 700 kg" in de_mas.json()["detail"]
-    assert "ofreces 300 para entregarlos tú" in de_mas.json()["detail"]
+    assert de_mas.json()["detail"] == ("Como mucho puedes mandar 700 kg al almacén: cosechaste 1000 y pusiste 300 en «En "
+                                       "ChakraShop, lo entrego yo».")
     assert client.patch(f"/productos/{borrador.id}", json={"stock": 700}, headers=AUTH).status_code == 200
+
+
+def test_el_borrador_reparte_su_cosecha_en_las_tres_opciones(monkeypatch):
+    """«¿Cómo vendes tu cosecha?»: 500 desde el almacén, 200 los entrega él, 300 por su cuenta (anota 100 ya vendidos)."""
+    productor_id = uuid.uuid4()
+    borrador = _borrador_listo(productor_id, stock=1000)  # así nace: toda la cosecha para el almacén
+    _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
+
+    todo_en_el_almacen = _vender_fuera(borrador.id, 100)
+    assert todo_en_el_almacen.status_code == 422
+    assert todo_en_el_almacen.json()["detail"] == (
+        "No te queda nada por vender de esta cosecha. Pusiste 1000 kg en «En ChakraShop, desde el almacén»: si vendiste de "
+        "ahí, baja primero esa cantidad.")
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": 500}, headers=AUTH).status_code == 200
+    assert _ofrecer(borrador.id, 200).status_code == 200
+    vendida = _vender_fuera(borrador.id, 100)
+    assert vendida.status_code == 200, vendida.text
+    assert vendida.json()["estado"] == "borrador"
+    assert vendida.json()["resumen"]["disponible"] == 200
+    de_mas = client.patch(f"/productos/{borrador.id}", json={"stock": 701}, headers=AUTH)
+    assert de_mas.json()["detail"] == ("Como mucho puedes mandar 700 kg al almacén: cosechaste 1000, ya anotaste 100 vendidos "
+                                       "por tu cuenta y pusiste 200 en «En ChakraShop, lo entrego yo».")
+
+    assert client.patch(f"/productos/{borrador.id}/publicar", headers=AUTH).status_code == 200
+    resumen = _resumen(borrador.id)
+    assert (resumen["quedo_fuera"], resumen["vendido"], resumen["oferta_directa"]["stock"], resumen["disponible"]) == (
+        500, 100, 200, 200)
 
 
 def test_publicar_con_cero_al_almacen(monkeypatch):
@@ -440,11 +522,12 @@ def test_publicar_con_cero_al_almacen(monkeypatch):
 
     cerrada = publicar()
     assert cerrada.status_code == 400
-    assert cerrada.json()["detail"] == "Por ahora todo lo que vendes en ChakraShop pasa por el almacén: manda al menos 1 kg."
+    assert cerrada.json()["detail"] == ("Para publicar, manda al menos 1 kg al almacén: «En ChakraShop, lo entrego yo» por "
+                                        "ahora no está disponible.")
     _abrir_venta_directa(monkeypatch)
     sin_oferta = publicar()
     assert sin_oferta.status_code == 400
-    assert sin_oferta.json()["detail"] == "Pon algo a la venta: mándalo al almacén u ofrécelo para entregarlo tú."
+    assert sin_oferta.json()["detail"].startswith("Para publicar, pon una parte en ChakraShop")
     assert _fila(borrador.id).estado == "borrador"
 
     assert _ofrecer(borrador.id, 40).status_code == 200
@@ -492,7 +575,7 @@ def test_mandar_al_almacen_solo_de_lo_que_le_queda_y_uno_a_la_vez(monkeypatch):
     viajando = _producto(productor_id=productor_id, estado="en_transito")
     borrador = _producto(productor_id=productor_id, estado="borrador", cantidad_publicada=None)
     _soy_productor(monkeypatch, productor_id)
-    assert _ofrecer(producto.id, 300).status_code == 200  # le quedan 100
+    _con_oferta(producto, 300)  # le quedan 100
 
     de_mas = _mandar(producto.id, 101)
     assert de_mas.status_code == 422
@@ -645,7 +728,7 @@ def test_la_oferta_se_sella_recien_cuando_sale_a_la_venta_y_se_reintenta(monkeyp
     producto = _producto(productor_id=productor_id)
     _soy_productor(monkeypatch, productor_id)
     cadena = _cadena(monkeypatch)
-    assert _ofrecer(producto.id, 50).status_code == 200  # cerrada: no se sella
+    _con_oferta(producto, 50)  # con la venta directa cerrada: no se sella
     db = main.SessionLocal()
     try:
         assert ofertas.sellar_las_que_faltan(db) == 0
@@ -667,9 +750,8 @@ def test_dos_pasadas_a_la_vez_sellan_cada_oferta_una_sola_vez(monkeypatch):
     la marcan sellada una sola vez."""
     productor_id = uuid.uuid4()
     productos = [_producto(productor_id=productor_id) for _ in range(6)]
-    _soy_productor(monkeypatch, productor_id)
     for producto in productos:
-        assert _ofrecer(producto.id, 10).status_code == 200  # cerrada: quedan sin sellar
+        _con_oferta(producto, 10)  # sin sellar
     _abrir_venta_directa(monkeypatch)
     cadena = _cadena(monkeypatch)
     salida = threading.Barrier(2)

@@ -460,7 +460,8 @@ INDICES_DE_GARANTIA = {
     "pagos": ("uq_pagos_pedido_id", "uq_pagos_culqi_charge_id", "uq_pagos_culqi_charge_id_saldo",
               "uq_intentos_pago_cargo_cobro"),
     # Un retiro pendiente por producto (etapa 1) y, en la cadena, un bloque por índice y un sello por retiro (etapa 2).
-    # «Lo tengo yo» (etapa 2): una oferta directa por producto y un solo envío en camino al almacén por producto.
+    # Etapa 2 («En ChakraShop, lo entrego yo»): una oferta directa por producto y un solo envío en camino al almacén por
+    # producto.
     "productos": ("uq_retiro_pendiente_por_producto", "uq_oferta_directa_producto",
                   "uq_envio_almacen_en_camino_por_producto"),
     "certificacion": ("uq_bloque_producto_indice", "uq_bloque_producto_evento_referencia"),

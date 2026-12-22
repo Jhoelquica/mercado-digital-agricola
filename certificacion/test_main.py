@@ -659,7 +659,7 @@ def test_el_retiro_se_sella_al_final_de_la_cadena_con_su_referencia_dentro_del_h
 
 
 def test_cada_envio_al_almacen_sella_su_llegada_y_la_primera_sigue_siendo_una(monkeypatch):
-    """«Lo tengo yo» (2026-12-21): cada «Mandar al almacén» sella su propia llegada (con su referencia, una vez) y la
+    """Venta directa y envíos (2026-12-21): cada «Mandar al almacén» sella su propia llegada (con su referencia, una vez) y la
     primera llegada, la de siempre, sigue siendo una sola por producto aunque haya llegadas con referencia antes."""
     _con_secreto_de_productos(monkeypatch)
     producto_id = str(uuid.uuid4())

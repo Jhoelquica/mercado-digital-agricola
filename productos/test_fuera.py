@@ -1,10 +1,11 @@
 """
-Venta fuera de ChakraShop y retiros del almacén (decisiones del usuario del 2026-12-12).
+«Por mi cuenta» (lo que vende fuera de ChakraShop) y retiros del almacén (decisiones del usuario del 2026-12-12).
 
 - El borrador guarda lo cosechado (cantidad_cosechada) y el agricultor elige cuánto pone a la venta (PATCH stock): el
   resto le queda "fuera" para venderlo por su cuenta. Al publicar queda cantidad_publicada.
 - POST /productos/{id}/ventas-fuera registra lo que vendió por su cuenta (con o sin precio), sin tocar el stock y sin
-  pasar de lo que le queda fuera; se anula, no se borra.
+  pasar de lo que le queda por vender; se anula, no se borra. Un borrador que así queda vendido entero, sin nada en
+  ChakraShop, se cierra sin publicarse (2026-12-21), y anular una de sus ventas lo vuelve a abrir.
 - POST /productos/{id}/retiros saca stock del almacén en el acto (uno pendiente por producto); el admin lo entrega o
   cualquiera de los dos lo cancela (el admin con motivo) y la cantidad vuelve al stock. Lo entregado se suma a lo que
   el agricultor tiene fuera.
@@ -15,6 +16,7 @@ con un httpx.Client falso.
 """
 import json
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -26,6 +28,7 @@ import migraciones
 import retiros
 from comun.auth import verificar_token
 from comun.bandeja_salida import EventoSaliente
+from comun.conftest import token_de_prueba
 
 client = TestClient(main.app)
 AUTH = {"Authorization": "Bearer faketoken"}  # el valor no importa: verificar_token está reemplazado
@@ -168,10 +171,10 @@ def test_el_borrador_no_pone_mas_de_lo_cosechado_ni_una_cantidad_negativa(monkey
 
     de_mas = client.patch(f"/productos/{borrador.id}", json={"stock": 1001}, headers=AUTH)
     assert de_mas.status_code == 422
-    assert "Como mucho puedes poner 1000 kg" in de_mas.json()["detail"]
+    assert de_mas.json()["detail"] == "Como mucho puedes mandar 1000 kg al almacén: es lo que cosechaste."
     assert client.patch(f"/productos/{borrador.id}", json={"stock": -1}, headers=AUTH).status_code == 422
     assert _fila(borrador.id).stock == 1000
-    # 0 sí (2026-12-21, «Lo tengo yo»): todo lo tiene él. Publicar decide si puede salir así (test_lo_tengo_yo.py).
+    # 0 sí (2026-12-21): todo lo tiene él. Publicar decide si puede salir así (test_lo_tengo_yo.py).
     assert client.patch(f"/productos/{borrador.id}", json={"stock": 0}, headers=AUTH).status_code == 200
     assert _fila(borrador.id).stock == 0
 
@@ -184,7 +187,8 @@ def test_el_borrador_descuenta_lo_ya_vendido_fuera(monkeypatch):
 
     de_mas = client.patch(f"/productos/{borrador.id}", json={"stock": 800}, headers=AUTH)
     assert de_mas.status_code == 422
-    assert "Como mucho puedes poner 700 kg" in de_mas.json()["detail"]
+    assert de_mas.json()["detail"] == ("Como mucho puedes mandar 700 kg al almacén: cosechaste 1000 y ya anotaste 300 "
+                                       "vendidos por tu cuenta.")
     assert client.patch(f"/productos/{borrador.id}", json={"stock": 700}, headers=AUTH).status_code == 200
 
 
@@ -248,7 +252,15 @@ def test_no_se_vende_fuera_mas_de_lo_que_queda(monkeypatch):
     de_antes = _producto(productor_id=productor_id, cantidad_cosechada=None, cantidad_publicada=None)
     resp = _vender_fuera(de_antes.id, 1)
     assert resp.status_code == 422
-    assert "retíralo primero del almacén" in resp.json()["detail"]
+    assert resp.json()["detail"] == ("No te queda nada por vender de esta cosecha. Si quieres vender por tu cuenta lo que está "
+                                     "en el almacén, retíralo primero.")
+
+    # Lo que viaja al almacén todavía no se puede retirar; de lo agotado no hay nada más que decir.
+    viajando = _producto(productor_id=productor_id, estado="en_transito", stock=1000, cantidad_publicada=1000)
+    assert _vender_fuera(viajando.id, 1).json()["detail"].endswith(
+        "Lo que mandaste al almacén lo puedes retirar cuando llegue.")
+    agotado = _producto(productor_id=productor_id, stock=0, cantidad_publicada=1000)
+    assert _vender_fuera(agotado.id, 1).json()["detail"] == "No te queda nada por vender de esta cosecha."
 
 
 def test_anular_una_venta_fuera_devuelve_lo_vendido(monkeypatch):
@@ -269,6 +281,141 @@ def test_anular_una_venta_fuera_devuelve_lo_vendido(monkeypatch):
 
     _soy_productor(monkeypatch, uuid.uuid4())  # otro agricultor
     assert client.post(f"/productos/ventas-fuera/{venta_id}/anular", headers=AUTH).status_code == 403
+
+
+# ---------------------------------------------------------------- el borrador vendido entero por su cuenta se cierra
+
+def _borrador(productor_id, stock=0, cosechado=100):
+    borrador = _producto(productor_id=productor_id, estado="borrador", stock=stock, cantidad_cosechada=cosechado,
+                         cantidad_publicada=None)
+    db = main.SessionLocal()
+    try:
+        db.add(main.models.ProductoImagen(producto_id=borrador.id, url="https://ejemplo.test/papa.jpg"))
+        db.commit()
+    finally:
+        db.close()
+    return borrador
+
+
+def test_el_borrador_vendido_entero_por_su_cuenta_se_cierra_sin_publicarse(monkeypatch):
+    productor_id = uuid.uuid4()
+    borrador = _borrador(productor_id)
+    _soy_productor(monkeypatch, productor_id)
+
+    parte = _vender_fuera(borrador.id, 60, precio_unitario=2)
+    assert parte.json()["estado"] == "borrador"  # todavía le quedan 40
+    todo = _vender_fuera(borrador.id, 40, precio_unitario=1.5)
+
+    assert todo.status_code == 200, todo.text
+    assert todo.json()["estado"] == "cerrado"
+    fila = _fila(borrador.id)
+    assert (fila.estado, fila.fecha_publicacion, fila.cantidad_publicada, fila.stock) == ("cerrado", None, None, 0)
+    # Sus cuentas lo siguen viendo, con lo que ganó por su cuenta.
+    mio = next(p for p in client.get("/productos/mios", headers=AUTH).json() if p["id"] == str(borrador.id))
+    assert mio["estado"] == "cerrado"
+    assert (mio["fuera"]["vendido"], mio["fuera"]["ingreso"], mio["fuera"]["disponible"]) == (100, 180.0, 0)
+    # Nunca se publicó: ni en el catálogo ni en su página, aunque alguien tenga el enlace; su agricultor sí lo ve (el
+    # detalle lee la sesión por su cuenta: aquí hace falta un token firmado de verdad).
+    token = token_de_prueba(sub=str(uuid.uuid4()), rol="productor", exp=int(time.time()) + 600)
+    dueno = client.get(f"/productos/{borrador.id}", headers={"Authorization": f"Bearer {token}"})
+    assert dueno.status_code == 200, dueno.text
+    assert dueno.json()["estado"] == "cerrado"
+    main.app.dependency_overrides.pop(verificar_token, None)
+    assert str(borrador.id) not in {p["id"] for p in client.get("/productos").json()}
+    assert client.get(f"/productos/{borrador.id}").status_code == 404
+    assert client.get(f"/productos/{borrador.id}/unidades").json() == []
+
+
+def test_un_cerrado_no_se_edita_ni_se_publica_ni_se_manda_al_almacen(monkeypatch):
+    productor_id = uuid.uuid4()
+    borrador = _borrador(productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    assert _vender_fuera(borrador.id, 100).json()["estado"] == "cerrado"  # sin precio también: ya no lo tiene
+
+    for respuesta in (client.patch(f"/productos/{borrador.id}", json={"precio": 5}, headers=AUTH),
+                      client.patch(f"/productos/{borrador.id}/publicar", headers=AUTH)):
+        assert respuesta.status_code == 409
+        assert "Ya vendiste toda esta cosecha por tu cuenta" in respuesta.json()["detail"]
+    assert client.post(f"/productos/{borrador.id}/envios-almacen", json={"cantidad": 1}, headers=AUTH).status_code == 422
+    assert _vender_fuera(borrador.id, 1).status_code == 422
+    assert _retirar(borrador.id, 1).status_code == 409
+    assert _fila(borrador.id).estado == "cerrado"
+
+
+def test_no_se_cierra_un_borrador_con_algo_en_chakrashop(monkeypatch):
+    productor_id = uuid.uuid4()
+    con_almacen, con_oferta = _borrador(productor_id, stock=10), _borrador(productor_id)
+    db = main.SessionLocal()
+    db.add(main.models.OfertaDirecta(producto_id=con_oferta.id, productor_id=productor_id, stock=10, asignada=10))
+    db.commit()
+    db.close()
+    _soy_productor(monkeypatch, productor_id)
+
+    for borrador in (con_almacen, con_oferta):
+        venta = _vender_fuera(borrador.id, 90)
+        assert venta.status_code == 200, venta.text
+        assert (venta.json()["estado"], venta.json()["resumen"]["disponible"]) == ("borrador", 0)
+        assert _fila(borrador.id).estado == "borrador"
+    # Un producto publicado nunca se cierra así: se queda en el catálogo con lo que tenga en el almacén.
+    publicado = _producto(productor_id=productor_id)
+    assert _vender_fuera(publicado.id, 400).json()["estado"] == "disponible"
+
+
+def test_anular_una_venta_de_un_cerrado_lo_vuelve_a_abrir(monkeypatch):
+    productor_id = uuid.uuid4()
+    borrador = _borrador(productor_id)
+    _soy_productor(monkeypatch, productor_id)
+    _vender_fuera(borrador.id, 70)
+    venta_id = _vender_fuera(borrador.id, 30).json()["venta"]["id"]
+    assert _fila(borrador.id).estado == "cerrado"
+
+    resp = client.post(f"/productos/ventas-fuera/{venta_id}/anular", headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["estado"], resp.json()["resumen"]["disponible"]) == ("borrador", 30)
+    # Otra vez pendiente: puede repartir esos 30 y publicar, o volver a cerrarlo.
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": 30}, headers=AUTH).status_code == 200
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": 0}, headers=AUTH).status_code == 200
+    assert _vender_fuera(borrador.id, 30).json()["estado"] == "cerrado"
+
+
+def test_vender_y_anular_a_la_vez_no_se_traban_y_el_estado_cuadra(monkeypatch):
+    """Las dos toman primero el producto y después la venta: ninguna espera a la otra con las filas cruzadas, y el
+    borrador queda cerrado solo si de verdad no le queda nada."""
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    credenciales = main.HTTPAuthorizationCredentials(scheme="Bearer", credentials="faketoken")
+    for _ in range(5):
+        borrador = _borrador(productor_id)
+        primera = _vender_fuera(borrador.id, 60).json()["venta"]["id"]
+        salida, resultados = threading.Barrier(2), {}
+
+        def correr(nombre, accion):
+            db = main.SessionLocal()
+            try:
+                salida.wait()
+                accion(db)
+                resultados[nombre] = 200
+            except main.HTTPException as error:
+                resultados[nombre] = error.status_code
+            except Exception as error:  # noqa: BLE001 - un bloqueo mutuo se vería aquí
+                resultados[nombre] = repr(error)
+            finally:
+                db.close()
+
+        hilos = [
+            threading.Thread(target=correr, args=("anular", lambda db: main.anular_venta_fuera(
+                uuid.UUID(primera), db=db, usuario={}, credenciales=credenciales))),
+            threading.Thread(target=correr, args=("vender", lambda db: main.registrar_venta_fuera(
+                borrador.id, main.VentaFueraCrear(cantidad=40), db=db, usuario={}, credenciales=credenciales))),
+        ]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join()
+
+        assert resultados == {"anular": 200, "vender": 200}
+        assert (_fila(borrador.id).estado, _resumen(borrador.id)["disponible"]) == ("borrador", 60)
 
 
 def test_venta_fuera_valida_cantidad_precio_y_fecha(monkeypatch):

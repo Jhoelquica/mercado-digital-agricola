@@ -223,7 +223,8 @@ class ProductoActualizar(BaseModel):
     # None = no tocar; "" = borrarla.
     descripcion: str | None = None
     # Cuánto de la cosecha se pone a la venta en ChakraShop (el stock del borrador); el resto lo vende por su cuenta.
-    # None = no tocar. El tope (lo cosechado menos lo ya vendido fuera) lo comprueba el endpoint.
+    # None = no tocar. El tope (lo cosechado menos lo ya vendido por su cuenta y lo de su oferta directa) lo comprueba el
+    # endpoint.
     stock: int | None = None
 
     @field_validator("descripcion")
@@ -265,7 +266,8 @@ CANTIDAD_MAXIMA_LINEA = 1_000_000
 
 
 # De dónde sale lo que se compra (2026-12-21): del almacén (el stock del producto, lo de siempre) o de la oferta directa
-# del agricultor («Lo tengo yo», su propio stock). Un pedido es de un solo origen; sin origen, es del almacén.
+# del agricultor («En ChakraShop, lo entrego yo», su propio stock). Un pedido es de un solo origen; sin origen, es del
+# almacén.
 Origen = Literal["almacen", "directo"]
 
 
@@ -287,14 +289,15 @@ class EnvioAlmacenCrear(BaseModel):
     cantidad: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
 
 
-# ---- Venta fuera de ChakraShop y retiros del almacén (decisiones del 2026-12-12) ----
-VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS = 366   # una venta fuera de hace más de un año no se registra
+# ---- «Por mi cuenta» (lo que vende fuera de ChakraShop) y retiros del almacén (decisiones del 2026-12-12) ----
+VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS = 366   # una venta por su cuenta de hace más de un año no se registra
 NOTA_RETIRO_MAXIMO = 300
 HORAS_PERU = timedelta(hours=-5)           # Perú no cambia de hora: UTC-5 todo el año
 
 
 class VentaFueraCrear(BaseModel):
-    """Una venta fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué día."""
+    """Una venta «Por mi cuenta», fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué
+    día."""
     cantidad: float
     # Soles por unidad del producto. Sin precio, la venta solo cuenta la cantidad.
     precio_unitario: float | None = None
@@ -822,7 +825,7 @@ def listar_productos(db: Session = Depends(get_db)):
             "registro_produccion_id": p.registro_produccion_id,
             "unidades_alternativas": alternativas_a_la_venta(p, unidades_por_producto.get(str(p.id), [])),
             "unidades_permitidas": unidades_permitidas_de(p),
-            # «Lo tengo yo» (2026-12-21): stock es el del almacén; esto, lo que el agricultor entrega él mismo.
+            # «Directo del agricultor» (2026-12-21): stock es el del almacén; esto, lo que el agricultor entrega él mismo.
             "oferta_directa": ofertas_visibles.get(str(p.id)),
             "en_camino": en_camino.get(str(p.id)),
         }
@@ -901,17 +904,18 @@ def listar_mis_productos(
         for p in productos
     ]
 
-# ============ VENTA FUERA DE CHAKRASHOP Y RETIROS DEL ALMACÉN (decisiones del 2026-12-12) ============
+# ============ «POR MI CUENTA» Y RETIROS DEL ALMACÉN (decisiones del 2026-12-12) ============
 # Lo que le queda "fuera" de una cosecha al agricultor: lo que no puso a la venta aquí, más lo que retiró del almacén,
 # menos lo que ya registró como vendido por su cuenta. Las rutas van antes de GET /productos/{producto_id}: si no,
 # "/productos/retiros" la tomaría esa ruta como un id.
 
 def _quedo_fuera_de_la_cosecha(producto) -> int:
-    """Lo que el agricultor no puso a la venta en ChakraShop. En un borrador, lo cosechado menos su stock (lo que piensa
-    poner); ya publicado, lo cosechado menos lo que puso. 0 si no se sabe lo cosechado (productos de antes)."""
+    """Lo que el agricultor no puso a la venta en ChakraShop. En un borrador (o uno cerrado), lo cosechado menos su stock
+    (lo que piensa poner); ya publicado, lo cosechado menos lo que puso. 0 si no se sabe lo cosechado (productos de
+    antes)."""
     if producto.cantidad_cosechada is None:
         return 0
-    puesta = producto.stock if producto.estado == "borrador" else producto.cantidad_publicada
+    puesta = producto.stock if producto.estado in models.SIN_PUBLICAR else producto.cantidad_publicada
     if puesta is None:
         return 0
     return max(0, producto.cantidad_cosechada - puesta)
@@ -1001,7 +1005,7 @@ def resumenes_fuera(db: Session, productos) -> dict:
         resultado[clave] = {
             "quedo_fuera": quedo,          # de la cosecha, lo que no mandó al almacén al publicar
             "retirado": retirado,          # lo que sacó del almacén (retiros entregados)
-            "vendido": round(vendido, 2),  # lo registrado como vendido fuera (sin las anuladas)
+            "vendido": round(vendido, 2),  # lo que anotó como vendido por su cuenta (sin las anuladas)
             "enviado_al_almacen": enviado,  # lo que mandó después de publicar («Mandar al almacén»)
             # «Te queda por vender»
             "disponible": round(max(0.0, quedo + retirado - vendido - enviado - asignada), 2),
@@ -1012,7 +1016,7 @@ def resumenes_fuera(db: Session, productos) -> dict:
             "retiro_pendiente": {"id": str(pendiente.id), "cantidad": pendiente.cantidad,
                                  "fecha_solicitud": pendiente.fecha_solicitud,
                                  "fecha_recojo": pendiente.fecha_recojo} if pendiente else None,
-            "oferta_directa": _oferta_salida(oferta) if oferta else None,  # «Lo tengo yo»
+            "oferta_directa": _oferta_salida(oferta) if oferta else None,  # «En ChakraShop, lo entrego yo»
             "envio_en_camino": _envio_salida(envio) if envio else None,
         }
     return resultado
@@ -1024,9 +1028,9 @@ def _numero_legible(valor) -> str:
 
 
 def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
-    """Cuánto de la cosecha manda el agricultor al almacén al publicar: 0 si todo lo tiene él (para su oferta directa o
-    para venderlo por su cuenta) y, como mucho, lo cosechado menos lo que ya registró como vendido fuera y lo que puso en
-    su oferta directa (eso ya no lo puede mandar)."""
+    """«En ChakraShop, desde el almacén»: cuánto de la cosecha manda el agricultor al publicar. 0 si todo lo tiene él (para
+    entregarlo él mismo o para venderlo por su cuenta) y, como mucho, lo cosechado menos lo que ya anotó como vendido por
+    su cuenta y lo que puso en su oferta directa (eso ya no lo puede mandar)."""
     unidad = producto.unidad_medida or "kg"
     if producto.cantidad_cosechada is None:
         raise HTTPException(status_code=422, detail="Este borrador no guarda cuánto se cosechó: no se puede cambiar la cantidad.")
@@ -1037,17 +1041,14 @@ def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
     ofrecido = resumen["oferta_directa"]["asignada"] if resumen["oferta_directa"] else 0
     maximo = math.floor(producto.cantidad_cosechada - vendido - ofrecido)
     if stock > maximo:
-        partes = []
+        partes = [f"cosechaste {producto.cantidad_cosechada}"]
         if vendido:
-            partes.append(f"ya registraste {_numero_legible(vendido)} como vendidos fuera")
+            partes.append(f"ya anotaste {_numero_legible(vendido)} vendidos por tu cuenta")
         if ofrecido:
-            partes.append(f"ofreces {ofrecido} para entregarlos tú")
-        if partes:
-            detalle = (f"Como mucho puedes poner {max(maximo, 0)} {unidad}: cosechaste {producto.cantidad_cosechada} "
-                       f"y {' y '.join(partes)}.")
-        else:
-            detalle = f"Como mucho puedes poner {maximo} {unidad}: es lo que cosechaste."
-        raise HTTPException(status_code=422, detail=detalle)
+            partes.append(f"pusiste {ofrecido} en «En ChakraShop, lo entrego yo»")
+        porque = "es lo que cosechaste" if len(partes) == 1 else f"{', '.join(partes[:-1])} y {partes[-1]}"
+        raise HTTPException(status_code=422,
+                            detail=f"Como mucho puedes mandar {max(maximo, 0)} {unidad} al almacén: {porque}.")
     return stock
 
 
@@ -1079,8 +1080,8 @@ def _producto_del_productor(db: Session, producto_id, productor_id: str, bloquea
 
 
 def _fecha_de_venta_valida(fecha: date | None) -> datetime:
-    """El día de la venta fuera: hoy si no se dice; nunca en el futuro (un día de margen por la hora del celular) ni de
-    hace más de un año."""
+    """El día de la venta por su cuenta: hoy si no se dice; nunca en el futuro (un día de margen por la hora del celular)
+    ni de hace más de un año."""
     hoy = (datetime.utcnow() + HORAS_PERU).date()
     fecha = fecha or hoy
     if fecha > hoy + timedelta(days=1):
@@ -1149,8 +1150,9 @@ def fuera_de_un_producto(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    """El agricultor: lo que tiene fuera de ChakraShop de este producto, sus ventas fuera (también las anuladas), sus
-    retiros del almacén y lo que mandó al almacén (cada envío, con lo que llegó), de lo más nuevo a lo más viejo."""
+    """El agricultor, «Por mi cuenta»: lo que le queda por vender de este producto, las ventas que anotó (también las
+    anuladas), sus retiros del almacén y lo que mandó al almacén (cada envío, con lo que llegó), de lo más nuevo a lo más
+    viejo."""
     productor_id = _productor_id_del_token(credenciales)
     producto = _producto_del_productor(db, producto_id, productor_id)
     ventas = db.query(models.VentaFuera).filter(models.VentaFuera.producto_id == producto.id).order_by(
@@ -1167,6 +1169,38 @@ def fuera_de_un_producto(
     }
 
 
+def _no_queda_por_vender(producto, resumen: dict) -> str:
+    """El 422 de una venta por su cuenta que no alcanza: qué le queda y, si lo que falta está en ChakraShop, qué hacer
+    primero. Una venta por su cuenta nunca toca lo que puso en ChakraShop (decisión del 2026-12-21)."""
+    unidad = producto.unidad_medida or "kg"
+    disponible = resumen["disponible"]
+    if disponible > 0:
+        partes = [f"Solo te quedan {_numero_legible(disponible)} {unidad} por vender."]
+    else:
+        partes = ["No te queda nada por vender de esta cosecha."]
+    if (producto.stock or 0) > 0:
+        if producto.estado == "borrador":
+            partes.append(f"Pusiste {producto.stock} {unidad} en «En ChakraShop, desde el almacén»: si vendiste de ahí, "
+                          "baja primero esa cantidad.")
+        elif producto.estado == "en_transito":
+            partes.append("Lo que mandaste al almacén lo puedes retirar cuando llegue.")
+        else:
+            partes.append("Si quieres vender por tu cuenta lo que está en el almacén, retíralo primero.")
+    oferta = resumen["oferta_directa"]
+    if oferta and oferta["stock"] > 0:
+        partes.append(f"Tienes {oferta['stock']} {unidad} en «En ChakraShop, lo entrego yo»: si vendiste de ahí, bájalos "
+                      "primero.")
+    return " ".join(partes)
+
+
+def _se_vendio_todo_por_su_cuenta(producto, resumen: dict) -> bool:
+    """Un borrador sin nada en ChakraShop (ni al almacén ni en su oferta directa) y sin nada por vender: ya no hay qué
+    publicar, así que se cierra (decisión del 2026-12-21)."""
+    oferta = resumen["oferta_directa"]
+    return (producto.estado == "borrador" and (producto.stock or 0) <= 0 and not (oferta and oferta["asignada"])
+            and resumen["vendido"] > 0 and resumen["disponible"] <= 0)
+
+
 @app.post("/productos/{producto_id}/ventas-fuera")
 def registrar_venta_fuera(
         producto_id: uuid.UUID,
@@ -1175,30 +1209,26 @@ def registrar_venta_fuera(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    """El agricultor registra una venta hecha por su cuenta, de lo que le queda fuera de ChakraShop. No toca el stock.
+    """«Por mi cuenta»: el agricultor anota una venta hecha fuera de ChakraShop, de lo que le queda por vender. No toca el
+    stock ni su oferta directa. Si con eso un borrador quedó vendido entero y sin nada en ChakraShop, se cierra: sale de
+    los pendientes sin publicarse (estado, en la respuesta, lo dice).
     La fila del producto se bloquea: dos registros a la vez no pueden vender dos veces lo mismo."""
     productor_id = _productor_id_del_token(credenciales)
     fecha = _fecha_de_venta_valida(datos.fecha_venta)
     producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
     resumen = resumenes_fuera(db, [producto])[str(producto.id)]
-    disponible = resumen["disponible"]
-    unidad = producto.unidad_medida or "kg"
-    if datos.cantidad > disponible:
-        if disponible <= 0:
-            detalle = ("No te queda nada de esta cosecha fuera de ChakraShop. Lo que está a la venta aquí no se registra "
-                       "como venta fuera: si quieres venderlo por tu cuenta, retíralo primero del almacén.")
-        else:
-            detalle = f"Solo te quedan {_numero_legible(disponible)} {unidad} fuera de ChakraShop."
-        if resumen["oferta_directa"] and resumen["oferta_directa"]["stock"] > 0:
-            # Una venta por su cuenta nunca toca su oferta directa (decisión del 2026-12-21): primero la baja.
-            detalle += " Lo que ofreces para entregarlo tú tampoco: bájalo primero de tu oferta."
-        raise HTTPException(status_code=422, detail=detalle)
+    if datos.cantidad > resumen["disponible"]:
+        raise HTTPException(status_code=422, detail=_no_queda_por_vender(producto, resumen))
     venta = models.VentaFuera(producto_id=producto.id, productor_id=producto.productor_id, cantidad=datos.cantidad,
                               precio_unitario=datos.precio_unitario, fecha_venta=fecha)
     db.add(venta)
+    db.flush()  # el resumen de abajo ya cuenta esta venta
+    if _se_vendio_todo_por_su_cuenta(producto, resumenes_fuera(db, [producto])[str(producto.id)]):
+        producto.estado = "cerrado"
     db.commit()
     db.refresh(venta)
-    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)],
+            "estado": producto.estado}
 
 
 @app.post("/productos/ventas-fuera/{venta_id}/anular")
@@ -1208,20 +1238,27 @@ def anular_venta_fuera(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    """El agricultor anula una venta fuera mal registrada (no se borra: queda anulada). Lo vendido vuelve a lo que tiene
-    fuera."""
+    """El agricultor anula una venta por su cuenta mal anotada (no se borra: queda anulada). Lo vendido vuelve a «Te queda
+    por vender», y un borrador que se había cerrado se vuelve a abrir.
+    Las filas se bloquean en el orden de siempre: el producto y después la venta (al anotar una, el producto también va
+    primero)."""
     productor_id = _productor_id_del_token(credenciales)
-    venta = db.query(models.VentaFuera).filter(models.VentaFuera.id == venta_id).with_for_update().first()
+    venta = db.query(models.VentaFuera).filter(models.VentaFuera.id == venta_id).first()
     if not venta:
         raise HTTPException(status_code=404, detail="Venta no encontrada")
     if str(venta.productor_id) != productor_id:
         raise HTTPException(status_code=403, detail="Esta venta no es tuya")
+    producto = _producto_del_productor(db, venta.producto_id, productor_id, bloquear=True)
+    venta = db.query(models.VentaFuera).filter(
+        models.VentaFuera.id == venta_id).with_for_update().populate_existing().first()
     if venta.anulada_en is not None:
         raise HTTPException(status_code=409, detail="Esta venta ya estaba anulada")
     venta.anulada_en = datetime.utcnow()
+    if producto.estado == "cerrado":
+        producto.estado = "borrador"
     db.commit()
-    producto = db.query(models.Producto).filter(models.Producto.id == venta.producto_id).first()
-    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)]}
+    return {"venta": _venta_fuera_salida(venta), "resumen": resumenes_fuera(db, [producto])[str(producto.id)],
+            "estado": producto.estado}
 
 
 @app.post("/productos/{producto_id}/retiros")
@@ -1347,7 +1384,7 @@ def entregar_retiro(
     return _retiro_salida(retiro, producto)
 
 
-# ============ «LO TENGO YO»: OFERTA DIRECTA Y ENVÍOS AL ALMACÉN (decisiones del 2026-12-21) ============
+# ============ «EN CHAKRASHOP, LO ENTREGO YO»: OFERTA DIRECTA, Y ENVÍOS AL ALMACÉN (decisiones del 2026-12-21) ============
 # Van antes de GET /productos/{producto_id}, que tomaría "venta-directa" o "envios-almacen" como un id.
 
 @app.get("/productos/venta-directa")
@@ -1373,10 +1410,11 @@ def cambiar_oferta_directa(
         usuario: dict = Depends(requiere_rol("productor")),
         credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    """«Lo tengo yo»: cuánto ofrece el agricultor para entregarlo él mismo (0 = quitar la oferta). Lo que sube sale de
-    «Te queda por vender»; lo que baja vuelve ahí. Lo ya vendido no se toca: si de 100 se vendieron 30 y pone 20, quedan
-    20 a la venta y 50 vuelven a lo suyo. Se puede preparar en el borrador y con la venta directa cerrada (los
-    compradores la ven recién cuando se abre).
+    """«En ChakraShop, lo entrego yo»: cuánto ofrece el agricultor para entregarlo él mismo (0 = quitar la oferta). Lo que
+    sube sale de «Te queda por vender»; lo que baja vuelve ahí. Lo ya vendido no se toca: si de 100 se vendieron 30 y pone
+    20, quedan 20 a la venta y 50 vuelven a lo suyo. Se puede preparar en el borrador.
+    Con el interruptor apagado no se puede subir («Por ahora no disponible»), pero lo que ya ofrecía se baja o se quita
+    cuando quiera.
     El producto se bloquea primero (y después la oferta, como al descontar un pedido): una venta por su cuenta, un pedido
     directo o un «Mandar al almacén» a la vez no pueden usar dos veces lo mismo."""
     productor_id = _productor_id_del_token(credenciales)
@@ -1385,9 +1423,13 @@ def cambiar_oferta_directa(
         models.OfertaDirecta.producto_id == producto.id).with_for_update().first()
     diferencia = datos.cantidad - (oferta.stock if oferta else 0)
     if diferencia > 0:
+        if not ofertas.venta_directa_activa():
+            raise HTTPException(status_code=409, detail="«En ChakraShop, lo entrego yo» por ahora no está disponible. Lo que "
+                                                        "ya pusiste ahí sí lo puedes bajar o quitar.")
         queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
         if diferencia > queda:
-            raise HTTPException(status_code=422, detail=_no_alcanza(queda, producto.unidad_medida or "kg", "agregar a tu oferta"))
+            raise HTTPException(status_code=422, detail=_no_alcanza(
+                queda, producto.unidad_medida or "kg", "agregar en «En ChakraShop, lo entrego yo»"))
     if oferta is None and datos.cantidad > 0:
         oferta = models.OfertaDirecta(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
                                       stock=0, asignada=0)
@@ -1502,8 +1544,9 @@ def busquedas_populares(db: Session = Depends(get_db)):
     return [{"termino": termino, "total": total} for termino, total in resultados]
 
 def _puede_ver_el_borrador(producto, usuario, credenciales) -> bool:
-    """Un borrador (todavía sin publicar: sin precio confirmado, sin imagen, sin revisión del productor) lo ven
-    solo su productor y el admin. Antes GET /productos/{id} lo devolvía a cualquiera que conociera el id."""
+    """Un borrador (todavía sin publicar: sin precio confirmado, sin imagen, sin revisión del productor) o uno cerrado
+    (nunca se publicó) lo ven solo su productor y el admin. Antes GET /productos/{id} lo devolvía a cualquiera que
+    conociera el id."""
     if usuario is None:
         return False
     if usuario.get("rol") == "admin":
@@ -1526,13 +1569,14 @@ def obtener_producto(
     cacheado = cache.obtener(clave)
     # Un borrador nunca se sirve desde la caché (ni se guarda en ella): esa respuesta la comparten todos los
     # visitantes. Una entrada sin "estado" es de antes de que el detalle lo trajera: se ignora por si era un borrador.
-    if cacheado is not None and cacheado.get("estado") not in (None, "borrador"):
+    if cacheado is not None and cacheado.get("estado") not in (None, *models.SIN_PUBLICAR):
         return cacheado
 
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
-    if producto.estado == "borrador" and not _puede_ver_el_borrador(producto, usuario, credenciales):
+    sin_publicar = producto.estado in models.SIN_PUBLICAR
+    if sin_publicar and not _puede_ver_el_borrador(producto, usuario, credenciales):
         # 404 y no 403: a quien no es el dueño no se le confirma ni que existe
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
@@ -1579,9 +1623,9 @@ def obtener_producto(
         "unidades_permitidas": unidades_permitidas_de(producto),
     }
     ofertas_visibles, en_camino = _ofertas_y_envios_visibles(db, [producto.id])
-    resultado["oferta_directa"] = ofertas_visibles.get(producto_id) if producto.estado != "borrador" else None
+    resultado["oferta_directa"] = ofertas_visibles.get(producto_id) if not sin_publicar else None
     resultado["en_camino"] = en_camino.get(producto_id)
-    if producto.estado != "borrador":
+    if not sin_publicar:
         cache.guardar(clave, resultado)
     return resultado
 
@@ -1711,6 +1755,12 @@ def descontar_stock(producto_id: str, datos: DescontarStock, x_servicio_secreto:
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))
     return producto
 
+# Lo que se le dice a quien quiere editar o publicar un borrador que ya se cerró (por ejemplo, desde una pantalla abierta
+# de antes).
+CERRADO_POR_VENDIDO = ("Ya vendiste toda esta cosecha por tu cuenta, así que se cerró sin publicarse. Si te equivocaste, "
+                       "anula la venta en «Mis productos» y vuelve a tus borradores.")
+
+
 @app.patch("/productos/{producto_id}")
 def actualizar_producto(
         producto_id: str,
@@ -1725,8 +1775,8 @@ def actualizar_producto(
     resuelve acá.
 
     stock (2026-12-17): cuánto de la cosecha manda al almacén (2026-12-21: puede ser 0); el resto lo tiene él. La fila se
-    bloquea (después de preguntarle a Productores) para que una venta fuera o un cambio de su oferta directa a la vez no
-    dejen usar dos veces lo mismo."""
+    bloquea (después de preguntarle a Productores) para que una venta por su cuenta o un cambio de su oferta directa a la
+    vez no dejen usar dos veces lo mismo."""
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
@@ -1743,6 +1793,8 @@ def actualizar_producto(
     producto = db.query(models.Producto).filter(
         models.Producto.id == producto_id).with_for_update().populate_existing().first()
 
+    if producto.estado == "cerrado":
+        raise HTTPException(status_code=409, detail=CERRADO_POR_VENDIDO)
     if producto.estado != "borrador":
         raise HTTPException(status_code=400, detail="Solo se puede editar un producto mientras está en borrador")
 
@@ -1775,7 +1827,8 @@ def listar_unidades_alternativas(
     # sin 404 si el producto no existe, simplemente no hay filas que devolver. Las de un borrador solo las
     # ve su productor (o el admin): para el resto, como si no hubiera ninguna.
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
-    if producto is not None and producto.estado == "borrador" and not _puede_ver_el_borrador(producto, usuario, credenciales):
+    if (producto is not None and producto.estado in models.SIN_PUBLICAR
+            and not _puede_ver_el_borrador(producto, usuario, credenciales)):
         return []
     return db.query(models.UnidadAlternativa).filter(
         models.UnidadAlternativa.producto_id == producto_id
@@ -1936,6 +1989,8 @@ def publicar_producto(
     producto = db.query(models.Producto).filter(
         models.Producto.id == producto_id).with_for_update().populate_existing().first()
 
+    if producto.estado == "cerrado":
+        raise HTTPException(status_code=409, detail=CERRADO_POR_VENDIDO)
     if producto.estado != "borrador":
         raise HTTPException(status_code=400, detail="Este producto ya está publicado")
 
@@ -1960,10 +2015,12 @@ def publicar_producto(
         unidad = producto.unidad_medida or "kg"
         if not ofertas.venta_directa_activa():
             raise HTTPException(status_code=400,
-                                detail=f"Por ahora todo lo que vendes en ChakraShop pasa por el almacén: manda al menos 1 {unidad}.")
+                                detail=f"Para publicar, manda al menos 1 {unidad} al almacén: «En ChakraShop, lo entrego yo» "
+                                       f"por ahora no está disponible.")
         if oferta is None or oferta.stock <= 0:
             raise HTTPException(status_code=400,
-                                detail="Pon algo a la venta: mándalo al almacén u ofrécelo para entregarlo tú.")
+                                detail="Para publicar, pon una parte en ChakraShop: desde el almacén o entregándola tú. Si vas "
+                                       "a vender todo por tu cuenta, no hace falta publicar.")
         producto.estado = "disponible"
     else:
         # No pasa directo a "disponible": lo del almacén todavía tiene que viajar hasta allá. Queda "en_transito" —
