@@ -294,11 +294,12 @@ def test_no_se_ofrece_mas_de_lo_que_le_queda(monkeypatch):
 
     de_mas = _ofrecer(producto.id, 401)
     assert de_mas.status_code == 422
-    assert "Solo te quedan 400 kg por vender" in de_mas.json()["detail"]
+    assert de_mas.json()["detail"] == "Solo te quedan 400 kg por vender: es lo más que puedes agregar a tu oferta."
     assert _oferta(producto.id) is None
     assert _ofrecer(producto.id, 400).status_code == 200
     nada = _ofrecer(producto.id, 401)
-    assert nada.status_code == 422 and "No te queda nada por vender" in nada.json()["detail"]
+    assert nada.status_code == 422
+    assert nada.json()["detail"] == "No te queda nada por vender de esta cosecha para agregar a tu oferta."
     assert _ofrecer(producto.id, 10).status_code == 200  # bajar siempre se puede
     assert _ofrecer(producto.id, -1).status_code == 422
 
@@ -494,7 +495,8 @@ def test_mandar_al_almacen_solo_de_lo_que_le_queda_y_uno_a_la_vez(monkeypatch):
     assert _ofrecer(producto.id, 300).status_code == 200  # le quedan 100
 
     de_mas = _mandar(producto.id, 101)
-    assert de_mas.status_code == 422 and "Solo te quedan 100 kg por vender" in de_mas.json()["detail"]
+    assert de_mas.status_code == 422
+    assert de_mas.json()["detail"] == "Solo te quedan 100 kg por vender: es lo más que puedes mandar al almacén."
     resp = _mandar(producto.id, 80)
     assert resp.status_code == 200, resp.text
     assert resp.json()["envio"]["cantidad"] == 80 and resp.json()["envio"]["estado"] == "en_camino"

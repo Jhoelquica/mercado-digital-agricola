@@ -1052,10 +1052,10 @@ def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
 
 
 def _no_alcanza(queda: float, unidad: str, para: str) -> str:
-    """El 422 de cuando se quiere comprometer más de lo que le queda por vender."""
+    """El 422 de cuando se quiere comprometer más de lo que le queda por vender (para: "mandar al almacén"...)."""
     if queda <= 0:
-        return f"No te queda nada por vender de esta cosecha: no puedes {para}."
-    return f"Solo te quedan {_numero_legible(queda)} {unidad} por vender: no puedes {para} más que eso."
+        return f"No te queda nada por vender de esta cosecha para {para}."
+    return f"Solo te quedan {_numero_legible(queda)} {unidad} por vender: es lo más que puedes {para}."
 
 
 def _productor_id_del_token(credenciales: HTTPAuthorizationCredentials) -> str:
@@ -1387,7 +1387,7 @@ def cambiar_oferta_directa(
     if diferencia > 0:
         queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
         if diferencia > queda:
-            raise HTTPException(status_code=422, detail=_no_alcanza(queda, producto.unidad_medida or "kg", "ofrecer más"))
+            raise HTTPException(status_code=422, detail=_no_alcanza(queda, producto.unidad_medida or "kg", "agregar a tu oferta"))
     if oferta is None and datos.cantidad > 0:
         oferta = models.OfertaDirecta(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
                                       stock=0, asignada=0)
@@ -1424,7 +1424,7 @@ def mandar_al_almacen(
         raise ya_viaja
     queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
     if datos.cantidad > queda:
-        raise HTTPException(status_code=422, detail=_no_alcanza(queda, unidad, "mandar más al almacén"))
+        raise HTTPException(status_code=422, detail=_no_alcanza(queda, unidad, "mandar al almacén"))
     envio = models.EnvioAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
                                 cantidad=datos.cantidad, al_publicar=False, estado="en_camino",
                                 solicitado_por=usuario.get("sub"))
