@@ -2,8 +2,8 @@
 
 - El interruptor de la venta directa (venta_directa_activa) está APAGADO por defecto. Apagado, los compradores no ven
   las ofertas directas y ningún pedido descuenta de ellas, aunque llegue por la API. El agricultor sí puede preparar la
-  suya. Se enciende con la variable de entorno VENTA_DIRECTA_ACTIVA=true (en Productos y en Pedidos) cuando estén las
-  pantallas del comprador y se hayan probado en el navegador.
+  suya. Es la variable de entorno VENTA_DIRECTA_ACTIVA, que Productos y Pedidos leen de una sola ConfigMap
+  (k8s/venta-directa.yaml). Se enciende cuando estén las pantallas del comprador y se hayan probado en el navegador.
 - Cuando una oferta sale a la venta de verdad (producto publicado, con stock y la venta directa abierta) se sella una
   vez en la cadena de certificación el bloque venta_directa: lo que se compre así no pasa por el almacén. Idempotente por
   oferta en Certificación (la referencia es el id de la oferta).

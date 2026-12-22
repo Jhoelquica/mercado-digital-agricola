@@ -33,6 +33,9 @@ Qué comprueba:
     un pago por pedido, un cargo de Culqi por pago, un retiro pendiente, una oferta directa y un envío al almacén en
     camino por producto, y un sello por referencia en la cadena (FALLA si falta alguno).
   - Transferencias: ninguna lleva más de HORAS_MAX_REVISION (12) horas en revisión esperando al admin (AVISO si no).
+  - Venta directa (en el clúster o en compose): todas las copias de Productos y de Pedidos ven el mismo interruptor
+    (FALLA si no); si la ConfigMap venta-directa ya dice otra cosa, falta reiniciarlos (AVISO). Y los dos la leen de esa
+    ConfigMap: ninguno tiene un valor propio, aunque hoy coincida (FALLA si no).
   - Opcional: si defines VERIFICAR_EMAIL y VERIFICAR_PASSWORD (variables de entorno, nunca por línea de comandos) prueba el login.
 
 Código de salida: 0 = todo bien (los AVISO no cuentan), 1 = hay al menos un FALLA.
@@ -52,6 +55,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -444,6 +448,68 @@ def comprobar_indices(consultar, donde):
               not faltan, f"{total} de {total}", "faltan: " + ", ".join(faltan))
 
 
+# El interruptor de la venta directa del agricultor (k8s/venta-directa.yaml): Productos muestra las ofertas directas y
+# descuenta de ellas, y Pedidos acepta esos pedidos. Si no ven el mismo valor, el catálogo muestra ofertas que no se
+# pueden comprar, o Pedidos acepta pedidos que Productos rechaza. Es una variable de entorno: cada copia ve la que había
+# al arrancar, así que se mira dentro de cada una, no en el manifiesto.
+INTERRUPTOR_VENTA_DIRECTA = "VENTA_DIRECTA_ACTIVA"
+SERVICIOS_DEL_INTERRUPTOR = ("productos", "pedidos")
+SIN_LA_VARIABLE = "(sin la variable)"
+VER_EL_INTERRUPTOR = ["sh", "-c", f'printenv {INTERRUPTOR_VENTA_DIRECTA} || echo "{SIN_LA_VARIABLE}"']
+REINICIAR_LOS_DOS = "kubectl rollout restart deployment/productos deployment/pedidos"
+
+
+def comprobar_interruptor(vistos, donde, reiniciar, en_la_configmap=None):
+    """vistos: {servicio: [lo que ve cada copia en marcha]}, con None si no se pudo mirar en una. FALLA si no todas ven el
+    mismo valor. AVISO si todas ven lo mismo pero la ConfigMap ya dice otra cosa: se cambió sin reiniciar."""
+    nombre = f"{donde}: Productos y Pedidos ven el mismo interruptor de la venta directa ({INTERRUPTOR_VENTA_DIRECTA})"
+
+    def resumen(copias):
+        cuenta = {v: copias.count(v) for v in sorted(set(copias), key=str)}
+        return ", ".join(f"{'no se pudo leer' if v is None else v} ×{n}" for v, n in cuenta.items()) or "ninguna copia en marcha"
+
+    detalle = "; ".join(f"{servicio}: {resumen(vistos.get(servicio) or [])}" for servicio in SERVICIOS_DEL_INTERRUPTOR)
+    valores = {v for servicio in SERVICIOS_DEL_INTERRUPTOR for v in (vistos.get(servicio) or [None])}
+    if len(valores) != 1 or valores & {None, SIN_LA_VARIABLE}:
+        return registrar("FALLA", nombre, f"{detalle}. Se lee solo al arrancar: {reiniciar}")
+    valor = valores.pop()
+    if en_la_configmap is not None and en_la_configmap != valor:
+        return registrar("AVISO", nombre, f"todas ven {valor}, pero la ConfigMap venta-directa ya dice {en_la_configmap}: "
+                                          f"falta reiniciar los dos ({reiniciar})")
+    registrar("OK", nombre, f"{valor} en {sum(len(vistos[s]) for s in SERVICIOS_DEL_INTERRUPTOR)} copias")
+
+
+def interruptor_en_los_pods(pods, contexto_k):
+    """{servicio: [lo que ve cada pod en marcha]}, mirando dentro de cada uno (a la vez: son varios kubectl exec)."""
+    copias = [(p["metadata"]["labels"]["app"], p["metadata"]["name"]) for p in pods
+              if (p["metadata"].get("labels") or {}).get("app") in SERVICIOS_DEL_INTERRUPTOR
+              and p["status"].get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")]
+
+    def mirar(copia):
+        servicio, pod = copia
+        salida, _ = kubectl(["exec", pod, "-c", servicio, "--"] + VER_EL_INTERRUPTOR, contexto_k)
+        return servicio, salida.strip() if salida is not None else None
+
+    vistos = {servicio: [] for servicio in SERVICIOS_DEL_INTERRUPTOR}
+    with ThreadPoolExecutor(max_workers=max(1, len(copias))) as a_la_vez:
+        for servicio, valor in a_la_vez.map(mirar, copias):
+            vistos[servicio].append(valor)
+    return vistos
+
+
+def con_interruptor_propio(deploys):
+    """Los servicios cuyo Deployment no lee el interruptor de la ConfigMap venta-directa (por ejemplo, después de un
+    kubectl set env). Aunque hoy coincidan, el próximo cambio de la ConfigMap no les llegaría."""
+    lo_leen = set()
+    for d in deploys:
+        for contenedor in d["spec"]["template"]["spec"]["containers"]:
+            for variable in contenedor.get("env") or []:
+                de_la_configmap = (variable.get("valueFrom") or {}).get("configMapKeyRef") or {}
+                if variable["name"] == INTERRUPTOR_VENTA_DIRECTA and de_la_configmap.get("name") == "venta-directa":
+                    lo_leen.add(d["metadata"]["name"])
+    return [servicio for servicio in SERVICIOS_DEL_INTERRUPTOR if servicio not in lo_leen]
+
+
 def main():
     ap = argparse.ArgumentParser(description="Verifica un despliegue de Chakra Shop (solo lectura).")
     ap.add_argument("--base", default="http://localhost:8000", help="URL del sitio/gateway (por defecto el clúster local)")
@@ -610,12 +676,21 @@ def main():
                       "sin contar los arranques ni los reinicios del nodo", "; ".join(r["tras_listo"][:6]), "AVISO")
             registrar("INFO", "Kubernetes: reinicios acumulados desde que se creó cada pod",
                       f"{r['total']} (solo un dato: cada reinicio de Docker Desktop suma uno por contenedor)")
+            configmap, error = kubectl(["get", "configmap", "venta-directa", "-o",
+                                        f"jsonpath={{.data.{INTERRUPTOR_VENTA_DIRECTA}}}"], contexto_k)
+            if configmap is None:
+                registrar("FALLA", "Kubernetes: ConfigMap venta-directa (el interruptor de la venta directa)", error)
+            comprobar_interruptor(interruptor_en_los_pods(pods, contexto_k), "Kubernetes", REINICIAR_LOS_DOS, configmap)
         salida, error = kubectl(["get", "deploy", "-o", "json"], contexto_k)
         if salida is not None:
             deploys = json.loads(salida)["items"]
             malos = [f"{d['metadata']['name']} {d['status'].get('readyReplicas', 0)}/{d['spec']['replicas']}"
                      for d in deploys if d["status"].get("readyReplicas", 0) != d["spec"]["replicas"]]
             comprobar("Kubernetes: réplicas listas = réplicas deseadas en todos los Deployment", not malos, "", ", ".join(malos))
+            propios = con_interruptor_propio(deploys)
+            comprobar("Kubernetes: Productos y Pedidos leen ese interruptor de la ConfigMap venta-directa", not propios, "",
+                      f"tienen un valor propio o ninguno: {', '.join(propios)}. Reiniciar no lo arregla: kubectl set env "
+                      f"deployment/<servicio> {INTERRUPTOR_VENTA_DIRECTA}- y volver a aplicar su manifiesto")
             redis = next((d for d in deploys if d["metadata"]["name"] == "redis"), {})
             comprobar_redis_sin_persistencia(lambda args: kubectl(["exec", "deploy/redis", "--"] + args, contexto_k),
                                              "Kubernetes", redis.get("spec", {}).get("template", {}).get("spec", {}).get("volumes") or [])
@@ -670,6 +745,13 @@ def main():
                     return (r.stdout, None) if r.returncode == 0 else (None, (r.stderr.strip() or "no respondió")[:120])
 
                 comprobar_redis_sin_persistencia(en_redis, "Compose")
+                vistos = {}
+                for servicio in SERVICIOS_DEL_INTERRUPTOR:
+                    r = subprocess.run(["docker", "compose", "exec", "-T", servicio] + VER_EL_INTERRUPTOR, capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=60,
+                                       cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+                    vistos[servicio] = [r.stdout.strip() if r.returncode == 0 else None]
+                comprobar_interruptor(vistos, "Compose", "docker compose up -d --force-recreate productos pedidos")
                 comprobar_conciliacion(conciliacion.consultar_en_compose(), "Compose", "compose")
                 comprobar_indices(conciliacion.consultar_en_compose(), "Compose")
 

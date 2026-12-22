@@ -192,11 +192,13 @@ spec:
                 secretKeyRef:
                   name: credenciales-app
                   key: PRODUCTOS_A_CERTIFICACION_SECRETO
-            # «Lo tengo yo» (2026-12-21): la venta directa del agricultor. APAGADA hasta que estén las pantallas del
-            # comprador y se prueben en el navegador; apagada, nadie ve ni compra de las ofertas directas, aunque el
-            # pedido llegue por la API. Se enciende aquí y en k8s/pedidos.yaml a la vez (ver productos/ofertas.py).
+            # El interruptor de la venta directa del agricultor (ver productos/ofertas.py). No se escribe aquí: sale de la
+            # ConfigMap venta-directa (k8s/venta-directa.yaml), la misma que lee Pedidos.
             - name: VENTA_DIRECTA_ACTIVA
-              value: "false"
+              valueFrom:
+                configMapKeyRef:
+                  name: venta-directa
+                  key: VENTA_DIRECTA_ACTIVA
             # Caché del catálogo (ver productos/cache.py). Valor fijo por ahora: Redis solo es
             # alcanzable dentro del clúster (Service ClusterIP en k8s/redis.yaml) y hoy no tiene
             # contraseña — cuando se le active requirepass, esto pasa a secretKeyRef igual que

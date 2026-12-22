@@ -16,6 +16,9 @@ Qué cambia respecto al clúster local:
   - CORS del gateway restringido a tu dominio (la app y la API comparten origen, así que basta).
   - Sin Prometheus ni Grafana (no hacen falta para desplegar).
 
+Lo demás va tal cual, también el interruptor de la venta directa (k8s/venta-directa.yaml): una sola ConfigMap que leen
+Productos y Pedidos. Si a uno de los dos le faltara o tuviera su propio valor, el script se niega a generar.
+
 Uso:
     python deploy/gcp/generar_manifiestos.py --registro us-central1-docker.pkg.dev/MI-PROYECTO/chakrashop \\
         --dominio tienda.midominio.com --email yo@correo.com --etiqueta v1 [--ip-estatica 34.1.2.3] [--acme-staging]
@@ -188,6 +191,28 @@ spec:
 """
 
 
+def problemas_del_interruptor(manifiestos):
+    """La venta directa se enciende en un solo lugar: la ConfigMap venta-directa, que leen Productos y Pedidos. Devuelve
+    qué lo rompe en lo generado: que falte la ConfigMap, que un servicio no la lea o que tenga un valor propio."""
+    documentos = re.split(r"(?m)^---\s*$", manifiestos)
+
+    def documento(tipo, nombre):
+        return next((d for d in documentos if re.search(rf"(?m)^kind: {tipo}\s*$", d)
+                     and re.search(rf"(?m)^  name: {nombre}\s*$", d)), "")
+
+    problemas = []
+    if "VENTA_DIRECTA_ACTIVA:" not in documento("ConfigMap", "venta-directa"):
+        problemas.append("falta la ConfigMap venta-directa (k8s/venta-directa.yaml)")
+    for servicio in ("productos", "pedidos"):
+        # Solo las líneas de esa variable: las que siguen con dos espacios más que su guion.
+        variable = re.search(r"(?m)^( *)- name: VENTA_DIRECTA_ACTIVA\n((?:\1  .*\n)*)", documento("Deployment", servicio))
+        if not variable:
+            problemas.append(f"{servicio} no lee VENTA_DIRECTA_ACTIVA")
+        elif "configMapKeyRef" not in variable.group(2) or "name: venta-directa" not in variable.group(2):
+            problemas.append(f"{servicio} tiene su propio valor de VENTA_DIRECTA_ACTIVA en vez de leer la ConfigMap venta-directa")
+    return problemas
+
+
 def validar(args):
     if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", args.dominio):
         sys.exit(f"--dominio debe ser solo el nombre (tienda.midominio.com o 34-1-2-3.sslip.io), sin https:// ni barras: {args.dominio!r}")
@@ -222,6 +247,9 @@ def main():
         sys.exit(f"kubectl kustomize falló:\n{resultado.stderr}")
     if re.search(r"name: RENIEC_MODO\s+value: (?!real\b)", resultado.stdout):
         sys.exit("RENIEC_MODO no quedó en \"real\" en los manifiestos de Google Cloud: revisa el parche de pedidos.")
+    problemas = problemas_del_interruptor(resultado.stdout)
+    if problemas:
+        sys.exit("El interruptor de la venta directa no quedó en un solo lugar: " + "; ".join(problemas))
     (SALIDA / "manifiestos.yaml").write_text(resultado.stdout, encoding="utf-8", newline="\n")
     print(f"OK: {SALIDA / 'manifiestos.yaml'}  ({resultado.stdout.count(chr(10)) + 1} líneas)")
     print("Revísalo y aplícalo con:  kubectl apply -f deploy/gcp/salida/manifiestos.yaml")

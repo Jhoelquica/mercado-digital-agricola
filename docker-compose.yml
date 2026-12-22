@@ -199,6 +199,9 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: "${RABBITMQ_USER:?falta RABBITMQ_USER en .env}"
       RABBITMQ_PASSWORD: "${RABBITMQ_PASSWORD:?falta RABBITMQ_PASSWORD en .env}"
+      # El interruptor de la venta directa: el mismo valor de .env para Productos y Pedidos (en Kubernetes, la ConfigMap
+      # venta-directa). Sin él, apagada.
+      VENTA_DIRECTA_ACTIVA: &venta-directa "${VENTA_DIRECTA_ACTIVA:-false}"
     volumes:
       - ./.claves/jwt/publicas:/etc/chakrashop/jwt/publicas:ro
     depends_on:
@@ -261,6 +264,7 @@ services:
       QA_LIMPIEZA_SECRETO: "${QA_LIMPIEZA_SECRETO:?falta QA_LIMPIEZA_SECRETO en .env}"
       # RENIEC simulado con los DNIs de prueba de pedidos/reniec.py (solo para desarrollo local).
       RENIEC_MODO: simulado
+      VENTA_DIRECTA_ACTIVA: *venta-directa  # el mismo interruptor que Productos
     volumes:
       - ./.claves/jwt/publicas:/etc/chakrashop/jwt/publicas:ro
     depends_on:

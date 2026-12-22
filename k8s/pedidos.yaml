@@ -175,6 +175,13 @@ spec:
                 secretKeyRef:
                   name: credenciales-app
                   key: PAGOS_A_PEDIDOS_SECRETO
+            # El interruptor de la venta directa del agricultor: con él apagado, Pedidos no acepta pedidos directos. No se
+            # escribe aquí: sale de la ConfigMap venta-directa (k8s/venta-directa.yaml), la misma que lee Productos.
+            - name: VENTA_DIRECTA_ACTIVA
+              valueFrom:
+                configMapKeyRef:
+                  name: venta-directa
+                  key: VENTA_DIRECTA_ACTIVA
             # DNI de quien recibe un pedido en otra ciudad, consultado en RENIEC (ver pedidos/reniec.py). apis.net.pe
             # respondía sin clave el 2026-10-03; desde el 2026-10-14 la exige (401 "Apikey Required"). La misma clave
             # sirve para SUNAT (usuarios.yaml): se guardan las dos con scripts/poner_clave_apis_net_pe.py.

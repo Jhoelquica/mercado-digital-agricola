@@ -1,0 +1,19 @@
+# El interruptor de la venta directa del agricultor (lo que entrega él mismo, sin pasar por el almacén). Se escribe SOLO
+# aquí y lo leen los dos servicios que lo necesitan (configMapKeyRef en k8s/productos.yaml y k8s/pedidos.yaml):
+#   - Productos muestra las ofertas directas y descuenta de ellas;
+#   - Pedidos acepta los pedidos directos.
+# Con un valor en cada manifiesto se podían desincronizar: el catálogo mostraría ofertas que no se pueden comprar, o
+# Pedidos aceptaría pedidos que Productos rechaza.
+#
+# APAGADO ("false") hasta que estén las pantallas del comprador y se hayan probado en el navegador. Apagado, los
+# compradores no ven las ofertas directas y ningún pedido descuenta de ellas, aunque llegue por la API.
+#
+# Para encenderlo: cambia el valor a "true", aplica este archivo y reinicia los DOS (una variable de entorno solo se lee al
+# arrancar). Los pasos están en el README, "Encender la venta directa". scripts/verificar_despliegue.py --contexto da FALLA
+# si Productos y Pedidos no ven el mismo valor.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: venta-directa
+data:
+  VENTA_DIRECTA_ACTIVA: "false"

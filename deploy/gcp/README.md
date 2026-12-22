@@ -169,6 +169,19 @@ python deploy/gcp/generar_manifiestos.py ... --etiqueta v2 ...
 kubectl apply -f deploy/gcp/salida/manifiestos.yaml
 ```
 
+## Encender la venta directa
+El interruptor es uno solo para los dos clústeres: `VENTA_DIRECTA_ACTIVA` en `k8s/venta-directa.yaml` (qué hace, en el README
+principal). `generar_manifiestos.py` lo lleva tal cual y se niega a generar si Productos o Pedidos no lo leen de ahí.
+```bash
+# 1. VENTA_DIRECTA_ACTIVA: "true" en k8s/venta-directa.yaml, y volver a generar con las mismas opciones del paso 9
+python deploy/gcp/generar_manifiestos.py ... --etiqueta v1 ...
+kubectl apply -f deploy/gcp/salida/manifiestos.yaml
+# 2. Reiniciar los dos: aplicar la ConfigMap no reinicia los pods, y la variable solo se lee al arrancar
+kubectl rollout restart deployment/productos deployment/pedidos
+# 3. Comprobar (FALLA si no ven el mismo valor)
+python scripts/verificar_despliegue.py --base https://$DOMINIO --contexto gke_$PROYECTO"_"$ZONA"_chakrashop"
+```
+
 ## Riesgos conocidos (aceptados para una demo)
 - **Las bases y MinIO viven en volúmenes del clúster**, sin copias de seguridad automáticas: si se borra el clúster o el volumen, se pierden.
   Para algo más serio: Cloud SQL para Postgres y un bucket de Cloud Storage.

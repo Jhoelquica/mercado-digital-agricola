@@ -109,6 +109,33 @@ kubectl rollout restart deployment/pedidos && kubectl rollout status deployment/
 El frontend se actualiza igual (`docker build -t localhost:5000/frontend:latest frontend` y el rollout): sus archivos llevan
 un hash en el nombre, así que el navegador nunca usa uno viejo.
 
+### Encender la venta directa
+
+La venta directa (lo que el agricultor entrega él mismo, sin pasar por el almacén) tiene **un solo interruptor**:
+`VENTA_DIRECTA_ACTIVA`, en la ConfigMap `venta-directa` (`k8s/venta-directa.yaml`). La leen Productos, que muestra esas
+ofertas, y Pedidos, que acepta esos pedidos. Está **apagada** hasta que las pantallas del comprador estén probadas en el
+navegador.
+
+1. En `k8s/venta-directa.yaml` pon `VENTA_DIRECTA_ACTIVA: "true"` (`"false"` para apagarla).
+2. Aplica el archivo y reinicia **los dos** servicios: una variable de entorno solo se lee al arrancar.
+
+   ```bash
+   kubectl apply -f k8s/venta-directa.yaml
+   kubectl rollout restart deployment/productos deployment/pedidos
+   kubectl rollout status deployment/productos && kubectl rollout status deployment/pedidos
+   ```
+
+3. Comprueba con `python scripts/verificar_despliegue.py --contexto docker-desktop`. Mira dentro de cada copia de los dos:
+   da FALLA si no todas ven el mismo valor y AVISO si se cambió la ConfigMap sin reiniciarlos.
+
+- Mientras dura el reinicio (cerca de un minuto) puede haber copias con el valor viejo, y el catálogo en caché tarda
+  hasta 60 s en cambiar.
+- No uses `kubectl set env` para cambiarla: le pone un valor propio a un solo servicio, y mientras lo tenga
+  `kubectl apply` rechaza su manifiesto. Si ya pasó, `kubectl set env deployment/<servicio> VENTA_DIRECTA_ACTIVA-` (con
+  el guion al final, la quita) y vuelve a aplicar `k8s/<servicio>.yaml`.
+- **En compose:** `VENTA_DIRECTA_ACTIVA=true` en `.env` y `docker compose up -d productos pedidos`.
+- **En Google Cloud:** el mismo archivo; ver `deploy/gcp/README.md`, "Encender la venta directa".
+
 ### Código común (`comun/`)
 
 `comun/` tiene el código que comparten los 8 servicios. Cada imagen se construye solo con la carpeta de su servicio, así
