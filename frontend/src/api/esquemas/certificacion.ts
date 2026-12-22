@@ -14,6 +14,11 @@ export interface components {
         };
         /** CosechaAprobadaInterno */
         CosechaAprobadaInterno: {
+            /**
+             * Evento
+             * @default cosecha_registrada
+             */
+            evento?: string;
             /** Datos Cosecha */
             datos_cosecha?: string | null;
             /** Foto Url */

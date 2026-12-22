@@ -56,6 +56,7 @@ export interface Palabras {
   nombre: string; inicio: string; fin: string; cuandoInicio: string; cuandoFin: string; resumenInicio: string; resumenFin: string;
   cantidad: string | null; preguntaCantidad: string; unidadCantidad: string; completar: string; tituloFin: string; accionFin: string;
   foto: string; cuanto: string; cuando: string; resumenCuanto: string; resumenCuando: string; confirmar: string; listo: string; medir: string;
+  comoVendes: string;
 }
 
 const PALABRAS_TIPO: Record<string, Palabras> = {
@@ -65,6 +66,7 @@ const PALABRAS_TIPO: Record<string, Palabras> = {
     completar: 'Completar cosecha', tituloFin: 'Completar cosecha', accionFin: 'completar la cosecha', foto: 'Toma una foto de tu cosecha',
     cuanto: '¿Cuánto cosechaste?', cuando: '¿Cuándo cosechaste?', resumenCuanto: 'Cosechaste', resumenCuando: 'Cosechaste el',
     confirmar: 'Confirmar cosecha', listo: 'Cosechado', medir: '¿Cómo vas a medir tu cosecha?',
+    comoVendes: '¿Cómo vendes tu cosecha?',
   },
   frutal: {
     nombre: 'Frutal', inicio: 'Inicio de campaña', fin: 'Cosecha estimada', cuandoInicio: '¿Cuándo empezó esta campaña?', cuandoFin: '¿Cuándo crees que vas a cosechar?',
@@ -72,6 +74,7 @@ const PALABRAS_TIPO: Record<string, Palabras> = {
     completar: 'Completar cosecha', tituloFin: 'Completar cosecha', accionFin: 'completar la cosecha', foto: 'Toma una foto de tu cosecha',
     cuanto: '¿Cuánto cosechaste?', cuando: '¿Cuándo cosechaste?', resumenCuanto: 'Cosechaste', resumenCuando: 'Cosechaste el',
     confirmar: 'Confirmar cosecha', listo: 'Cosechado', medir: '¿Cómo vas a medir tu cosecha?',
+    comoVendes: '¿Cómo vendes tu cosecha?',
   },
   crianza: {
     nombre: 'Crianza', inicio: 'Inicio del periodo', fin: 'Fin del periodo', cuandoInicio: '¿Cuándo empezó este periodo?', cuandoFin: '¿Hasta cuándo es este periodo?',
@@ -79,6 +82,7 @@ const PALABRAS_TIPO: Record<string, Palabras> = {
     completar: 'Registrar lo recogido', tituloFin: 'Registrar lo recogido', accionFin: 'registrar lo recogido', foto: 'Toma una foto de lo que recogiste',
     cuanto: '¿Cuánto recogiste en este periodo?', cuando: '¿Cuándo terminaste de recoger?', resumenCuanto: 'Recogiste', resumenCuando: 'Terminaste el',
     confirmar: 'Confirmar lo recogido', listo: 'Recogido', medir: '¿Cómo vas a medir lo que recojas?',
+    comoVendes: '¿Cómo vendes lo que recogiste?',
   },
   elaboracion: {
     nombre: 'Elaboración', inicio: 'Inicio', fin: 'Listo para', cuandoInicio: '¿Cuándo empezaste a elaborar?', cuandoFin: '¿Cuándo estará listo?',
@@ -86,6 +90,7 @@ const PALABRAS_TIPO: Record<string, Palabras> = {
     completar: 'Registrar lo elaborado', tituloFin: 'Registrar lo elaborado', accionFin: 'registrar lo elaborado', foto: 'Toma una foto de lo que elaboraste',
     cuanto: '¿Cuánto elaboraste?', cuando: '¿Cuándo terminaste?', resumenCuanto: 'Elaboraste', resumenCuando: 'Terminaste el',
     confirmar: 'Confirmar lo elaborado', listo: 'Listo', medir: '¿Cómo vas a medir lo que elabores?',
+    comoVendes: '¿Cómo vendes lo que elaboraste?',
   },
 };
 

@@ -43,7 +43,7 @@ el mapa del detalle carga sus teselas.
 Las demás pruebas de `e2e/` usan las cuentas de `.env.qa` (no se sube) y comparan textos normalizados (`e2e/comun.mjs`).
 Corren contra Vite (`BASE=http://localhost:5173`, por defecto) o contra el clúster (`BASE=http://localhost:8000`).
 Solo leen: `e2e:admin` (las 11 pantallas del admin a 375 y 1280 px), `e2e:notificaciones` y `e2e:viajes` (API
-simulada). **Escriben datos reales en el clúster local:** `e2e:siembra`, `e2e:borrador`, `e2e:recojo`, `e2e:entrega`
+simulada). **Escriben datos reales en el clúster local:** `e2e:siembra`, `e2e:ya-coseche`, `e2e:borrador`, `e2e:recojo`, `e2e:entrega`
 (Yape, o `MEDIO=tarjeta`), `e2e:transferencia-viaje`, `e2e:camion-saldo` y `e2e:reclamo-pagos`; cada una dice al
 empezar qué crea. La tarjeta de prueba de Culqi se lee de `QA_CULQI_TARJETA` en `.env.qa`.
 
@@ -58,6 +58,13 @@ contorno, donde la cadena sella la frase de los km de siempre, y con un contorno
 de la geocerca por polígono y no la de los km. Al terminar, también si falla, quita el contorno temporal y borra los
 borradores que creó; deja una siembra cosechada por cada caso. `CONSERVAR_BORRADORES=1` deja los borradores, que es lo
 que necesita `e2e:borrador` para tener uno que publicar. `ANCHO=390` lo corre con el ancho de un celular.
+
+`e2e:ya-coseche` registra con «Ya coseché» una cosecha sin su siembra (foto obligatoria; fecha de hasta un año atrás y
+nunca futura) y, en su borrador, la reparte entre las tres opciones de «¿Cómo vendes tu cosecha?»: anota ventas por su
+cuenta hasta venderla entera (el borrador se cierra sin publicarse) y anula una (vuelve a sus borradores). «En
+ChakraShop, lo entrego yo» se mira encendido solo en ese navegador, con la respuesta del interruptor simulada: el del
+clúster no se toca. Al terminar, también si falla, borra el producto y el registro que creó; quedan la foto en MinIO y
+el bloque de la cosecha en Certificación. `ANCHO=390` lo corre con el ancho de un celular.
 
 `e2e:geocerca` recorre la geocerca por contorno de punta a punta. Por la API le pone un contorno a la chacra CH-02 del
 agricultor QA, registra una siembra fuera y una cosecha dentro, y publica el producto. Después comprueba la frase sellada

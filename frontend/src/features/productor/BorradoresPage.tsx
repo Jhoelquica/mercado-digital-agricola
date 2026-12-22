@@ -1,6 +1,7 @@
-// ---- Borradores (nacen al completar una cosecha con su foto: crear_producto_desde_cosecha en productos/main.py) ----
+// ---- Borradores (nacen al completar una cosecha con su foto, o con «Ya coseché»: crear_producto_desde_cosecha en
+// productos/main.py): cómo vende la cosecha, el precio, la descripción y las fotos, hasta publicarlo ----
 import { useQueryClient } from '@tanstack/react-query';
-import { useId, useState } from 'react';
+import { useState } from 'react';
 import type { Chacra } from '../../api/chacras';
 import type { RegistroProduccion } from '../../api/productores';
 import { productos, type ProductoMio } from '../../api/productos';
@@ -10,10 +11,10 @@ import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
 import { CATEGORIAS_PRODUCTO, ICONOS_CATEGORIA, NOMBRE_CATEGORIA } from '../../lib/productos';
 import { baseDeReferencia, descripcionSugerida, precioSugerido, SIN_REFERENCIA_SUFICIENTE } from '../../lib/reglas';
-import { useChacras, useMisProductos, useRegistros } from './comun';
+import { palabrasDe, useChacras, useMisProductos, useRegistros, type Palabras } from './comun';
+import { ComoVendes, useReparto } from './productos/ComoVendes';
 import { GestorFotos, useImagenesProducto } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
-import { BarraReparto, cantidadCon } from './productos/FueraDeChakraShop';
 import { TarjetaProductoVistaPrevia } from './productos/VistaPrevia';
 
 // Mismo tope que el servidor (DESCRIPCION_MAXIMA en productos/main.py).
@@ -48,55 +49,9 @@ function TextoPrecioSugerido({ p, sug }: { p: ProductoMio; sug: Sugerencias }) {
   return <><i className="ti ti-bulb" aria-hidden="true" /><span><strong>Sugerido: {formatearMoneda(sug.precio)} por {p.unidad_medida}</strong>, el precio de referencia de «{p.nombre}» en la tienda{porKg}{sug.base && `, ${sug.base}`}. Puedes cambiarlo.</span></>;
 }
 
-// Venta fuera de ChakraShop (2026-12-17): el agricultor no tiene que poner toda la cosecha en ChakraShop. Lo que no ponga
-// aquí lo vende por su cuenta y no espera en el almacén. El tope lo repite el servidor (_stock_valido_del_borrador).
-function aLaVentaValida(texto: string, maximo: number): number | null {
-  const n = Number(texto);
-  return texto.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= maximo ? n : null;
-}
+const enumerar = new Intl.ListFormat('es', { type: 'conjunction' });
 
-function RepartoDeCosecha({ p, maximo, valor, alCambiar, deshabilitado }: { p: ProductoMio; maximo: number; valor: string; alCambiar: (v: string) => void; deshabilitado: boolean }) {
-  const id = useId();
-  const unidad = p.unidad_medida || 'kg';
-  const cosechada = Number(p.cantidad_cosechada ?? 0);
-  const vendidoFuera = Number(p.fuera?.vendido ?? 0);
-  const n = aLaVentaValida(valor, maximo);
-  const mitad = Math.max(1, Math.floor(maximo / 2));
-  let texto;
-  if (n === null) {
-    texto = <span className="reparto-error">Escribe una cantidad entera entre 1 y {cantidadCon(maximo, unidad)}.</span>;
-  } else if (n === cosechada) {
-    texto = <>Pones <strong>toda tu cosecha</strong> en ChakraShop. Si quieres vender una parte por tu cuenta (en la feria o a tus vecinos), pon menos.</>;
-  } else {
-    texto = <>Pones <strong>{cantidadCon(n, unidad)}</strong> en ChakraShop y te quedan <strong>{cantidadCon(cosechada - vendidoFuera - n, unidad)}</strong> para vender por tu cuenta. Lo que vendas fuera lo anotas en <em>Mis productos → Venta fuera</em>.</>;
-  }
-  return (
-    <div className="reparto-cosecha" role="group" aria-labelledby={`${id}-titulo`}>
-      <div className="reparto-cosecha-cabeza">
-        <h5 id={`${id}-titulo`}><i className="ti ti-basket" aria-hidden="true" /> ¿Cuánto vendes por ChakraShop?</h5>
-        <span>Cosechaste <strong>{cantidadCon(cosechada, unidad)}</strong>{vendidoFuera > 0 && <> · ya vendiste {cantidadCon(vendidoFuera, unidad)} por tu cuenta</>}</span>
-      </div>
-      <div className="reparto-cosecha-entrada">
-        <label htmlFor={`${id}-cantidad`}>A la venta en ChakraShop ({unidad})
-          <input id={`${id}-cantidad`} type="number" className="borrador-a-la-venta" inputMode="numeric" min="1" max={maximo} step="1" required disabled={deshabilitado}
-            aria-invalid={n === null} aria-describedby={`${id}-ayuda`} value={valor} onChange={(e) => alCambiar(e.target.value)} />
-        </label>
-        <div className="reparto-cosecha-rapidos" role="group" aria-label="Elegir rápido">
-          <button type="button" className="reparto-rapido" aria-pressed={n === maximo} disabled={deshabilitado} onClick={() => alCambiar(String(maximo))}>Todo</button>
-          {maximo >= 2 && <button type="button" className="reparto-rapido" aria-pressed={n === mitad} disabled={deshabilitado} onClick={() => alCambiar(String(mitad))}>La mitad</button>}
-        </div>
-      </div>
-      <BarraReparto grande segmentos={[
-        { clave: 'chakrashop', valor: n ?? 0 },
-        { clave: 'vendido', valor: vendidoFuera },
-        { clave: 'queda', valor: n === null ? 0 : Math.max(0, cosechada - vendidoFuera - n) },
-      ]} />
-      <p className="reparto-cosecha-texto" id={`${id}-ayuda`} aria-live="polite">{texto}</p>
-    </div>
-  );
-}
-
-function TarjetaBorrador({ p, indice, sug }: { p: ProductoMio; indice: number; sug: Sugerencias }) {
+function TarjetaBorrador({ p, indice, sug, palabras }: { p: ProductoMio; indice: number; sug: Sugerencias; palabras: Palabras }) {
   const queryClient = useQueryClient();
   const { data: imagenes = [] } = useImagenesProducto(p.id);
   const [categoria, setCategoria] = useState(p.categoria ?? '');
@@ -105,15 +60,21 @@ function TarjetaBorrador({ p, indice, sug }: { p: ProductoMio; indice: number; s
   const [verUnidades, setVerUnidades] = useState(false);
   const [unidadesAbiertas, setUnidadesAbiertas] = useState(false);
   const [publicando, setPublicando] = useState(false);
-  // Cuánto de la cosecha va a ChakraShop (el stock del borrador). Sin lo cosechado (borradores muy viejos), no se elige.
-  const maximoALaVenta = p.cantidad_cosechada != null ? Math.floor(Number(p.cantidad_cosechada) - Number(p.fuera?.vendido ?? 0)) : null;
-  const [aLaVenta, setALaVenta] = useState(String(p.stock ?? p.cantidad_cosechada ?? ''));
-  const cantidadALaVenta = maximoALaVenta != null ? aLaVentaValida(aLaVenta, maximoALaVenta) : null;
-  const repartoValido = maximoALaVenta == null || cantidadALaVenta !== null;
+  // Cómo vende su cosecha. Los borradores muy viejos no guardan cuánto se cosechó: en esos no se elige.
+  const reparto = useReparto(p);
+  const conReparto = p.cantidad_cosechada != null;
+  const enAlmacen = conReparto ? reparto.almacen : Number(p.stock ?? 0);
+  // Si todo lo vende por su cuenta no hay nada que publicar: se esconde lo demás (mientras corrige una cantidad, no).
+  const hayQuePublicar = !conReparto || !reparto.valido || Number(reparto.almacen) > 0 || (reparto.ventaDirecta && Number(reparto.entregoYo) > 0);
   const descripcionFueSugerida = !p.descripcion && Boolean(sug.descripcion);
   const precioNumero = parseFloat(precio);
   const conPrecio = Number.isFinite(precioNumero) && precioNumero > 0;
-  const puedePublicar = conPrecio && imagenes.length > 0 && repartoValido;
+  const falta = [
+    conReparto && !reparto.valido ? 'corregir las cantidades' : '',
+    categoria ? '' : 'elegir la categoría',
+    conPrecio ? '' : 'poner el precio',
+    imagenes.length > 0 ? '' : 'subir una foto',
+  ].filter(Boolean);
   // Progreso solo visual (categoría / precio / al menos 1 foto = 3 pasos): ayuda a ver qué falta.
   const progreso = Math.round((((categoria ? 1 : 0) + (conPrecio ? 1 : 0) + (imagenes.length > 0 ? 1 : 0)) / 3) * 100);
   const primeraImagen = [...imagenes].sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0))[0]?.url;
@@ -121,10 +82,8 @@ function TarjetaBorrador({ p, indice, sug }: { p: ProductoMio; indice: number; s
   async function publicar() {
     setPublicando(true);
     try {
-      await productos.actualizar(p.id, {
-        categoria: categoria || null, precio: Number.isFinite(precioNumero) ? precioNumero : null, descripcion: descripcion.trim(),
-        ...(cantidadALaVenta !== null ? { stock: cantidadALaVenta } : {}),
-      });
+      if (conReparto) await reparto.guardar({ almacen: reparto.almacen ?? 0, entregoYo: reparto.entregoYo ?? 0 });
+      await productos.actualizar(p.id, { categoria: categoria || null, precio: Number.isFinite(precioNumero) ? precioNumero : null, descripcion: descripcion.trim() });
       await productos.publicar(p.id);
       toast('Producto publicado — ya está visible en el catálogo 🎉');
       // Se recarga la sección: "publicados" necesita datos que este borrador no tenía (la imagen principal, p. ej.).
@@ -141,64 +100,67 @@ function TarjetaBorrador({ p, indice, sug }: { p: ProductoMio; indice: number; s
     <div className="pedido-card borrador-card" style={{ animationDelay: `${Math.min(indice, 12) * 35}ms` }} data-producto-id={p.id}>
       <div className="borrador-card-header">
         <h4>{p.nombre} <span className="pill pill-estado pill-pendiente"><i className="ti ti-pencil" /> Borrador</span></h4>
-        <div className="borrador-progreso-wrap">{progreso}% completo <div className="borrador-progreso-barra"><div className="borrador-progreso-fill" style={{ width: `${progreso}%` }} /></div></div>
+        {hayQuePublicar && <div className="borrador-progreso-wrap">{progreso}% completo <div className="borrador-progreso-barra"><div className="borrador-progreso-fill" style={{ width: `${progreso}%` }} /></div></div>}
       </div>
       <div className="borrador-card-body">
-        <p className="muted">{Number(p.cantidad_cosechada ?? p.stock)} {p.unidad_medida} de tu cosecha aprobada — completa lo que falta para publicarlo.</p>
+        {conReparto ? <ComoVendes p={p} palabras={palabras} r={reparto} deshabilitado={publicando} />
+          : <p className="muted">{Number(p.stock)} {p.unidad_medida} de tu cosecha: completa lo que falta para publicarlo.</p>}
 
-        {maximoALaVenta != null && maximoALaVenta >= 1 && (
-          <RepartoDeCosecha p={p} maximo={maximoALaVenta} valor={aLaVenta} alCambiar={setALaVenta} deshabilitado={publicando} />
-        )}
-
-        <div className="publicar-layout">
-          <div className="form-grid">
-            <label>Categoría
-              <select className="borrador-categoria" value={categoria} disabled={publicando} onChange={(e) => setCategoria(e.target.value)}>
-                <option value="">Elige una categoría</option>
-                {CATEGORIAS_PRODUCTO.map((c) => <option key={c} value={c}>{ICONOS_CATEGORIA[c]} {NOMBRE_CATEGORIA[c]}</option>)}
-              </select>
-            </label>
-            <label>Precio (S/ por {p.unidad_medida})
-              <input type="number" className="borrador-precio" min="0" step="0.01" placeholder="0.00" value={precio} disabled={publicando} aria-describedby={`borrador-precio-ayuda-${p.id}`} onChange={(e) => setPrecio(e.target.value)} />
-              <span className="borrador-sugerencia" id={`borrador-precio-ayuda-${p.id}`}><TextoPrecioSugerido p={p} sug={sug} /></span>
-            </label>
-            <label><span>Descripción <span className="borrador-opcional">(opcional)</span></span>
-              <textarea className="borrador-descripcion" rows={4} maxLength={DESCRIPCION_MAXIMA} aria-describedby={`borrador-desc-ayuda-${p.id}`} disabled={publicando}
-                placeholder="Ej.: Papa amarilla de altura, cosechada a mano en Quinua. Ideal para puré y sancochado." value={descripcion} onChange={(e) => setDescripcion(e.target.value)} />
-              <span className="borrador-descripcion-pie" id={`borrador-desc-ayuda-${p.id}`}>
-                <span>{descripcionFueSugerida
-                  ? 'Te la escribimos con los datos de tu cosecha: cámbiala como quieras o agrégale la variedad y para qué sirve.'
-                  : 'Cuenta la variedad, cómo la cultivaste o para qué sirve. Sale en la página del producto.'}</span>
-                <span className={`borrador-descripcion-contador${descripcion.length >= DESCRIPCION_MAXIMA * 0.9 ? ' cerca' : ''}`} aria-live="polite">{descripcion.length}/{DESCRIPCION_MAXIMA}</span>
-              </span>
-            </label>
-          </div>
-          <div className="publicar-preview">
-            <span className="publicar-preview-label"><i className="ti ti-eye" /> Vista previa</span>
-            <div className="borrador-preview-card">
-              <TarjetaProductoVistaPrevia producto={{ ...p, categoria: categoria || p.categoria, precio: Number.isFinite(precioNumero) ? precioNumero : 0, stock: cantidadALaVenta ?? p.stock, imagen_principal: primeraImagen || p.imagen_principal }} />
+        {hayQuePublicar && (
+          <>
+            <div className="publicar-layout">
+              <div className="form-grid">
+                <label>Categoría
+                  <select className="borrador-categoria" value={categoria} disabled={publicando} onChange={(e) => setCategoria(e.target.value)}>
+                    <option value="">Elige una categoría</option>
+                    {CATEGORIAS_PRODUCTO.map((c) => <option key={c} value={c}>{ICONOS_CATEGORIA[c]} {NOMBRE_CATEGORIA[c]}</option>)}
+                  </select>
+                </label>
+                <label>Precio (S/ por {p.unidad_medida})
+                  <input type="number" className="borrador-precio" min="0" step="0.01" placeholder="0.00" value={precio} disabled={publicando} aria-describedby={`borrador-precio-ayuda-${p.id}`} onChange={(e) => setPrecio(e.target.value)} />
+                  <span className="borrador-sugerencia" id={`borrador-precio-ayuda-${p.id}`}><TextoPrecioSugerido p={p} sug={sug} /></span>
+                </label>
+                <label><span>Descripción <span className="borrador-opcional">(opcional)</span></span>
+                  <textarea className="borrador-descripcion" rows={4} maxLength={DESCRIPCION_MAXIMA} aria-describedby={`borrador-desc-ayuda-${p.id}`} disabled={publicando}
+                    placeholder="Ej.: Papa amarilla de altura, cosechada a mano en Quinua. Ideal para puré y sancochado." value={descripcion} onChange={(e) => setDescripcion(e.target.value)} />
+                  <span className="borrador-descripcion-pie" id={`borrador-desc-ayuda-${p.id}`}>
+                    <span>{descripcionFueSugerida
+                      ? 'Te la escribimos con los datos de tu cosecha: cámbiala como quieras o agrégale la variedad y para qué sirve.'
+                      : 'Cuenta la variedad, cómo la cultivaste o para qué sirve. Sale en la página del producto.'}</span>
+                    <span className={`borrador-descripcion-contador${descripcion.length >= DESCRIPCION_MAXIMA * 0.9 ? ' cerca' : ''}`} aria-live="polite">{descripcion.length}/{DESCRIPCION_MAXIMA}</span>
+                  </span>
+                </label>
+              </div>
+              <div className="publicar-preview">
+                <span className="publicar-preview-label"><i className="ti ti-eye" /> Vista previa</span>
+                <div className="borrador-preview-card">
+                  <TarjetaProductoVistaPrevia producto={{ ...p, categoria: categoria || p.categoria, precio: Number.isFinite(precioNumero) ? precioNumero : 0, stock: enAlmacen ?? p.stock, imagen_principal: primeraImagen || p.imagen_principal }} />
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
 
-        <div className="fotos-upload-bloque">
-          <div className="fotos-upload-header">
-            <h4><i className="ti ti-camera" /> Fotos del producto</h4>
-          </div>
-          <p className="muted">La primera foto será la principal en el catálogo. Formatos: JPG, PNG o WEBP.</p>
-          <div className="gestor-fotos-borrador"><GestorFotos productoId={p.id} /></div>
-        </div>
+            <div className="fotos-upload-bloque">
+              <div className="fotos-upload-header">
+                <h4><i className="ti ti-camera" /> Fotos del producto</h4>
+              </div>
+              <p className="muted">La primera foto será la principal en el catálogo. Formatos: JPG, PNG o WEBP.</p>
+              <div className="gestor-fotos-borrador"><GestorFotos productoId={p.id} /></div>
+            </div>
 
-        <div className="fotos-upload-bloque">
-          <div className="fotos-upload-header">
-            <h4><i className="ti ti-scale" /> Unidades de venta adicionales</h4>
-            <button type="button" className="btn btn-outline btn-sm btn-toggle-unidades" disabled={publicando} onClick={() => { setVerUnidades(!verUnidades); setUnidadesAbiertas(true); }}>Ver / editar</button>
-          </div>
-          <p className="muted">Editable en cualquier momento, publicado o no.</p>
-          <div className={`panel-expandible ${verUnidades ? '' : 'hidden'}`} data-panel="unidades" data-id={p.id}>{unidadesAbiertas && <GestorUnidades producto={p} />}</div>
-        </div>
+            <div className="fotos-upload-bloque">
+              <div className="fotos-upload-header">
+                <h4><i className="ti ti-scale" /> Unidades de venta adicionales</h4>
+                <button type="button" className="btn btn-outline btn-sm btn-toggle-unidades" disabled={publicando} onClick={() => { setVerUnidades(!verUnidades); setUnidadesAbiertas(true); }}>Ver / editar</button>
+              </div>
+              <p className="muted">Editable en cualquier momento, publicado o no.</p>
+              <div className={`panel-expandible ${verUnidades ? '' : 'hidden'}`} data-panel="unidades" data-id={p.id}>{unidadesAbiertas && <GestorUnidades producto={p} />}</div>
+            </div>
 
-        <button type="button" className="btn btn-primary btn-block btn-publicar-borrador" data-producto-id={p.id} disabled={!puedePublicar || publicando} onClick={() => { void publicar(); }}>Publicar</button>
+            {falta.length > 0 && <p className="borrador-falta" id={`borrador-falta-${p.id}`}><i className="ti ti-list-check" aria-hidden="true" /><span>Para publicar te falta <strong>{enumerar.format(falta)}</strong>.</span></p>}
+            <button type="button" className="btn btn-primary btn-block btn-publicar-borrador" data-producto-id={p.id} aria-describedby={falta.length > 0 ? `borrador-falta-${p.id}` : undefined}
+              disabled={falta.length > 0 || publicando} onClick={() => { void publicar(); }}>{publicando ? 'Publicando…' : 'Publicar'}</button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -218,13 +180,16 @@ export default function BorradoresPage() {
       </div>
       <div id="productor-borradores-lista" className="borradores-lista">
         {!listos && <SkeletonFilas cantidad={1} />}
-        {listos && borradores.map((p, i) => <TarjetaBorrador key={p.id} p={p} indice={i} sug={sugerenciasDeBorrador(p, registros.data ?? [], chacras.data ?? [])} />)}
+        {listos && borradores.map((p, i) => (
+          <TarjetaBorrador key={p.id} p={p} indice={i} sug={sugerenciasDeBorrador(p, registros.data ?? [], chacras.data ?? [])}
+            palabras={palabrasDe(registros.data?.find((r) => String(r.id) === String(p.registro_produccion_id))?.tipo_produccion)} />
+        ))}
       </div>
       {listos && !misProductos.isError && !borradores.length && (
         <div id="productor-borradores-empty" className="empty-state">
           <span className="empty-state-icon"><i className="ti ti-pencil" /></span>
           <p><strong>No tienes borradores pendientes</strong></p>
-          <p className="muted">Cuando completes una cosecha (con su foto, desde tu chacra), el producto nace acá como borrador — completa categoría, precio y fotos para publicarlo.</p>
+          <p className="muted">Cuando completes una cosecha, o registres con «Ya coseché» la que ya tienes, nace aquí su borrador: eliges cómo la vendes, le pones precio y lo publicas.</p>
         </div>
       )}
     </div>

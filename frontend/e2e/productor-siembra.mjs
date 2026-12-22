@@ -358,14 +358,14 @@ if (MODO === 'voz' || MODO === 'solo-voz' || MODO === 'resto') {
     await esperarPregunta('Revisa y confirma');
     console.log('   resumen:', (await textos(p.locator('.asistente-resumen li'))).join(' | '));
     await p.click('.btn-asistente-siguiente.es-final');
-    await esperarToast('Listo ✅ Tu producto ya está en "Mis productos" como borrador');
+    await esperarToast('Listo ✅ Quedó registrado. Entra a tus borradores');
     await p.waitForSelector('#modal-asistente', { state: 'detached' });
     const final = (await api('/productores/productores/produccion/me')).find((r) => r.id === siembra.id);
     ok('cosecha completada en la base', final?.estado === 'cosechado' && Boolean(final?.foto_cosecha_url), { estado: final?.estado, foto: final?.foto_cosecha_url });
     console.log('   DATO: cosecha', final?.cantidad_cosechada, final?.unidad_medida, 'costo total', final?.costo_total, 'foto', final?.foto_cosecha_url, 'distancia', final?.cosecha_distancia_km);
     const productosNuevos = (await api('/productos/productos/mios')).filter((x) => !productosAntes.has(x.id));
     console.log('   DATO: productos nuevos', JSON.stringify(productosNuevos.map((x) => ({ id: x.id, nombre: x.nombre, estado: x.estado, stock: x.stock }))));
-    ok('el borrador del producto quedó en "Mis productos"', productosNuevos.length >= 1);
+    ok('nació el borrador del producto', productosNuevos.length >= 1);
     if (MODO === 'voz') {
       // Lo que quedó sellado en la cadena de certificación del producto nuevo: una frase u otra según el caso.
       const borrador = productosNuevos.find((x) => x.nombre === 'Papa amarilla') || productosNuevos[0];

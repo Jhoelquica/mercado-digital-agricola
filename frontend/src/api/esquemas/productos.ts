@@ -21,9 +21,23 @@ export interface components {
         DescontarLote: {
             /** Lineas */
             lineas: components["schemas"]["LineaDescuento"][];
+            /**
+             * Origen
+             * @default almacen
+             * @enum {string}
+             */
+            origen?: "almacen" | "directo";
         };
         /** DescontarStock */
         DescontarStock: {
+            /** Cantidad */
+            cantidad: number;
+        };
+        /**
+         * EnvioAlmacenCrear
+         * @description «Mandar al almacén»: cuánto de lo que le queda manda el agricultor (en la unidad del producto).
+         */
+        EnvioAlmacenCrear: {
             /** Cantidad */
             cantidad: number;
         };
@@ -51,6 +65,14 @@ export interface components {
             cantidad_recibida: number;
             /** Observaciones */
             observaciones?: string | null;
+        };
+        /**
+         * OfertaDirectaCambiar
+         * @description Cuánto ofrece el agricultor para entregarlo él mismo (en la unidad del producto). 0 = quitar la oferta.
+         */
+        OfertaDirectaCambiar: {
+            /** Cantidad */
+            cantidad: number;
         };
         /** OrdenImagen */
         OrdenImagen: {
@@ -98,6 +120,12 @@ export interface components {
         ReponerStock: {
             /** Cantidad */
             cantidad: number;
+            /**
+             * Origen
+             * @default almacen
+             * @enum {string}
+             */
+            origen?: "almacen" | "directo";
         };
         /** ResenaCrear */
         ResenaCrear: {
@@ -162,7 +190,8 @@ export interface components {
         };
         /**
          * VentaFueraCrear
-         * @description Una venta fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué día.
+         * @description Una venta «Por mi cuenta», fuera de ChakraShop: cuánto (en la unidad del producto), a cuánto (opcional) y qué
+         *     día.
          */
         VentaFueraCrear: {
             /** Cantidad */

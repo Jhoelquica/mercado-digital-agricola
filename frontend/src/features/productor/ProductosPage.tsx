@@ -1,17 +1,20 @@
 // ---- Mis Productos: cómo llega cada cosecha publicada al almacén y los productos publicados (reseñas, fotos,
-// certificación, unidades de venta y lo que vende por su cuenta, fuera de ChakraShop) ----
+// certificación, unidades de venta y lo que vende por su cuenta). Aparte, las cosechas que vendió enteras por su cuenta:
+// nunca se publicaron, pero sus ventas siguen contando ----
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { Link } from 'react-router';
 import { productos, type ProductoMio } from '../../api/productos';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
 import { iconoCategoria, nombreCategoria, unidadCorta, unidadPlural } from '../../lib/productos';
+import { FORMAS_DE_VENTA } from '../../lib/reparto';
 import { MediaProducto, SkeletonProductos } from '../catalogo/TarjetasProducto';
 import { abrirModalCertificacion } from '../producto/ModalCertificacion';
 import { Estrellas } from '../producto/ResenasDetalle';
 import { useChacras, useMisProductos, useRegistros } from './comun';
-import { ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
+import { cantidadCon, ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
 import { GestorFotos } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
 import { LlegadasAlmacen } from './productos/LlegadasAlmacen';
@@ -47,8 +50,8 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
   const sinStock = stock <= 0;
   const totalResenas = Number(p.total_resenas ?? 0);
   const tieneCalificacion = p.calificacion_promedio != null && totalResenas > 0;
-  // Reseñas y Fotos se turnan entre sí; Unidades y Venta fuera cierran los demás paneles de la tarjeta. Lo abierto una
-  // vez queda cargado (Venta fuera no: se arma de nuevo al abrirlo, para que los formularios empiecen limpios).
+  // Reseñas y Fotos se turnan entre sí; Unidades y Por mi cuenta cierran los demás paneles de la tarjeta. Lo abierto una
+  // vez queda cargado (Por mi cuenta no: se arma de nuevo al abrirlo, para que los formularios empiecen limpios).
   const [abiertos, setAbiertos] = useState<Record<Panel, boolean>>(NINGUNO);
   const [cargados, setCargados] = useState<Record<Panel, boolean>>(NINGUNO);
   const [fotosCambiadas, setFotosCambiadas] = useState<number | null>(null);
@@ -82,7 +85,7 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
           <button type="button" className="btn btn-outline btn-sm btn-toggle-fotos" onClick={() => alternar('fotos')}><i className="ti ti-camera" /> {fotosCambiadas == null ? 'Fotos' : `Fotos (${fotosCambiadas}/5)`}</button>
           <button type="button" className="btn btn-outline btn-sm btn-ver-certificacion" onClick={() => abrirModalCertificacion(p.id)}><i className="ti ti-link" /> Certificación</button>
           <button type="button" className="btn btn-outline btn-sm btn-toggle-unidades" onClick={() => alternar('unidades')}><i className="ti ti-scale" /> Unidades</button>
-          <button type="button" className="btn btn-outline btn-sm btn-toggle-fuera" aria-expanded={abiertos.fuera} onClick={() => alternar('fuera')}><i className="ti ti-building-store" /> Venta fuera</button>
+          <button type="button" className="btn btn-outline btn-sm btn-toggle-fuera" aria-expanded={abiertos.fuera} onClick={() => alternar('fuera')}><i className="ti ti-building-store" /> {FORMAS_DE_VENTA.porMiCuenta}</button>
         </div>
 
         <div className={`panel-expandible ${abiertos.resenas ? '' : 'hidden'}`} data-panel="resenas" data-id={p.id}>{cargados.resenas && <ResenasSoloLectura productoId={p.id} />}</div>
@@ -94,14 +97,37 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
   );
 }
 
+// Un borrador que vendió entero por su cuenta se cerró sin publicarse: aquí quedan sus ventas y, si se equivocó, al anular
+// una vuelve a sus borradores. No tiene página pública, así que no lleva certificación ni reseñas.
+function TarjetaCerrada({ p, indice }: { p: ProductoMio; indice: number }) {
+  const [abierto, setAbierto] = useState(false);
+  const vendido = Number(p.fuera?.vendido ?? 0);
+  const conPrecio = Number(p.fuera?.cantidad_con_precio ?? 0); // el precio es opcional: solo se suma lo que lo lleva
+  return (
+    <div className="product-card productor-card productor-card-cerrada" data-producto-id={p.id} style={{ animationDelay: `${Math.min(indice, 12) * 35}ms`, cursor: 'default' }}>
+      <div className="product-card-body">
+        <span className="pill pill-estado pill-vendido-aparte"><i className="ti ti-circle-check" aria-hidden="true" /> Vendido por mi cuenta</span>
+        <h4>{p.nombre}</h4>
+        <p className="cerrada-resumen">
+          Vendiste <strong>{cantidadCon(vendido, p.unidad_medida)}</strong>
+          {conPrecio > 0 && <> y cobraste <strong>{formatearMoneda(p.fuera?.ingreso ?? 0)}</strong>{conPrecio < vendido && ` por ${cantidadCon(conPrecio, p.unidad_medida)}: lo demás lo anotaste sin precio`}</>}.
+        </p>
+        <button type="button" className="btn btn-outline btn-sm btn-toggle-fuera" aria-expanded={abierto} onClick={() => setAbierto(!abierto)}><i className="ti ti-building-store" aria-hidden="true" /> {abierto ? 'Ocultar mis ventas' : 'Ver mis ventas'}</button>
+        {abierto && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} /></div>}
+      </div>
+    </div>
+  );
+}
+
 export default function ProductosPage() {
   const queryClient = useQueryClient();
   const misProductos = useMisProductos();
   const registros = useRegistros();
   const chacras = useChacras();
   const lista = misProductos.data ?? [];
-  // Todo lo que no es borrador: en camino al almacén (en_transito) y a la venta (disponible).
-  const publicados = lista.filter((p) => p.estado !== 'borrador');
+  // Los publicados: en camino al almacén (en_transito) y a la venta (disponible).
+  const publicados = lista.filter((p) => p.estado !== 'borrador' && p.estado !== 'cerrado');
+  const cerrados = lista.filter((p) => p.estado === 'cerrado');
   const enTransito = lista.filter((p) => p.estado === 'en_transito');
   function refrescar() {
     void queryClient.invalidateQueries({ queryKey: ['productor', 'mis-productos'] });
@@ -116,7 +142,7 @@ export default function ProductosPage() {
         <h3><Texto clave="seccion.publicados">Mis productos publicados</Texto></h3>
         <button type="button" className="btn btn-outline" id="btn-refrescar-mis-productos" onClick={refrescar}>↻ Refrescar</button>
       </div>
-      <div id="mis-productos-grid" className="grid">
+      <div id="mis-productos-grid" className="grid mis-productos-grid">
         {misProductos.isFetching && !publicados.length ? <SkeletonProductos cantidad={3} />
           : publicados.map((p, i) => <TarjetaProductorProducto key={p.id} p={p} indice={i} />)}
       </div>
@@ -124,8 +150,16 @@ export default function ProductosPage() {
         <div id="mis-productos-empty" className="empty-state">
           <span className="empty-state-icon"><i className="ti ti-seedling" /></span>
           <p><strong>Aún no tienes productos publicados</strong></p>
-          <p className="muted">Completa un borrador de arriba y publícalo para que aparezca en el catálogo.</p>
+          <p className="muted">Completa uno de <Link to="/productor/borradores">tus borradores</Link> y publícalo para que aparezca en el catálogo.</p>
         </div>
+      )}
+
+      {cerrados.length > 0 && (
+        <section className="mis-cerrados" aria-labelledby="mis-cerrados-titulo">
+          <div className="section-header inner"><h3 id="mis-cerrados-titulo">Vendido todo por mi cuenta</h3></div>
+          <p className="muted">Estas cosechas no se publicaron en ChakraShop, pero cuentan en tu ganancia real.</p>
+          <div className="grid mis-productos-grid">{cerrados.map((p, i) => <TarjetaCerrada key={p.id} p={p} indice={i} />)}</div>
+        </section>
       )}
     </div>
   );

@@ -273,12 +273,14 @@ a.perfil-acceso { text-decoration: none; }
   .perfil-seguridad-enviar, .perfil-sesiones-abrir { justify-self: stretch; justify-content: center; }
 }
 
-/* ============ FUERA DE CHAKRASHOP (2026-12-17): venta por su cuenta, retiros del almacén y reparto de la cosecha ============
-   Colores del reparto: en ChakraShop = verde de la marca; vendido por su cuenta = dorado cosecha; lo que le queda por vender
-   = beige (lo que puede malograrse); por recoger del almacén = rayado gris verde. La leyenda siempre lleva el número: el
-   color nunca es lo único que dice cuánto es. */
-.fuera-panel, .reparto-cosecha, .retiros-almacen {
+/* ============ CÓMO VENDE SU COSECHA: «Por mi cuenta», retiros del almacén y las tres opciones del borrador ============
+   Colores del reparto: desde el almacén = verde de la marca; lo entrego yo = verde azulado (medido contra los demás tramos,
+   también con daltonismo); vendido por su cuenta = dorado cosecha; lo que le queda por vender = beige (lo que puede
+   malograrse); por recoger del almacén = rayado gris verde. La leyenda siempre lleva el número: el color nunca es lo único
+   que dice cuánto es. */
+.fuera-panel, .como-vendes, .retiros-almacen {
   --fuera-chakrashop: var(--color-primario);
+  --fuera-entrego: #2f7f79;
   --fuera-vendido: var(--acento-cosecha);
   --fuera-queda: #cdbf9f;
   --fuera-retiro: repeating-linear-gradient(135deg, #82907a 0 5px, #a9b3a1 5px 10px);
@@ -295,6 +297,7 @@ a.perfil-acceso { text-decoration: none; }
 .fuera-barra.grande { height: 16px; }
 .fuera-seg { display: block; height: 100%; min-width: 6px; border-radius: 999px; transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1); }
 .fuera-seg.chakrashop, .fuera-punto.chakrashop { background: var(--fuera-chakrashop); }
+.fuera-seg.entrego, .fuera-punto.entrego { background: var(--fuera-entrego); }
 .fuera-seg.vendido, .fuera-punto.vendido { background: var(--fuera-vendido); }
 .fuera-seg.queda, .fuera-punto.queda { background: var(--fuera-queda); }
 .fuera-seg.retiro, .fuera-punto.retiro { background: var(--fuera-retiro); }
@@ -323,15 +326,15 @@ a.perfil-acceso { text-decoration: none; }
 .fuera-form { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 14px; background: #fff; border: 1.5px solid var(--borde); box-shadow: 0 6px 18px rgba(27, 67, 50, 0.07); animation: fadeIn 0.2s ease; }
 .fuera-form h6 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 0.95rem; color: var(--color-primario); }
 .fuera-form-intro { margin: 0; font-size: 0.85rem; line-height: 1.45; color: var(--texto-suave); }
-.fuera-form label, .retiro-form label, .reparto-cosecha-entrada label { display: flex; flex-direction: column; gap: 6px; font-size: 0.86rem; font-weight: 700; color: var(--texto); }
-.fuera-form input, .retiro-form input, .reparto-cosecha-entrada input {
+.fuera-form label, .retiro-form label { display: flex; flex-direction: column; gap: 6px; font-size: 0.86rem; font-weight: 700; color: var(--texto); }
+.fuera-form input, .retiro-form input {
   width: 100%; min-height: 44px; padding: 10px 12px; border-radius: 10px; border: 1.5px solid var(--borde);
   font: inherit; font-size: 1rem; font-weight: 600; color: var(--texto); background: #fff;
 }
-.fuera-form input:focus-visible, .retiro-form input:focus-visible, .reparto-cosecha-entrada input:focus-visible {
+.fuera-form input:focus-visible, .retiro-form input:focus-visible {
   outline: none; border-color: var(--color-primario); box-shadow: 0 0 0 3px rgba(45, 59, 42, 0.18);
 }
-.fuera-form input[aria-invalid="true"], .retiro-form input[aria-invalid="true"], .reparto-cosecha-entrada input[aria-invalid="true"] { border-color: var(--fuera-error); }
+.fuera-form input[aria-invalid="true"], .retiro-form input[aria-invalid="true"] { border-color: var(--fuera-error); }
 .fuera-ayuda { font-size: 0.8rem; font-weight: 500; line-height: 1.4; color: var(--texto-suave); }
 .fuera-ayuda.error { font-weight: 700; color: var(--fuera-error); }
 .fuera-ayuda strong { color: var(--color-primario); }
@@ -355,21 +358,81 @@ a.perfil-acceso { text-decoration: none; }
 .fuera-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; background: var(--acento-cosecha-suave); color: var(--acento-cosecha-texto); font-size: 0.78rem; font-weight: 700; line-height: 1.3; }
 .fuera-chip.pendiente { background: #eef1ea; color: var(--color-primario); }
 
-/* El borrador: cuánto de la cosecha va a ChakraShop. */
-.reparto-cosecha { display: flex; flex-direction: column; gap: 12px; margin: 14px 0 18px; padding: 16px 18px; border-radius: 16px; background: var(--acento-cosecha-suave); border: 1px solid rgba(161, 98, 7, 0.2); }
-.reparto-cosecha-cabeza { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 14px; }
-.reparto-cosecha-cabeza h5 { display: flex; align-items: center; gap: 8px; margin: 0; font-family: var(--font-titulo); font-size: 1.05rem; color: var(--color-primario); }
-.reparto-cosecha-cabeza > span { font-size: 0.88rem; color: var(--texto-suave); }
-.reparto-cosecha-cabeza > span strong { color: var(--texto); }
-.reparto-cosecha-entrada { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
-.reparto-cosecha-entrada label { flex: 1 1 200px; max-width: 280px; }
-.reparto-cosecha-rapidos { display: inline-flex; gap: 6px; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.7); }
-.reparto-rapido { min-height: 40px; padding: 6px 16px; border: none; border-radius: 999px; background: transparent; font-weight: 700; color: var(--texto-suave); cursor: pointer; }
-.reparto-rapido[aria-pressed="true"] { background: #fff; color: var(--color-primario); box-shadow: var(--sombra); }
+/* El borrador: «¿Cómo vendes tu cosecha?», con cuánto va a cada opción. En la computadora, las tres lado a lado; en el
+   celular, una debajo de otra. El ícono de cada opción lleva el color de su tramo en la barra. */
+.como-vendes { display: flex; flex-direction: column; gap: 14px; margin: 0 0 22px; padding: 18px; border-radius: 16px; background: var(--color-superficie); }
+.como-vendes-cabeza { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 14px; }
+.como-vendes-cabeza h5 { margin: 0; font-family: var(--font-titulo); font-size: 1.2rem; line-height: 1.3; color: var(--color-primario); }
+.como-vendes-cabeza > span { font-size: 0.95rem; color: var(--color-secundario); }
+.como-vendes-cabeza > span strong { color: var(--texto); }
+.como-vendes > .fuera-barra { background: var(--blanco); }
+.como-vendes-opciones { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+
+.como-opcion { --como-color: var(--fuera-chakrashop); display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 1px solid var(--borde); border-radius: 14px; background: var(--blanco); }
+.como-opcion.entrego { --como-color: var(--fuera-entrego); }
+.como-opcion.cuenta { --como-color: var(--fuera-vendido); }
+.como-opcion-cabeza { display: flex; align-items: center; gap: 10px; }
+.como-opcion-cabeza h6 { margin: 0; font-family: var(--font-titulo); font-size: 1.02rem; line-height: 1.3; color: var(--color-primario); }
+.como-opcion-icono { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--como-color); color: var(--blanco); font-size: 1.3rem; }
+.como-opcion-texto { margin: 0; font-size: 0.92rem; line-height: 1.5; color: var(--texto); }
+/* Lo que no se puede usar todavía se ve distinto sin perder contraste: borde punteado, ícono gris y la etiqueta con texto. */
+.como-opcion.apagada { background: transparent; border: 1.5px dashed var(--color-borde); }
+.como-opcion.apagada .como-opcion-icono { background: var(--color-borde); }
+.como-pill { display: inline-flex; align-items: center; align-self: flex-start; gap: 6px; padding: 5px 12px; border-radius: 999px; background: var(--color-fondo-secundario); color: var(--color-secundario); font-size: 0.86rem; font-weight: 700; line-height: 1.3; }
+
+.como-cantidad { display: flex; flex-direction: column; gap: 6px; }
+.como-cantidad label { font-size: 0.92rem; font-weight: 700; color: var(--texto); }
+.como-cantidad-campo { display: flex; align-items: center; border: 1.5px solid var(--borde); border-radius: 12px; background: var(--blanco); }
+.como-cantidad-campo input { flex: 1; width: 100%; min-width: 0; min-height: 50px; padding: 8px 4px 8px 14px; border: none; border-radius: 12px; background: transparent; font-family: var(--font-titulo); font-size: 1.35rem; font-weight: 700; color: var(--color-primario); font-variant-numeric: tabular-nums; }
+.como-cantidad-campo > span { flex: none; padding-right: 14px; font-weight: 700; color: var(--color-secundario); }
+.como-cantidad-campo:focus-within { border-color: var(--color-primario); box-shadow: 0 0 0 3px rgba(45, 59, 42, 0.18); }
+.como-cantidad-campo input:focus-visible { outline: none; }
+.como-cantidad-campo:has(input[aria-invalid="true"]) { border-color: var(--fuera-error); }
+.como-cantidad-campo:has(input:disabled) { background: var(--color-superficie); }
+.como-vendes .fuera-ayuda { font-size: 0.86rem; }
+
+.reparto-rapidos { display: flex; gap: 6px; margin-top: auto; padding: 4px; border-radius: 12px; background: var(--color-superficie); }
+.reparto-rapido { flex: 1; min-height: 44px; padding: 6px 8px; border: none; border-radius: 9px; background: transparent; font-weight: 700; color: var(--color-secundario); cursor: pointer; }
+.reparto-rapido[aria-pressed="true"] { background: var(--blanco); color: var(--color-primario); box-shadow: var(--sombra); }
 .reparto-rapido:focus-visible { outline: 3px solid var(--color-primario); outline-offset: 2px; }
-.reparto-cosecha .fuera-barra { background: rgba(255, 255, 255, 0.75); }
-.reparto-cosecha-texto { margin: 0; font-size: 0.9rem; line-height: 1.5; color: var(--texto); }
-.reparto-cosecha-texto strong { color: var(--color-primario); }
+.reparto-rapido:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.como-recordatorio { display: flex; gap: 8px; align-items: flex-start; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--acento-cosecha-suave); font-size: 0.88rem; line-height: 1.45; color: var(--texto); }
+.como-recordatorio > i { flex: none; margin-top: 2px; font-size: 1.1rem; color: var(--acento-cosecha-texto); }
+.como-cuenta-total { margin: 0; font-family: var(--font-titulo); font-size: 1.35rem; font-weight: 700; line-height: 1.3; color: var(--color-primario); font-variant-numeric: tabular-nums; }
+.como-porque { margin: 0; font-size: 0.88rem; line-height: 1.5; color: var(--color-secundario); }
+.como-opcion .btn-anotar-venta { margin-top: auto; }
+.como-frase { margin: 0; font-size: 0.98rem; line-height: 1.5; color: var(--texto); }
+.como-frase strong { color: var(--color-primario); }
+.como-ventas { display: flex; flex-direction: column; gap: 10px; }
+.como-ventas > .btn { align-self: flex-start; }
+.como-ventas .fuera-historial { padding: 14px; border-radius: 14px; background: var(--blanco); }
+
+/* El formulario de la venta va a todo el ancho, debajo de las opciones: sus tres campos caben en una fila. */
+@media (min-width: 900px) {
+  .como-anotar .fuera-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; align-items: start; }
+  .como-anotar .fuera-form > h6, .como-anotar .fuera-form > .fuera-error, .como-anotar .fuera-form > .fuera-form-acciones { grid-column: 1 / -1; }
+  .como-anotar .fuera-form-acciones .fuera-btn { flex: 0 1 180px; }
+}
+@media (max-width: 899px) {
+  .como-vendes-opciones { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .como-vendes { margin-inline: -8px; padding: 16px 12px; }
+}
+
+/* Qué falta para poder publicar, justo encima del botón. */
+.borrador-falta { display: flex; gap: 8px; align-items: flex-start; margin: 18px 0 0; font-size: 0.95rem; line-height: 1.5; color: var(--texto); }
+.borrador-falta > i { flex: none; margin-top: 3px; font-size: 1.15rem; color: var(--acento-cosecha-texto); }
+.borrador-falta + .btn-publicar-borrador { margin-top: 10px; }
+
+/* Mis productos: las cosechas que vendió enteras por su cuenta (nunca se publicaron). */
+.mis-cerrados { margin-top: 32px; }
+.mis-cerrados > .muted { margin: -6px 0 14px; }
+.pill-vendido-aparte { align-self: flex-start; background: var(--acento-cosecha-suave); color: var(--acento-cosecha-texto); }
+.cerrada-resumen { margin: 0; font-size: 0.95rem; line-height: 1.5; color: var(--texto); }
+.cerrada-resumen strong { color: var(--color-primario); }
+.productor-card-cerrada .btn-toggle-fuera { margin-top: 8px; min-height: 44px; }
 .reparto-error { font-weight: 700; color: var(--fuera-error); }
 
 /* Economía: lo que ganó de verdad con cada cosecha. */
@@ -438,15 +501,15 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
   .dia-ficha:active { transform: none; }
 }
 
-/* Mis productos: al abrir un panel (reseñas, fotos, unidades, venta fuera) en una tarjeta, las vecinas de su fila no se
+/* Mis productos: al abrir un panel (reseñas, fotos, unidades, por mi cuenta) en una tarjeta, las vecinas de su fila no se
    estiran hasta su alto con un espacio en blanco: cada tarjeta mide lo suyo. */
-#mis-productos-grid { align-items: start; }
-/* En el celular, una tarjeta por fila: con sus paneles (venta fuera, unidades, reseñas) dos columnas de 165 px no alcanzan
+.mis-productos-grid { align-items: start; }
+/* En el celular, una tarjeta por fila: con sus paneles (por mi cuenta, unidades, reseñas) dos columnas de 165 px no alcanzan
    y los números se salen de la tarjeta. El catálogo del comprador sigue con dos por fila. */
 @media (max-width: 560px) {
-  #mis-productos-grid { grid-template-columns: 1fr; }
-  /* Dos botones por fila: con tres, "Certificación" y "Venta fuera" no entran y se cortan con "…". */
-  #mis-productos-grid .productor-card-acciones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mis-productos-grid { grid-template-columns: 1fr; }
+  /* Dos botones por fila: con tres, "Certificación" y "Por mi cuenta" no entran y se cortan con "…". */
+  .mis-productos-grid .productor-card-acciones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* ===== «Ya coseché» y la etiqueta «Seguimiento desde la siembra» / «Solo cosecha» =====

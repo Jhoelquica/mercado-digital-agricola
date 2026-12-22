@@ -7,6 +7,13 @@ export type paths = Record<string, never>;
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Body_registrar_cosecha_sin_siembra_productores_produccion_ya_coseche_post */
+        Body_registrar_cosecha_sin_siembra_productores_produccion_ya_coseche_post: {
+            /** Datos */
+            datos: string;
+            /** Archivo */
+            archivo?: string | null;
+        };
         /** Body_subir_foto_de_cosecha_productores_produccion__registro_id__foto_cosecha_post */
         Body_subir_foto_de_cosecha_productores_produccion__registro_id__foto_cosecha_post: {
             /** Archivo */

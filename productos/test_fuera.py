@@ -838,6 +838,30 @@ def test_el_aviso_del_dia_antes_sale_una_sola_vez_y_no_a_quien_lo_acaba_de_pedir
     assert _eventos("retiro_por_vencer", lejos["id"]) == []
 
 
+def test_la_limpieza_de_pruebas_borra_el_producto_con_lo_que_cuelga_de_el(monkeypatch):
+    producto = _producto()
+    _soy_productor(monkeypatch, producto.productor_id)
+    assert _vender_fuera(producto.id, 100).status_code == 200
+    assert _retirar(producto.id, 50).status_code == 200
+    db = main.SessionLocal()
+    try:
+        db.add(main.models.OfertaDirecta(producto_id=producto.id, productor_id=producto.productor_id, stock=10))
+        db.add(main.models.EnvioAlmacen(producto_id=producto.id, productor_id=producto.productor_id, cantidad=600, al_publicar=True))
+        db.commit()
+    finally:
+        db.close()
+
+    assert client.delete(f"/productos/{producto.id}").status_code == 403
+    assert client.delete(f"/productos/{producto.id}", headers={"X-Servicio-Secreto": main.QA_LIMPIEZA_SECRETO}).status_code == 200
+    db = main.SessionLocal()
+    try:
+        for modelo in (main.models.VentaFuera, main.models.RetiroAlmacen, main.models.OfertaDirecta, main.models.EnvioAlmacen):
+            assert db.query(modelo).filter(modelo.producto_id == producto.id).count() == 0, modelo.__tablename__
+        assert db.query(main.models.Producto).filter(main.models.Producto.id == producto.id).count() == 0
+    finally:
+        db.close()
+
+
 def test_dos_pasadas_a_la_vez_no_vencen_ni_avisan_dos_veces(monkeypatch):
     """Productos corre en 3 réplicas y cada una tiene el hilo: dos pasadas al mismo tiempo no devuelven el stock dos
     veces ni dejan dos avisos (las filas se toman con skip_locked)."""

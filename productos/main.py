@@ -676,8 +676,11 @@ def eliminar_producto(producto_id: str, db: Session = Depends(get_db), x_servici
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
 
-    db.query(models.ProductoImagen).filter(models.ProductoImagen.producto_id == producto_id).delete()
-    db.query(models.Resena).filter(models.Resena.producto_id == producto_id).delete()
+    # Solo para limpiar datos de prueba. Lo que cuelga del producto va primero: sin esto, uno con ventas por su cuenta,
+    # un envío o una oferta hacía fallar el borrado con un 500 por la clave foránea.
+    for modelo in (models.ProductoImagen, models.Resena, models.Reserva, models.UnidadAlternativa, models.VentaFuera,
+                   models.RetiroAlmacen, models.OfertaDirecta, models.EnvioAlmacen):
+        db.query(modelo).filter(modelo.producto_id == producto_id).delete()
     db.delete(producto)
     db.commit()
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(producto_id))

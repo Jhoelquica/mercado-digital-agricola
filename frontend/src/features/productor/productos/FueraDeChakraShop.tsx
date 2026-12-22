@@ -1,7 +1,8 @@
-// ---- Fuera de ChakraShop (decisiones del 2026-12-12): lo que el agricultor vende por su cuenta (en la feria, a sus
-// vecinos o a sus clientes) y los retiros del almacén, para que lo que no se vende aquí no se malogre esperando.
-// Es el panel "Venta fuera" de cada tarjeta de Mis productos. Los topes los cuida el servidor (productos/main.py): nunca
-// se vende fuera más de lo que queda, y el retiro aparta el stock en el acto. Aquí se adelantan para avisar junto al campo.
+// ---- «Por mi cuenta» (decisiones del 2026-12-12 y del 2026-12-21): lo que el agricultor vende sin ChakraShop (en la
+// feria, a sus vecinos o a sus clientes) y los retiros del almacén, para que lo que no se vende aquí no se malogre
+// esperando. Es un panel de cada tarjeta de Mis productos; el borrador usa su formulario y su historial (ComoVendes.tsx).
+// Los topes los cuida el servidor (productos/main.py): nunca se vende más de lo que queda, y el retiro aparta el stock en
+// el acto. Aquí se adelantan para avisar junto al campo.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { productos, type EstadoRetiro, type FueraDeProducto, type ProductoMio, type ResumenFuera, type RetiroAlmacen } from '../../../api/productos';
@@ -10,6 +11,7 @@ import { manejarError, toast } from '../../../components/Toast';
 import { cuandoCorto, cuandoEs, diaCorto, DIAS_PARA_RECOGER, diasParaRecoger, fichaDeDia } from '../../../lib/diaDeRecojo';
 import { formatearFechaCortaServidor, formatearMoneda } from '../../../lib/formato';
 import { unidadPlural } from '../../../lib/productos';
+import { FORMAS_DE_VENTA } from '../../../lib/reparto';
 import { fechaIso, formatearFechaCorta, sumarDias } from '../comun';
 
 // Mismo tope que el servidor (VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS).
@@ -21,19 +23,24 @@ const leerNumero = (texto: string) => (texto.trim() === '' ? NaN : Number(texto.
 
 const ESTADO_RETIRO: Record<EstadoRetiro, string> = { pendiente: 'Por recoger', entregado: 'Entregado', cancelado: 'Cancelado', vencido: 'Venció' };
 
-export interface Segmento { clave: 'chakrashop' | 'retiro' | 'vendido' | 'queda'; etiqueta: string; valor: number }
+// Por qué anotar (decisión del 2026-12-21): se dice en el panel y en el borrador.
+export const POR_QUE_ANOTAR = 'Anota lo que vendas: tu ganancia real solo cuenta lo anotado, y lo que no anotas la app cree que todavía lo tienes.';
 
-// En qué quedó la cosecha: lo que sigue en ChakraShop (vendido aquí o a la venta), lo que espera ser recogido del almacén,
-// lo vendido por su cuenta y lo que le queda por vender. Suman lo cosechado. null en los productos de antes del cambio
-// (no guardan cuánto se cosechó).
+export interface Segmento { clave: 'chakrashop' | 'retiro' | 'entrego' | 'vendido' | 'queda'; etiqueta: string; valor: number }
+
+// En qué quedó la cosecha, según cómo se vende: lo que fue al almacén (vendido o a la venta), lo que espera ser recogido
+// ahí, lo que entrega él mismo, lo vendido por su cuenta y lo que le queda por vender. Suman lo cosechado. null en los
+// productos de antes del cambio (no guardan cuánto se cosechó).
 export function segmentosDeCosecha(p: ProductoMio, r: ResumenFuera): Segmento[] | null {
   if (p.cantidad_cosechada == null) return null;
   const pendiente = r.retiro_pendiente?.cantidad ?? 0;
-  const puesta = p.estado === 'borrador' ? Number(p.stock ?? 0) : Number(p.cantidad_publicada ?? p.cantidad_cosechada);
+  const sinPublicar = p.estado === 'borrador' || p.estado === 'cerrado';
+  const alAlmacen = sinPublicar ? Number(p.stock ?? 0) : Number(p.cantidad_publicada ?? p.cantidad_cosechada) + r.enviado_al_almacen;
   return [
-    { clave: 'chakrashop', etiqueta: 'En ChakraShop', valor: Math.max(0, puesta - r.retirado - pendiente) },
+    { clave: 'chakrashop', etiqueta: FORMAS_DE_VENTA.almacen, valor: Math.max(0, alAlmacen - r.retirado - pendiente) },
     { clave: 'retiro', etiqueta: 'Por recoger en el almacén', valor: pendiente },
-    { clave: 'vendido', etiqueta: 'Vendido por tu cuenta', valor: r.vendido },
+    { clave: 'entrego', etiqueta: FORMAS_DE_VENTA.entregoYo, valor: r.oferta_directa?.asignada ?? 0 },
+    { clave: 'vendido', etiqueta: 'Vendido por mi cuenta', valor: r.vendido },
     { clave: 'queda', etiqueta: 'Te queda por vender', valor: r.disponible },
   ];
 }
@@ -48,7 +55,7 @@ export function BarraReparto({ segmentos, grande = false }: { segmentos: Pick<Se
   );
 }
 
-// En la tarjeta, a la vista sin abrir nada: lo que espera en el almacén y lo que le queda por vender fuera.
+// En la tarjeta, a la vista sin abrir nada: lo que espera en el almacén y lo que le queda por vender por su cuenta.
 export function ChipsFuera({ p }: { p: ProductoMio }) {
   const r = p.fuera;
   if (!r || (!r.retiro_pendiente && r.disponible <= 0)) return null;
@@ -59,7 +66,7 @@ export function ChipsFuera({ p }: { p: ProductoMio }) {
           <i className="ti ti-building-warehouse" aria-hidden="true" /> Por recoger{r.retiro_pendiente.fecha_recojo ? ` ${cuandoCorto(r.retiro_pendiente.fecha_recojo)}` : ''}: {cantidadCon(r.retiro_pendiente.cantidad, p.unidad_medida)}
         </span>
       )}
-      {r.disponible > 0 && <span className="fuera-chip"><i className="ti ti-building-store" aria-hidden="true" /> Te quedan {cantidadCon(r.disponible, p.unidad_medida)} fuera</span>}
+      {r.disponible > 0 && <span className="fuera-chip"><i className="ti ti-building-store" aria-hidden="true" /> Te quedan {cantidadCon(r.disponible, p.unidad_medida)} por vender</span>}
     </div>
   );
 }
@@ -82,7 +89,16 @@ function ConfirmarEnLinea({ texto, pregunta, si, alConfirmar }: { texto: ReactNo
   );
 }
 
-function FormVenta({ p, disponible, alTerminar }: { p: ProductoMio; disponible: number; alTerminar: (guardada: boolean) => void }) {
+interface PropsFormVenta {
+  p: ProductoMio;
+  disponible: number;                                      // lo más que puede anotar
+  enOferta: number;                                        // lo que tiene en «lo entrego yo»: una venta por su cuenta nunca sale de ahí
+  aviso?: (cantidad: number) => string | null;             // qué más cambia al guardar (el borrador baja lo del almacén)
+  antesDeAnotar?: (cantidad: number) => Promise<void>;     // y lo que hay que guardar antes para que cambie
+  alTerminar: (guardada: boolean) => void;
+}
+
+export function FormVenta({ p, disponible, enOferta, aviso, antesDeAnotar, alTerminar }: PropsFormVenta) {
   const id = useId();
   const unidad = p.unidad_medida || 'kg';
   const hoy = fechaIso(new Date());
@@ -97,7 +113,8 @@ function FormVenta({ p, disponible, alTerminar }: { p: ProductoMio; disponible: 
   const n = leerNumero(cantidad);
   const errorCantidad = cantidad.trim() === '' ? null
     : !(n > 0) ? 'Escribe cuánto vendiste: más de 0.'
-    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender fuera.` : null;
+    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender.${enOferta > 0 ? ` Tienes ${cantidadCon(enOferta, unidad)} en «${FORMAS_DE_VENTA.entregoYo}»: si vendiste de ahí, bájalos primero.` : ''}` : null;
+  const ayudaCantidad = errorCantidad ?? (n > 0 ? aviso?.(n) : null) ?? `Te quedan ${cantidadCon(disponible, unidad)} por vender.`;
   const precioNumero = leerNumero(precio);
   const conPrecio = precio.trim() !== '';
   const errorPrecio = conPrecio && !(precioNumero > 0) ? 'El precio debe ser mayor a 0, o déjalo vacío.' : null;
@@ -110,12 +127,16 @@ function FormVenta({ p, disponible, alTerminar }: { p: ProductoMio; disponible: 
     setEnviando(true);
     setError(null);
     try {
-      await productos.fuera.registrarVenta(p.id, {
-        cantidad: Math.round(n * 100) / 100,
+      const vendida = Math.round(n * 100) / 100;
+      await antesDeAnotar?.(vendida);
+      const { estado } = await productos.fuera.registrarVenta(p.id, {
+        cantidad: vendida,
         precio_unitario: conPrecio ? Math.round(precioNumero * 100) / 100 : null,
         fecha_venta: fecha || null,
       });
-      toast(`Venta anotada: ${cantidadCon(n, unidad)} vendidos por tu cuenta`);
+      toast(estado === 'cerrado'
+        ? 'Listo: vendiste todo por tu cuenta. Salió de tus borradores y tus ventas quedan en «Mis productos».'
+        : `Venta anotada: ${cantidadCon(vendida, unidad)} vendidos por tu cuenta`);
       alTerminar(true);
     } catch (err) {
       // Lo escrito se queda: solo se muestra por qué no se pudo.
@@ -130,7 +151,7 @@ function FormVenta({ p, disponible, alTerminar }: { p: ProductoMio; disponible: 
       <label htmlFor={`${id}-cantidad`}>¿Cuánto vendiste? ({unidad})
         <input ref={campoCantidad} id={`${id}-cantidad`} type="number" inputMode="decimal" min="0.01" max={disponible} step="0.01" required autoFocus
           aria-invalid={Boolean(errorCantidad)} aria-describedby={`${id}-cantidad-ayuda`} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
-        <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{errorCantidad ?? `Te quedan ${cantidadCon(disponible, unidad)} por vender fuera.`}</span>
+        <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{ayudaCantidad}</span>
       </label>
       <label htmlFor={`${id}-precio`}><span>¿A cuánto cada {unidadPlural(unidad, 1)}? <span className="borrador-opcional">(opcional)</span></span>
         <input ref={campoPrecio} id={`${id}-precio`} type="number" inputMode="decimal" min="0.01" step="0.01" placeholder="S/ 0.00"
@@ -239,7 +260,7 @@ function cierreDelRetiro(r: RetiroAlmacen): string {
   return ` · ${r.estado === 'entregado' ? 'entregado' : 'cancelado'} el ${formatearFechaCortaServidor(r.fecha_resolucion)}`;
 }
 
-function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad: string; alAnular: (ventaId: string) => Promise<boolean> }) {
+export function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad: string; alAnular: (ventaId: string) => Promise<boolean> }) {
   const { ventas, retiros } = datos;
   if (!ventas.length && !retiros.length) return <p className="muted fuera-vacio">Aún no anotaste ventas por tu cuenta ni retiros del almacén.</p>;
   return (
@@ -289,15 +310,13 @@ function Historial({ datos, unidad, alAnular }: { datos: FueraDeProducto; unidad
   );
 }
 
-export function PanelFuera({ p }: { p: ProductoMio }) {
+// Lo que anotó de un producto y cómo se anula una venta: lo usan el panel y el borrador (que lo pide solo al abrirlo).
+export function useVentasPorMiCuenta(p: ProductoMio, activa = true) {
   const queryClient = useQueryClient();
-  const id = useId();
   const clave = ['productor', 'fuera', p.id];
-  const consulta = useQuery({ queryKey: clave, queryFn: () => productos.fuera.detalle(p.id) });
-  const [abierto, setAbierto] = useState<'venta' | 'retiro' | null>(null);
-  const unidad = p.unidad_medida || 'kg';
+  const consulta = useQuery({ queryKey: clave, queryFn: () => productos.fuera.detalle(p.id), enabled: activa });
 
-  // Tras cada cambio se recarga el panel y la lista (el stock y los avisos de la tarjeta salen de ahí).
+  // Tras cada cambio se recarga el detalle y la lista (el stock y los avisos de la tarjeta salen de ahí).
   async function recargar() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: clave }),
@@ -306,8 +325,10 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
   }
   async function anular(ventaId: string) {
     try {
-      await productos.fuera.anularVenta(ventaId);
-      toast('Venta anulada: lo vendido vuelve a lo que te queda fuera');
+      const { estado } = await productos.fuera.anularVenta(ventaId);
+      toast(p.estado === 'cerrado' && estado === 'borrador'
+        ? 'Venta anulada: esta cosecha volvió a tus borradores'
+        : 'Venta anulada: lo vendido vuelve a lo que te queda por vender');
       await recargar();
       return true;
     } catch (err) {
@@ -315,6 +336,16 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
       return false;
     }
   }
+  return { consulta, recargar, anular };
+}
+
+export function PanelFuera({ p }: { p: ProductoMio }) {
+  const id = useId();
+  const { consulta, recargar, anular } = useVentasPorMiCuenta(p);
+  const [abierto, setAbierto] = useState<'venta' | 'retiro' | null>(null);
+  const unidad = p.unidad_medida || 'kg';
+  const cerrado = p.estado === 'cerrado';
+
   async function cancelarRetiro(retiroId: string) {
     try {
       await productos.fuera.cancelarRetiro(retiroId);
@@ -335,7 +366,7 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
   if (consulta.isLoading) cuerpo = <SkeletonFilas cantidad={2} />;
   else if (consulta.isError || !consulta.data) {
     cuerpo = (
-      <p className="muted">No se pudo cargar lo de fuera de ChakraShop.{' '}
+      <p className="muted">No se pudo cargar lo que vendes por tu cuenta.{' '}
         <button type="button" className="btn btn-ghost btn-sm fuera-btn-chico" onClick={() => { void consulta.refetch(); }}>Reintentar</button>
       </p>
     );
@@ -354,7 +385,7 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
             <p className="fuera-reparto-total">Cosechaste <strong>{cantidadCon(p.cantidad_cosechada ?? 0, unidad)}</strong></p>
             <BarraReparto segmentos={segmentos} />
             <ul className="fuera-leyenda" aria-label="En qué quedó tu cosecha">
-              {segmentos.filter((s) => s.clave !== 'retiro' || s.valor > 0).map((s) => (
+              {segmentos.filter((s) => s.valor > 0 || !['retiro', 'entrego'].includes(s.clave)).map((s) => (
                 <li key={s.clave}>
                   <span className={`fuera-punto ${s.clave}`} aria-hidden="true" />
                   <span className="fuera-leyenda-nombre">{s.etiqueta}</span>
@@ -364,10 +395,10 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
             </ul>
           </div>
         ) : (r.retirado > 0 || r.vendido > 0) && (
-          // Producto de antes del cambio: salió con toda su cosecha, así que lo de fuera es solo lo retirado.
-          <ul className="fuera-leyenda" aria-label="Lo que tienes fuera de ChakraShop">
+          // Producto de antes del cambio: salió con toda su cosecha, así que por su cuenta solo tiene lo retirado.
+          <ul className="fuera-leyenda" aria-label="Lo que vendes por tu cuenta">
             <li><span className="fuera-punto retiro" aria-hidden="true" /><span className="fuera-leyenda-nombre">Retiraste del almacén</span><strong>{cantidadCon(r.retirado, unidad)}</strong></li>
-            <li><span className="fuera-punto vendido" aria-hidden="true" /><span className="fuera-leyenda-nombre">Vendido por tu cuenta</span><strong>{cantidadCon(r.vendido, unidad)}</strong></li>
+            <li><span className="fuera-punto vendido" aria-hidden="true" /><span className="fuera-leyenda-nombre">Vendido por mi cuenta</span><strong>{cantidadCon(r.vendido, unidad)}</strong></li>
             <li><span className="fuera-punto queda" aria-hidden="true" /><span className="fuera-leyenda-nombre">Te queda por vender</span><strong>{cantidadCon(r.disponible, unidad)}</strong></li>
           </ul>
         )}
@@ -394,9 +425,9 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
           </p>
         )}
 
-        {abierto === 'venta' && <FormVenta p={p} disponible={r.disponible} alTerminar={terminar} />}
+        {abierto === 'venta' && <FormVenta p={p} disponible={r.disponible} enOferta={r.oferta_directa?.stock ?? 0} alTerminar={terminar} />}
         {abierto === 'retiro' && <FormRetiro p={p} alTerminar={terminar} />}
-        {abierto === null && (
+        {abierto === null && !cerrado && (
           <div className="fuera-acciones">
             <button type="button" className="btn btn-primary fuera-btn" disabled={r.disponible <= 0} aria-describedby={r.disponible <= 0 ? `${id}-sin-fuera` : undefined} onClick={() => setAbierto('venta')}>
               <i className="ti ti-receipt" aria-hidden="true" /> Anotar una venta
@@ -410,11 +441,13 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
         )}
         {abierto === null && r.disponible <= 0 && (
           <p className="fuera-nota" id={`${id}-sin-fuera`}>
-            {p.estado === 'disponible' && stock > 0
-              ? 'No te queda nada fuera. Si no se vende en ChakraShop, retira una parte del almacén y véndela tú.'
-              : p.estado === 'en_transito'
-                ? 'No te queda nada fuera. Cuando llegue al almacén podrás retirar una parte si no se vende.'
-                : 'No te queda nada fuera de ChakraShop.'}
+            {cerrado
+              ? 'Ya vendiste todo por tu cuenta. Si te equivocaste, anula esa venta: la cosecha vuelve a tus borradores.'
+              : p.estado === 'disponible' && stock > 0
+                ? 'No te queda nada por vender por tu cuenta. Si no se vende en ChakraShop, retira una parte del almacén y véndela tú.'
+                : p.estado === 'en_transito'
+                  ? 'No te queda nada por vender por tu cuenta. Cuando llegue al almacén podrás retirar una parte si no se vende.'
+                  : 'No te queda nada por vender por tu cuenta.'}
           </p>
         )}
 
@@ -426,8 +459,8 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
   return (
     <div className="fuera-panel">
       <div className="fuera-cabeza">
-        <h5><i className="ti ti-building-store" aria-hidden="true" /> Fuera de ChakraShop</h5>
-        <p>Lo que vendes por tu cuenta: en la feria, a tus vecinos o a tus clientes.</p>
+        <h5><i className="ti ti-building-store" aria-hidden="true" /> {FORMAS_DE_VENTA.porMiCuenta}</h5>
+        <p>Lo que vendes sin ChakraShop: en la feria, a tus vecinos o a tus clientes. {!cerrado && POR_QUE_ANOTAR}</p>
       </div>
       {cuerpo}
     </div>

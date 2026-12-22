@@ -169,8 +169,8 @@ export function AsistenteCosecha({ registro, chacras, catalogo, alCerrar }: { re
           ui.error((err as Error).message || 'No se pudo completar la cosecha. Intenta de nuevo.');
           return false;
         }
-        toast('Listo ✅ Tu producto ya está en "Mis productos" como borrador: ponle precio y publícalo.');
-        if (Voz.leerSolo) Voz.hablar('Listo. Quedó registrado. Ahora ponle precio a tu producto en Mis productos.');
+        toast('Listo ✅ Quedó registrado. Entra a tus borradores y di cómo lo vas a vender.');
+        if (Voz.leerSolo) Voz.hablar('Listo. Quedó registrado. Ahora entra a tus borradores y di cómo lo vas a vender.');
         void queryClient.invalidateQueries({ queryKey: ['productor'] });
         return true;
       },

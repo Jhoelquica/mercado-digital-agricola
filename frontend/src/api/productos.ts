@@ -55,24 +55,49 @@ export interface ProductoMio extends ProductoBase {
   registro_produccion_id: string | null;
   descripcion: string | null;
   // Lo cosechado y lo que puso a la venta al publicar (null en los productos de antes del 2026-12-17: salieron con toda
-  // su cosecha). Lo demás lo vende por su cuenta.
+  // su cosecha). Lo demás lo entrega él mismo o lo vende por su cuenta.
   cantidad_cosechada?: number | null;
   cantidad_publicada?: number | null;
   fuera?: ResumenFuera | null;
 }
 
-// ---- Fuera de ChakraShop: ventas por su cuenta y retiros del almacén (productos/main.py, decisiones del 2026-12-12) ----
+// ---- «En ChakraShop, lo entrego yo» (decisiones del 2026-12-21): lo que ofrece para llevárselo él al comprador ----
+export interface OfertaDirecta {
+  stock: number;                // lo que sigue a la venta
+  asignada: number;             // lo que puso ahí: lo que sigue más lo ya vendido
+  vendido: number;
+  sellada: boolean;             // si ya tiene su bloque en la cadena de certificación
+}
+
+// Lo que manda al almacén: el primero sale al publicar; los demás, de lo que le queda por vender.
+export interface EnvioAlmacen {
+  id: string;
+  producto_id: string;
+  cantidad: number;
+  al_publicar: boolean;
+  estado: 'en_camino' | 'recibido';
+  fecha_creacion: string | null;
+  cantidad_recibida: number | null;
+  merma: number | null;
+  observaciones: string | null;
+  fecha_llegada: string | null;
+}
+
+// ---- «Por mi cuenta»: lo que vende fuera de ChakraShop, y los retiros del almacén (productos/main.py) ----
 export interface ResumenFuera {
-  quedo_fuera: number;          // de la cosecha, lo que no puso a la venta aquí
+  quedo_fuera: number;          // de la cosecha, lo que no mandó al almacén al publicar
   retirado: number;             // lo que sacó del almacén (retiros entregados)
-  vendido: number;              // lo registrado como vendido fuera (sin las anuladas)
-  disponible: number;           // lo que le queda fuera para vender
+  vendido: number;              // lo que anotó como vendido por su cuenta (sin las anuladas)
+  enviado_al_almacen: number;   // lo que mandó después de publicar
+  disponible: number;           // «Te queda por vender»
   ventas: number;
   ingreso: number;              // soles, solo de las ventas con precio
   cantidad_con_precio: number;
   precio_promedio: number | null;
   // fecha_recojo: el día (en Perú) en que pasa a recogerlo; null solo en los de antes del 2026-12-21.
   retiro_pendiente: { id: string; cantidad: number; fecha_solicitud: string | null; fecha_recojo: string | null } | null;
+  oferta_directa: OfertaDirecta | null;
+  envio_en_camino: EnvioAlmacen | null;
 }
 
 export interface VentaFuera {
@@ -103,6 +128,14 @@ export interface RetiroAlmacen {
   productor_nombre?: string;
   unidad_medida?: string | null;
   stock?: number | null;
+}
+
+// Lo que responden anotar y anular una venta. `estado` es el del producto: un borrador que vendió entero por su cuenta
+// pasa a 'cerrado' (sale de los pendientes sin publicarse), y al anular una de sus ventas vuelve a 'borrador'.
+export interface VentaAnotada {
+  venta: VentaFuera;
+  resumen: ResumenFuera;
+  estado: string;
 }
 
 export interface FueraDeProducto {
@@ -188,6 +221,10 @@ export const productos = {
   precioReferencia: (nombre: string) => request<PrecioReferencia>('productos', `/productos/precio-referencia/${encodeURIComponent(nombre)}`),
   actualizar: (id: string, datos: Esquemas['ProductoActualizar']) => request<ProductoFila>('productos', `/productos/${id}`, { method: 'PATCH', body: datos, auth: true }),
   publicar: (id: string) => request<ProductoFila>('productos', `/productos/${id}/publicar`, { method: 'PATCH', auth: true }),
+  // «En ChakraShop, lo entrego yo». El interruptor (público): apagado, el agricultor no puede subir lo que ofrece, pero sí
+  // bajarlo o quitarlo (0). Lo que baja vuelve a «Te queda por vender».
+  ventaDirecta: () => request<{ activa: boolean }>('productos', '/productos/venta-directa'),
+  cambiarOfertaDirecta: (id: string, cantidad: number) => request<{ resumen: ResumenFuera }>('productos', `/productos/${id}/oferta-directa`, { method: 'PUT', body: { cantidad } satisfies Esquemas['OfertaDirectaCambiar'], auth: true }),
   // El Admin dice cuánto llegó de verdad (entero, no más de lo declarado) y, si quiere, una observación:
   // el servidor deja ambos escritos en la cadena de certificación del producto.
   confirmarLlegadaAlmacen: (id: string, cantidadRecibida: number, observaciones = '') => request<ProductoFila>('productos', `/productos/${id}/confirmar-llegada-almacen`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),
@@ -219,11 +256,11 @@ export const productos = {
   },
   registrarBusqueda: (termino: string) => request<{ registrado: boolean }>('productos', '/productos/busquedas/registrar', { method: 'POST', body: { termino } satisfies Esquemas['BusquedaRegistrar'] }),
   busquedasPopulares: () => request<{ termino: string; total: number }[]>('productos', '/productos/busquedas/populares'),
-  // El agricultor: lo que tiene fuera de ChakraShop de un producto, sus ventas por su cuenta y sus retiros del almacén.
+  // El agricultor: lo que le queda por vender de un producto, sus ventas por su cuenta y sus retiros del almacén.
   fuera: {
     detalle: (id: string) => request<FueraDeProducto>('productos', `/productos/${id}/fuera`, { auth: true }),
-    registrarVenta: (id: string, datos: Esquemas['VentaFueraCrear']) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/${id}/ventas-fuera`, { method: 'POST', body: datos, auth: true }),
-    anularVenta: (ventaId: string) => request<{ venta: VentaFuera; resumen: ResumenFuera }>('productos', `/productos/ventas-fuera/${ventaId}/anular`, { method: 'POST', auth: true }),
+    registrarVenta: (id: string, datos: Esquemas['VentaFueraCrear']) => request<VentaAnotada>('productos', `/productos/${id}/ventas-fuera`, { method: 'POST', body: datos, auth: true }),
+    anularVenta: (ventaId: string) => request<VentaAnotada>('productos', `/productos/ventas-fuera/${ventaId}/anular`, { method: 'POST', auth: true }),
     pedirRetiro: (id: string, cantidad: number, fechaRecojo: string) => request<RetiroAlmacen>('productos', `/productos/${id}/retiros`, { method: 'POST', body: { cantidad, fecha_recojo: fechaRecojo } satisfies Esquemas['RetiroCrear'], auth: true }),
     // El agricultor cancela el suyo sin motivo; el admin, con motivo (lo ve el agricultor).
     cancelarRetiro: (retiroId: string, nota?: string) => request<RetiroAlmacen>('productos', `/productos/retiros/${retiroId}/cancelar`, { method: 'POST', body: nota ? ({ nota } satisfies Esquemas['RetiroResolver']) : undefined, auth: true }),
