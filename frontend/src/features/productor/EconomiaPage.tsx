@@ -14,7 +14,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
 import { VentasProductor } from '../ventas/ventas';
-import { badgeDeEstado, calcularResumenEconomico, contarSiembras, sinGastosAnotados, useMisProductos, useRegistros } from './comun';
+import { badgeDeEstado, calcularResumenEconomico, contarSiembras, palabrasDelProducto, sinGastosAnotados, useMisProductos, useRegistros } from './comun';
 import { cantidadCon } from './productos/FueraDeChakraShop';
 import { useRecojos } from './productos/LlegadasAlmacen';
 
@@ -81,7 +81,7 @@ function GananciaReal() {
                 <tr key={f.p.id}>
                   <th scope="row">
                     <span className="celda-titulo">{f.p.nombre}</span>
-                    <span className="celda-sub">{f.p.cantidad_cosechada != null ? `${cantidadCon(Number(f.p.cantidad_cosechada), unidad)} cosechados · ` : ''}{NOMBRE_ESTADO_PRODUCTO[f.p.estado] ?? f.p.estado}</span>
+                    <span className="celda-sub">{f.p.cantidad_cosechada != null ? `${palabrasDelProducto(f.p, registros.data).resumenCuanto} ${cantidadCon(Number(f.p.cantidad_cosechada), unidad)} · ` : ''}{NOMBRE_ESTADO_PRODUCTO[f.p.estado] ?? f.p.estado}</span>
                   </th>
                   <td className="num">{formatearMoneda(f.neto)}<span className="celda-sub">{f.bruto > 0 ? `de ${formatearMoneda(f.bruto)} vendidos` : f.p.estado === 'cerrado' ? 'no se publicó' : 'aún sin ventas'}</span></td>
                   <td className="num">{vendidoFuera > 0 ? formatearMoneda(f.fuera) : '—'}<span className="celda-sub">{vendidoFuera > 0 ? `${cantidadCon(vendidoFuera, unidad)}${sinPrecio > 0 ? ` (${cantidadCon(sinPrecio, unidad)} sin precio)` : ''}` : 'nada anotado'}</span></td>

@@ -11,7 +11,7 @@ import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
 import { CATEGORIAS_PRODUCTO, ICONOS_CATEGORIA, NOMBRE_CATEGORIA } from '../../lib/productos';
 import { baseDeReferencia, descripcionSugerida, precioSugerido, SIN_REFERENCIA_SUFICIENTE } from '../../lib/reglas';
-import { palabrasDe, useChacras, useMisProductos, useRegistros, type Palabras } from './comun';
+import { palabrasDelProducto, useChacras, useMisProductos, useRegistros, type Palabras } from './comun';
 import { ComoVendes, useReparto } from './productos/ComoVendes';
 import { GestorFotos, useImagenesProducto } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
@@ -186,7 +186,7 @@ export default function BorradoresPage() {
         {!listos && <SkeletonFilas cantidad={1} />}
         {listos && borradores.map((p, i) => (
           <TarjetaBorrador key={p.id} p={p} indice={i} sug={sugerenciasDeBorrador(p, registros.data ?? [], chacras.data ?? [])}
-            palabras={palabrasDe(registros.data?.find((r) => String(r.id) === String(p.registro_produccion_id))?.tipo_produccion)} />
+            palabras={palabrasDelProducto(p, registros.data)} />
         ))}
       </div>
       {listos && !misProductos.isError && !borradores.length && (

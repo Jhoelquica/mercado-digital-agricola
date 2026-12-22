@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { chacras } from '../../api/chacras';
 import { ApiError } from '../../api/errors';
 import { productores, type CatalogoPlantillas, type RegistroProduccion } from '../../api/productores';
-import { productos } from '../../api/productos';
+import { productos, type ProductoMio } from '../../api/productos';
 import { transporte } from '../../api/transporte';
 import { useAuth } from '../../auth/AuthContext';
 
@@ -95,6 +95,10 @@ const PALABRAS_TIPO: Record<string, Palabras> = {
 };
 
 export const palabrasDe = (tipo: string | null | undefined): Palabras => PALABRAS_TIPO[tipo || ''] ?? (PALABRAS_TIPO.temporada as Palabras);
+
+// Las palabras de la producción de la que salió un producto.
+export const palabrasDelProducto = (p: ProductoMio, registros: RegistroProduccion[] | undefined): Palabras =>
+  palabrasDe(registros?.find((r) => String(r.id) === String(p.registro_produccion_id))?.tipo_produccion);
 
 // ---- Estados de un registro (productores/models.py): planificado -> cosechado. "aprobado" es histórico (rol
 // verificador retirado el 2026-10-01) y equivale a cosechado.

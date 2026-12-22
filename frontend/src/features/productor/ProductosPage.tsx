@@ -13,7 +13,7 @@ import { FORMAS_DE_VENTA } from '../../lib/reparto';
 import { MediaProducto, SkeletonProductos } from '../catalogo/TarjetasProducto';
 import { abrirModalCertificacion } from '../producto/ModalCertificacion';
 import { Estrellas } from '../producto/ResenasDetalle';
-import { useChacras, useMisProductos, useRegistros } from './comun';
+import { palabrasDelProducto, useChacras, useMisProductos, useRegistros, type Palabras } from './comun';
 import { cantidadCon, ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
 import { GestorFotos } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
@@ -44,7 +44,7 @@ function ResenasSoloLectura({ productoId }: { productoId: string }) {
 type Panel = 'resenas' | 'fotos' | 'unidades' | 'fuera';
 const NINGUNO: Record<Panel, boolean> = { resenas: false, fotos: false, unidades: false, fuera: false };
 
-function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificacion_promedio?: number | null; total_resenas?: number }; indice: number }) {
+function TarjetaProductorProducto({ p, indice, palabras }: { p: ProductoMio & { calificacion_promedio?: number | null; total_resenas?: number }; indice: number; palabras: Palabras }) {
   const stock = Number(p.stock ?? 0);
   const stockBajo = stock > 0 && stock <= 5;
   const sinStock = stock <= 0;
@@ -91,7 +91,7 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
         <div className={`panel-expandible ${abiertos.resenas ? '' : 'hidden'}`} data-panel="resenas" data-id={p.id}>{cargados.resenas && <ResenasSoloLectura productoId={p.id} />}</div>
         <div className={`panel-expandible ${abiertos.fotos ? '' : 'hidden'}`} data-panel="fotos" data-id={p.id}>{cargados.fotos && <GestorFotos productoId={p.id} alCambiar={setFotosCambiadas} />}</div>
         <div className={`panel-expandible ${abiertos.unidades ? '' : 'hidden'}`} data-panel="unidades" data-id={p.id}>{cargados.unidades && <GestorUnidades producto={p} />}</div>
-        {abiertos.fuera && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} /></div>}
+        {abiertos.fuera && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} palabras={palabras} /></div>}
       </div>
     </div>
   );
@@ -99,7 +99,7 @@ function TarjetaProductorProducto({ p, indice }: { p: ProductoMio & { calificaci
 
 // Un borrador que vendió entero por su cuenta se cerró sin publicarse: aquí quedan sus ventas y, si se equivocó, al anular
 // una vuelve a sus borradores. No tiene página pública, así que no lleva certificación ni reseñas.
-function TarjetaCerrada({ p, indice }: { p: ProductoMio; indice: number }) {
+function TarjetaCerrada({ p, indice, palabras }: { p: ProductoMio; indice: number; palabras: Palabras }) {
   const [abierto, setAbierto] = useState(false);
   const vendido = Number(p.fuera?.vendido ?? 0);
   const conPrecio = Number(p.fuera?.cantidad_con_precio ?? 0); // el precio es opcional: solo se suma lo que lo lleva
@@ -113,7 +113,7 @@ function TarjetaCerrada({ p, indice }: { p: ProductoMio; indice: number }) {
           {conPrecio > 0 && <> y cobraste <strong>{formatearMoneda(p.fuera?.ingreso ?? 0)}</strong>{conPrecio < vendido && ` por ${cantidadCon(conPrecio, p.unidad_medida)}: lo demás lo anotaste sin precio`}</>}.
         </p>
         <button type="button" className="btn btn-outline btn-sm btn-toggle-fuera" aria-expanded={abierto} onClick={() => setAbierto(!abierto)}><i className="ti ti-building-store" aria-hidden="true" /> {abierto ? 'Ocultar mis ventas' : 'Ver mis ventas'}</button>
-        {abierto && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} /></div>}
+        {abierto && <div className="panel-expandible" data-panel="fuera" data-id={p.id}><PanelFuera p={p} palabras={palabras} /></div>}
       </div>
     </div>
   );
@@ -144,7 +144,7 @@ export default function ProductosPage() {
       </div>
       <div id="mis-productos-grid" className="grid mis-productos-grid">
         {misProductos.isFetching && !publicados.length ? <SkeletonProductos cantidad={3} />
-          : publicados.map((p, i) => <TarjetaProductorProducto key={p.id} p={p} indice={i} />)}
+          : publicados.map((p, i) => <TarjetaProductorProducto key={p.id} p={p} indice={i} palabras={palabrasDelProducto(p, registros.data)} />)}
       </div>
       {!misProductos.isLoading && !misProductos.isError && !publicados.length && (
         <div id="mis-productos-empty" className="empty-state">
@@ -158,7 +158,7 @@ export default function ProductosPage() {
         <section className="mis-cerrados" aria-labelledby="mis-cerrados-titulo">
           <div className="section-header inner"><h3 id="mis-cerrados-titulo">Vendido todo por mi cuenta</h3></div>
           <p className="muted">Estas cosechas no se publicaron en ChakraShop, pero cuentan en tu ganancia real.</p>
-          <div className="grid mis-productos-grid">{cerrados.map((p, i) => <TarjetaCerrada key={p.id} p={p} indice={i} />)}</div>
+          <div className="grid mis-productos-grid">{cerrados.map((p, i) => <TarjetaCerrada key={p.id} p={p} indice={i} palabras={palabrasDelProducto(p, registros.data)} />)}</div>
         </section>
       )}
     </div>

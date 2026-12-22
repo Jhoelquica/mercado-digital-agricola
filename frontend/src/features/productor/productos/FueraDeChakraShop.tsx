@@ -12,7 +12,7 @@ import { cuandoCorto, cuandoEs, diaCorto, DIAS_PARA_RECOGER, diasParaRecoger, fi
 import { formatearFechaCortaServidor, formatearMoneda } from '../../../lib/formato';
 import { unidadPlural } from '../../../lib/productos';
 import { FORMAS_DE_VENTA } from '../../../lib/reparto';
-import { fechaIso, formatearFechaCorta, sumarDias } from '../comun';
+import { fechaIso, formatearFechaCorta, sumarDias, type Palabras } from '../comun';
 
 // Mismo tope que el servidor (VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS).
 const ANTIGUEDAD_MAXIMA_DIAS = 366;
@@ -339,7 +339,7 @@ export function useVentasPorMiCuenta(p: ProductoMio, activa = true) {
   return { consulta, recargar, anular };
 }
 
-export function PanelFuera({ p }: { p: ProductoMio }) {
+export function PanelFuera({ p, palabras }: { p: ProductoMio; palabras: Palabras }) {
   const id = useId();
   const { consulta, recargar, anular } = useVentasPorMiCuenta(p);
   const [abierto, setAbierto] = useState<'venta' | 'retiro' | null>(null);
@@ -382,7 +382,7 @@ export function PanelFuera({ p }: { p: ProductoMio }) {
       <>
         {segmentos ? (
           <div className="fuera-reparto">
-            <p className="fuera-reparto-total">Cosechaste <strong>{cantidadCon(p.cantidad_cosechada ?? 0, unidad)}</strong></p>
+            <p className="fuera-reparto-total">{palabras.resumenCuanto} <strong>{cantidadCon(p.cantidad_cosechada ?? 0, unidad)}</strong></p>
             <BarraReparto segmentos={segmentos} />
             <ul className="fuera-leyenda" aria-label="En qué quedó tu cosecha">
               {segmentos.filter((s) => s.valor > 0 || !['retiro', 'entrego'].includes(s.clave)).map((s) => (

@@ -30,9 +30,10 @@ let creado = null;
 const dia = (menos) => new Date(Date.now() - 5 * 3600_000 - menos * 86400_000).toISOString().slice(0, 10);
 
 const b = await chromium.launch({ channel: process.env.CANAL || 'msedge', headless: true });
+const PUNTO = { latitude: Number(ch01.ubicacion_latitud) + 0.0003, longitude: Number(ch01.ubicacion_longitud), accuracy: 12 };
 const ctx = await b.newContext({
   viewport: { width: ANCHO, height: 900 }, locale: 'es-PE', timezoneId: 'America/Lima',
-  permissions: ['geolocation'], geolocation: { latitude: Number(ch01.ubicacion_latitud) + 0.0003, longitude: Number(ch01.ubicacion_longitud), accuracy: 12 },
+  permissions: ['geolocation'], geolocation: PUNTO,
 });
 const p = await ctx.newPage();
 const errores = vigilarErrores(p);
@@ -66,12 +67,15 @@ async function recorrer() {
   }
   await esperarPregunta('¿Estás donde tienes tu cosecha?');
   // CH-01 no tiene contorno: se dice a qué distancia está de su chacra, sin advertencia (puede guardarla en su casa).
-  // El GPS simulado de Edge a veces responde «sin señal» la primera vez: se vuelve a tomar, como haría una persona.
+  // El GPS simulado de Edge a veces responde «sin señal», sobre todo con otra prueba corriendo a la vez: se pone de
+  // nuevo el punto y se vuelve a tomar, como haría una persona.
   const gps = p.locator('.evidencia-gps');
-  for (let i = 0; i < 3; i++) {
-    await p.waitForFunction(() => !['espera', 'buscando'].includes(document.querySelector('.evidencia-gps')?.dataset.estado), null, { timeout: 25000 });
-    if ((await gps.getAttribute('data-estado')) !== 'sin-gps') break;
+  const esperarGps = () => p.waitForFunction(() => !['espera', 'buscando'].includes(document.querySelector('.evidencia-gps')?.dataset.estado), null, { timeout: 25000 });
+  await esperarGps();
+  for (let i = 0; i < 6 && (await gps.getAttribute('data-estado')) === 'sin-gps'; i++) {
+    await ctx.setGeolocation(PUNTO);
     await p.click('.btn-gps-tomar');
+    await esperarGps();
   }
   ok('toma la ubicación', ['tomada', 'dentro'].includes(await gps.getAttribute('data-estado')), await texto(p.locator('.evidencia-gps-texto')));
   ok('la ubicación nunca es una advertencia', !/advertencia/i.test(await p.locator('.asistente').textContent()), await texto(p.locator('.evidencia-gps-texto')));
