@@ -143,8 +143,18 @@ export function precioSugerido({ precioReferenciaKg, unidad, equivalenciaKg }: {
   return Math.round(porKg * factor * 100) / 100;
 }
 
+// Cómo se cuenta cuándo se obtuvo cada tipo de producción: los huevos no se siembran, y a un frutal no se lo sembró al
+// empezar la campaña.
+interface FrasesDeOrigen { desde: (inicio: string, fin: string) => string; el: (fin: string) => string; total: string }
+const COSECHADO: FrasesDeOrigen = { desde: (inicio, fin) => `Se sembró el ${inicio} y se cosechó el ${fin}.`, el: (fin) => `Se cosechó el ${fin}.`, total: 'De esta cosecha salieron' };
+const FRASES_DE_ORIGEN: Record<string, FrasesDeOrigen> = {
+  frutal: { ...COSECHADO, desde: (_inicio, fin) => COSECHADO.el(fin) },
+  crianza: { desde: (inicio, fin) => `La recolección fue del ${inicio} al ${fin}.`, el: (fin) => `La recolección fue el ${fin}.`, total: 'En total salieron' },
+  elaboracion: { desde: (inicio, fin) => `La elaboración fue del ${inicio} al ${fin}.`, el: (fin) => `La elaboración terminó el ${fin}.`, total: 'En total salieron' },
+};
+
 // H6: una descripción hecha con lo que ya se sabe de la cosecha (cultivo, chacra, fechas y cantidad). Solo dice lo que hay.
-export function descripcionSugerida({ cultivo, chacra, fechaSiembra, fechaCosecha, cantidad, unidad }: { cultivo?: string | null; chacra?: string | null; fechaSiembra?: string | null; fechaCosecha?: string | null; cantidad?: number | string | null; unidad?: string | null }): string | null {
+export function descripcionSugerida({ cultivo, tipo, chacra, fechaSiembra, fechaCosecha, cantidad, unidad }: { cultivo?: string | null; tipo?: string | null; chacra?: string | null; fechaSiembra?: string | null; fechaCosecha?: string | null; cantidad?: number | string | null; unidad?: string | null }): string | null {
   if (!cultivo) return null;
   const meses = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'setiembre', 'octubre', 'noviembre', 'diciembre'];
   const fecha = (iso: string | null | undefined) => {
@@ -154,12 +164,12 @@ export function descripcionSugerida({ cultivo, chacra, fechaSiembra, fechaCosech
   const siembra = fecha(fechaSiembra);
   const cosecha = fecha(fechaCosecha);
   const partes = [`${cultivo.trim()}${chacra ? ` de la chacra «${String(chacra).trim()}»` : ''}.`];
-  if (siembra && cosecha) partes.push(`Se sembró el ${siembra} y se cosechó el ${cosecha}.`);
-  else if (cosecha) partes.push(`Se cosechó el ${cosecha}.`);
+  const frases = FRASES_DE_ORIGEN[tipo || ''] ?? COSECHADO;
+  if (cosecha) partes.push(siembra ? frases.desde(siembra, cosecha) : frases.el(cosecha));
   const n = Number(cantidad);
   if (n > 0) {
     const nombres: Record<string, string> = { kg: 'kg', unidad: n === 1 ? 'unidad' : 'unidades', litro: n === 1 ? 'litro' : 'litros' };
-    partes.push(`De esta cosecha salieron ${String(Math.round(n * 100) / 100).replace('.', ',')} ${nombres[unidad || ''] || unidad || 'kg'}.`);
+    partes.push(`${frases.total} ${String(Math.round(n * 100) / 100).replace('.', ',')} ${nombres[unidad || ''] || unidad || 'kg'}.`);
   }
   return partes.join(' ');
 }

@@ -34,7 +34,7 @@ function sugerenciasDeBorrador(p: ProductoMio, registros: RegistroProduccion[], 
     base: baseDeReferencia(registro.referencia_productos, registro.referencia_productores),
     precio: precioSugerido({ precioReferenciaKg: registro.precio_referencia_kg, unidad: p.unidad_medida, equivalenciaKg: registro.equivalencia_kg }),
     descripcion: descripcionSugerida({
-      cultivo: registro.cultivo, chacra: chacra?.nombre || chacra?.codigo, fechaSiembra: registro.fecha_siembra,
+      cultivo: registro.cultivo, tipo: registro.tipo_produccion, chacra: chacra?.nombre || chacra?.codigo, fechaSiembra: registro.fecha_siembra,
       fechaCosecha: registro.fecha_cosecha_real, cantidad: registro.cantidad_cosechada, unidad: registro.unidad_medida,
     }),
   };
@@ -55,8 +55,12 @@ function TarjetaBorrador({ p, indice, sug, palabras }: { p: ProductoMio; indice:
   const queryClient = useQueryClient();
   const { data: imagenes = [] } = useImagenesProducto(p.id);
   const [categoria, setCategoria] = useState(p.categoria ?? '');
-  const [precio, setPrecio] = useState(p.precio != null ? String(p.precio) : sug.precio != null ? String(sug.precio) : '');
-  const [descripcion, setDescripcion] = useState(p.descripcion || sug.descripcion || '');
+  // null: todavía no lo tocó, y sigue a lo guardado o a lo sugerido. Recién registrada la cosecha, el borrador puede llegar
+  // antes que ella, y las sugerencias salen de ahí.
+  const [precioEscrito, setPrecio] = useState<string | null>(null);
+  const [descripcionEscrita, setDescripcion] = useState<string | null>(null);
+  const precio = precioEscrito ?? String(p.precio ?? sug.precio ?? '');
+  const descripcion = descripcionEscrita ?? (p.descripcion || sug.descripcion || '');
   const [verUnidades, setVerUnidades] = useState(false);
   const [unidadesAbiertas, setUnidadesAbiertas] = useState(false);
   const [publicando, setPublicando] = useState(false);

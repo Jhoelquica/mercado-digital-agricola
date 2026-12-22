@@ -117,6 +117,10 @@ async function recorrer() {
   // ---------------------------------------------------------------- 2. las tres opciones
   const tarjeta = p.locator(`.borrador-card[data-producto-id="${producto.id}"]`);
   await tarjeta.waitFor({ timeout: 20000 });
+  // El borrador puede llegar antes que su registro: la descripción se completa igual cuando llega.
+  const descripcion = tarjeta.locator('.borrador-descripcion');
+  await p.waitForFunction((id) => document.querySelector(`.borrador-card[data-producto-id="${id}"] .borrador-descripcion`)?.value, producto.id, { timeout: 10000 }).catch(() => {});
+  ok('trae escrita la descripción con los datos de su cosecha, sin siembra', /^Olluco de la chacra «.+»\. Se cosechó el .+ De esta cosecha salieron 1000 kg\.$/.test(await descripcion.inputValue()), await descripcion.inputValue());
   const almacen = tarjeta.locator('.borrador-almacen');
   const frase = tarjeta.locator('.como-frase');
   ok('pregunta «¿Cómo vendes tu cosecha?»', await esIgual(tarjeta.locator('.como-vendes h5'), '¿Cómo vendes tu cosecha?'));

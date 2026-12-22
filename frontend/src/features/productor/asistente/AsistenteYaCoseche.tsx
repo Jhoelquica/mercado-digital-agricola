@@ -30,11 +30,11 @@ const OTRA_COSECHA = 'otra';
 const COSECHA_PASADA_MAXIMA_DIAS = 366;
 
 // Las palabras de cada tipo, en pasado: aquí no hubo un periodo ni una siembra que preguntar.
-const EN_PASADO: Record<string, { medir: string; cuanto: string; cuando: string; todo: string }> = {
-  crianza: { medir: '¿Cómo mides lo que recogiste?', cuanto: '¿Cuánto recogiste?', cuando: '¿Cuándo lo recogiste?', todo: 'Todo lo que recogiste' },
-  elaboracion: { medir: '¿Cómo mides lo que elaboraste?', cuanto: '¿Cuánto elaboraste?', cuando: '¿Cuándo estuvo listo?', todo: 'Todo lo que elaboraste' },
+const EN_PASADO: Record<string, { medir: string; cuanto: string; cuando: string; resumenCuando: string; todo: string }> = {
+  crianza: { medir: '¿Cómo mides lo que recogiste?', cuanto: '¿Cuánto recogiste?', cuando: '¿Cuándo lo recogiste?', resumenCuando: 'Lo recogiste el', todo: 'Todo lo que recogiste' },
+  elaboracion: { medir: '¿Cómo mides lo que elaboraste?', cuanto: '¿Cuánto elaboraste?', cuando: '¿Cuándo estuvo listo?', resumenCuando: 'Estuvo listo el', todo: 'Todo lo que elaboraste' },
 };
-const COSECHA = { medir: '¿Cómo mides tu cosecha?', cuanto: '¿Cuánto cosechaste?', cuando: '¿Cuándo cosechaste?', todo: 'Todo lo que cosechaste' };
+const COSECHA = { medir: '¿Cómo mides tu cosecha?', cuanto: '¿Cuánto cosechaste?', cuando: '¿Cuándo cosechaste?', resumenCuando: 'Cosechaste el', todo: 'Todo lo que cosechaste' };
 const enPasado = (tipo: string | undefined) => EN_PASADO[tipo || ''] ?? COSECHA;
 
 const NOMBRE_UNIDAD: Record<string, string> = { kg: 'kilos', unidad: 'unidades', litro: 'litros' };
@@ -140,7 +140,7 @@ function pasosAsistenteYaCoseche(
         if (e.fecha < masAntigua) return 'Fue hace más de un año: no se puede registrar.';
         return null;
       },
-      resumen: (e) => ({ etiqueta: palabrasDe(e.tipo).resumenCuando, valor: fechaLegible(e.fecha), icono: 'calendar' }),
+      resumen: (e) => ({ etiqueta: enPasado(e.tipo).resumenCuando, valor: fechaLegible(e.fecha), icono: 'calendar' }),
     },
     {
       id: 'anotar-gastos',

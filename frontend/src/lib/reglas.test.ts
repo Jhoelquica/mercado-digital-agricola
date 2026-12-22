@@ -164,6 +164,16 @@ test('H6: la descripción sugerida usa los datos de la siembra y la cosecha, y s
   expect(descripcionSugerida({})).toBeNull();
 });
 
+test('H6: la descripción sugerida habla según el tipo de producción', () => {
+  const fechas = { fechaSiembra: '2026-12-01', fechaCosecha: '2026-12-15' };
+  expect(descripcionSugerida({ cultivo: 'Huevos de gallina', tipo: 'crianza', chacra: 'Parcela baja', fechaCosecha: '2026-12-15', cantidad: 360, unidad: 'unidad' }))
+    .toBe('Huevos de gallina de la chacra «Parcela baja». La recolección fue el 15 de diciembre de 2026. En total salieron 360 unidades.');
+  expect(descripcionSugerida({ cultivo: 'Leche', tipo: 'crianza', ...fechas })).toBe('Leche. La recolección fue del 1 de diciembre de 2026 al 15 de diciembre de 2026.');
+  expect(descripcionSugerida({ cultivo: 'Queso fresco', tipo: 'elaboracion', fechaCosecha: '2026-12-15' })).toBe('Queso fresco. La elaboración terminó el 15 de diciembre de 2026.');
+  expect(descripcionSugerida({ cultivo: 'Palta', tipo: 'frutal', ...fechas })).toBe('Palta. Se cosechó el 15 de diciembre de 2026.');
+  expect(descripcionSugerida({ cultivo: 'Papa', tipo: 'temporada', ...fechas })).toBe('Papa. Se sembró el 1 de diciembre de 2026 y se cosechó el 15 de diciembre de 2026.');
+});
+
 test('H11: el envío propone el estado que sigue (Asignado → En camino → Entregado)', () => {
   const local = ['asignado', 'en_camino', 'entregado'];
   expect(siguienteEstadoEnvio('asignado', local)).toBe('en_camino');
