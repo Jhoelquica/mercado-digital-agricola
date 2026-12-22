@@ -5,6 +5,8 @@ Funciones puras (sin base ni RabbitMQ): reciben el evento tal como llega y devue
 """
 from decimal import Decimal, InvalidOperation
 
+from comun.unidades import nombre_de_unidad
+
 GRACIAS = "¡Gracias por comprar en ChakraShop!"
 
 ESTADOS_LEGIBLES = {
@@ -184,16 +186,10 @@ def fecha_corta(iso):
     return f"{DIAS_SEMANA[dia.weekday()]} {dia.day:02d}/{dia.month:02d}"
 
 
-PLURAL_DE_UNIDAD = {"unidad": "unidades", "saco": "sacos", "arroba": "arrobas", "litro": "litros"}
-
-
 def _cantidad_con_unidad(cantidad, unidad):
     """"50 kg", "3 sacos", "1 saco"; None si el evento no trae la cantidad."""
     numero = _kilos(cantidad)
-    if numero is None:
-        return None
-    unidad = unidad or "kg"
-    return f"{numero} {unidad if numero == '1' else PLURAL_DE_UNIDAD.get(unidad, unidad)}"
+    return None if numero is None else f"{numero} {nombre_de_unidad(unidad, cantidad)}"
 
 
 def mensaje_retiro(datos):

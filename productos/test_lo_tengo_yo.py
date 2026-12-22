@@ -282,7 +282,7 @@ def test_la_venta_por_su_cuenta_no_toca_lo_ofrecido(monkeypatch):
     de_mas = _vender_fuera(producto.id, 150)
     assert de_mas.status_code == 422
     assert de_mas.json()["detail"].startswith("Solo te quedan 100 kg por vender.")
-    assert ("Tienes 300 kg en «En ChakraShop, lo entrego yo»: si vendiste de ahí, bájalos primero."
+    assert ("Tienes 300 kg en «En ChakraShop, lo entrego yo»: si vendiste de ahí, baja primero esa cantidad."
             in de_mas.json()["detail"])
     assert _vender_fuera(producto.id, 100).status_code == 200
     assert _oferta(producto.id).stock == 300

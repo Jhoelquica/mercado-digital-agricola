@@ -113,7 +113,7 @@ export function FormVenta({ p, disponible, enOferta, aviso, antesDeAnotar, alTer
   const n = leerNumero(cantidad);
   const errorCantidad = cantidad.trim() === '' ? null
     : !(n > 0) ? 'Escribe cuánto vendiste: más de 0.'
-    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender.${enOferta > 0 ? ` Tienes ${cantidadCon(enOferta, unidad)} en «${FORMAS_DE_VENTA.entregoYo}»: si vendiste de ahí, bájalos primero.` : ''}` : null;
+    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender.${enOferta > 0 ? ` Tienes ${cantidadCon(enOferta, unidad)} en «${FORMAS_DE_VENTA.entregoYo}»: si vendiste de ahí, baja primero esa cantidad.` : ''}` : null;
   const ayudaCantidad = errorCantidad ?? (n > 0 ? aviso?.(n) : null) ?? `Te quedan ${cantidadCon(disponible, unidad)} por vender.`;
   const precioNumero = leerNumero(precio);
   const conPrecio = precio.trim() !== '';

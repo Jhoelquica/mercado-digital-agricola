@@ -22,6 +22,7 @@ import httpx
 
 import cache
 import models
+from comun.unidades import con_unidad
 from eventos import registrar_evento
 
 logger = logging.getLogger("productos.retiros")
@@ -139,11 +140,11 @@ def avisar_retiros_por_vencer(db, ahora: datetime | None = None) -> int:
 
 def texto_para_la_cadena(retiro, producto) -> str:
     """Lo que queda escrito en la cadena (y se ve al escanear el QR): cuánto volvió al agricultor y qué día."""
-    unidad = producto.unidad_medida or "kg"
     quien = (producto.productor_nombre or "").strip()
     agricultor = f"al agricultor {quien}" if quien else "a su agricultor"
     dia = hoy_en_peru(retiro.fecha_resolucion or datetime.utcnow())
-    return f"{retiro.cantidad} {unidad} de {producto.nombre} volvieron {agricultor} desde el almacén el {dia:%d/%m/%Y}."
+    return (f"{con_unidad(retiro.cantidad, producto.unidad_medida)} de {producto.nombre} volvieron {agricultor} desde el "
+            f"almacén el {dia:%d/%m/%Y}.")
 
 
 def _llamar_a_certificacion(producto_id, referencia: str, texto: str) -> bool:

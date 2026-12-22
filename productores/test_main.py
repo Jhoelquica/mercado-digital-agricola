@@ -1156,7 +1156,7 @@ def test_la_cadena_dice_recogidos_en_la_granja_para_los_huevos(monkeypatch):
                                         tipo_produccion="crianza")
     _registrar_certificacion_real(registro, SimpleNamespace(nombre="Granja Sol"), SimpleNamespace(codigo="GR-1", nombre=None), "p-1")
     texto = capturado["json"]["datos_cosecha"]
-    assert "360 unidad de Huevo de campo recogidos en granja GR-1 por Granja Sol (periodo desde el 01/01/2026, hasta el 20/08/2026)." in texto
+    assert "360 unidades de Huevo de campo recogidos en granja GR-1 por Granja Sol (periodo desde el 01/01/2026, hasta el 20/08/2026)." in texto
     assert "Al registrar lo recogido: a 3,10 km de la granja" in texto and "Foto de lo recogido" in texto
 
 

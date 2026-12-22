@@ -14,7 +14,7 @@ const SEGUIMIENTO_POR_EVENTO: Record<string, Seguimiento> = {
   },
   [COSECHA_SIN_SIEMBRA]: {
     clave: 'solo-cosecha', texto: 'Solo cosecha', icono: 'basket',
-    explicacion: 'El agricultor lo registró después de cosechar: de su siembra no hay datos.',
+    explicacion: 'El agricultor lo registró cuando ya tenía la cosecha: de la siembra (o el inicio de su producción) no hay datos.',
   },
 };
 

@@ -31,6 +31,7 @@ from validaciones import (
     HORAS_PERU, SIEMBRA_FUTURA_MAXIMA_DIAS,
 )
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
+from comun.unidades import con_unidad
 from minio_client import subir_foto_cosecha, asegurar_bucket_publico
 from comun.migraciones import agregar_columnas_faltantes
 from migraciones import pasar_entero_a_decimal, permitir_solo_cosecha
@@ -894,7 +895,7 @@ def _texto_de_la_cosecha(registro, productor, chacra) -> str:
     t = plantillas.TIPOS[tipo]
     lugar = t["lugar"]
     ubicacion = f"{lugar} {chacra.codigo}" + (f" ({chacra.nombre})" if chacra and chacra.nombre else "") if chacra else f"{lugar} no especificada"
-    que_es = (f"{float(registro.cantidad_cosechada):g} {registro.unidad_medida} de {registro.cultivo} {t['obtenidos']} en "
+    que_es = (f"{con_unidad(registro.cantidad_cosechada, registro.unidad_medida)} de {registro.cultivo} {t['obtenidos']} en "
               f"{ubicacion} por {productor.nombre}")
     if getattr(registro, "solo_cosecha", None):
         s = plantillas.SOLO_COSECHA[tipo]
@@ -1449,7 +1450,7 @@ def _repetir_ya_coseche(registro, datos: YaCosecheDatos, productor, db: Session)
     )
     if not es_la_misma:
         raise HTTPException(status_code=409, detail=(
-            f"Esto ya quedó registrado: {float(registro.cantidad_cosechada):g} {registro.unidad_medida} de {registro.cultivo}. "
+            f"Esto ya quedó registrado: {con_unidad(registro.cantidad_cosechada, registro.unidad_medida)} de {registro.cultivo}. "
             "Si quieres registrar otra cosecha, cierra este formulario y vuelve a empezar."))
     chacra = db.query(models.Chacra).filter(models.Chacra.id == registro.chacra_id).first()
     try:

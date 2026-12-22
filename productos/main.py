@@ -42,6 +42,7 @@ import trabajos
 from eventos import EXCHANGE as EXCHANGE_DE_EVENTOS, registrar_evento
 from comun import bandeja_salida
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
+from comun.unidades import con_unidad, numero_legible
 
 
 Base.metadata.create_all(bind=engine)
@@ -1025,16 +1026,10 @@ def resumenes_fuera(db: Session, productos) -> dict:
     return resultado
 
 
-def _numero_legible(valor) -> str:
-    """12.0 -> "12", 12.5 -> "12.5": para los mensajes."""
-    return f"{float(valor):g}"
-
-
 def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
     """«En ChakraShop, desde el almacén»: cuánto de la cosecha manda el agricultor al publicar. 0 si todo lo tiene él (para
     entregarlo él mismo o para venderlo por su cuenta) y, como mucho, lo cosechado menos lo que ya anotó como vendido por
     su cuenta y lo que puso en su oferta directa (eso ya no lo puede mandar)."""
-    unidad = producto.unidad_medida or "kg"
     if producto.cantidad_cosechada is None:
         raise HTTPException(status_code=422, detail="Este borrador no guarda cuánto se cosechó: no se puede cambiar la cantidad.")
     if stock < 0:
@@ -1046,20 +1041,20 @@ def _stock_valido_del_borrador(db: Session, producto, stock: int) -> int:
     if stock > maximo:
         partes = [f"cosechaste {producto.cantidad_cosechada}"]
         if vendido:
-            partes.append(f"ya anotaste {_numero_legible(vendido)} vendidos por tu cuenta")
+            partes.append(f"ya anotaste {numero_legible(vendido)} vendidos por tu cuenta")
         if ofrecido:
             partes.append(f"pusiste {ofrecido} en «En ChakraShop, lo entrego yo»")
         porque = "es lo que cosechaste" if len(partes) == 1 else f"{', '.join(partes[:-1])} y {partes[-1]}"
-        raise HTTPException(status_code=422,
-                            detail=f"Como mucho puedes mandar {max(maximo, 0)} {unidad} al almacén: {porque}.")
+        raise HTTPException(status_code=422, detail=f"Como mucho puedes mandar {con_unidad(max(maximo, 0), producto.unidad_medida)} "
+                                                    f"al almacén: {porque}.")
     return stock
 
 
-def _no_alcanza(queda: float, unidad: str, para: str) -> str:
+def _no_alcanza(queda: float, unidad: str | None, para: str) -> str:
     """El 422 de cuando se quiere comprometer más de lo que le queda por vender (para: "mandar al almacén"...)."""
     if queda <= 0:
         return f"No te queda nada por vender de esta cosecha para {para}."
-    return f"Solo te quedan {_numero_legible(queda)} {unidad} por vender: es lo más que puedes {para}."
+    return f"Solo te quedan {con_unidad(queda, unidad)} por vender: es lo más que puedes {para}."
 
 
 def _productor_id_del_token(credenciales: HTTPAuthorizationCredentials) -> str:
@@ -1175,15 +1170,15 @@ def fuera_de_un_producto(
 def _no_queda_por_vender(producto, resumen: dict) -> str:
     """El 422 de una venta por su cuenta que no alcanza: qué le queda y, si lo que falta está en ChakraShop, qué hacer
     primero. Una venta por su cuenta nunca toca lo que puso en ChakraShop (decisión del 2026-12-21)."""
-    unidad = producto.unidad_medida or "kg"
+    unidad = producto.unidad_medida
     disponible = resumen["disponible"]
     if disponible > 0:
-        partes = [f"Solo te quedan {_numero_legible(disponible)} {unidad} por vender."]
+        partes = [f"Solo te quedan {con_unidad(disponible, unidad)} por vender."]
     else:
         partes = ["No te queda nada por vender de esta cosecha."]
     if (producto.stock or 0) > 0:
         if producto.estado == "borrador":
-            partes.append(f"Pusiste {producto.stock} {unidad} en «En ChakraShop, desde el almacén»: si vendiste de ahí, "
+            partes.append(f"Pusiste {con_unidad(producto.stock, unidad)} en «En ChakraShop, desde el almacén»: si vendiste de ahí, "
                           "baja primero esa cantidad.")
         elif producto.estado == "en_transito":
             partes.append("Lo que mandaste al almacén lo puedes retirar cuando llegue.")
@@ -1191,8 +1186,8 @@ def _no_queda_por_vender(producto, resumen: dict) -> str:
             partes.append("Si quieres vender por tu cuenta lo que está en el almacén, retíralo primero.")
     oferta = resumen["oferta_directa"]
     if oferta and oferta["stock"] > 0:
-        partes.append(f"Tienes {oferta['stock']} {unidad} en «En ChakraShop, lo entrego yo»: si vendiste de ahí, bájalos "
-                      "primero.")
+        partes.append(f"Tienes {con_unidad(oferta['stock'], unidad)} en «En ChakraShop, lo entrego yo»: si vendiste de ahí, "
+                      "baja primero esa cantidad.")
     return " ".join(partes)
 
 
@@ -1283,7 +1278,6 @@ def pedir_retiro(
                                                     f"{retiros.DIAS_PARA_RECOGER} días.")
     productor_id = _productor_id_del_token(credenciales)
     producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
-    unidad = producto.unidad_medida or "kg"
     ocupado = HTTPException(status_code=409, detail="Ya pediste un retiro de este producto: recógelo en el almacén o "
                                                     "cancélalo antes de pedir otro.")
     if producto.estado != "disponible":
@@ -1295,7 +1289,8 @@ def pedir_retiro(
         if not producto.stock:
             detalle = "No queda nada a la venta en el almacén de este producto."
         else:
-            detalle = f"En el almacén hay {producto.stock} {unidad} a la venta: retira esa cantidad o menos."
+            detalle = (f"En el almacén hay {con_unidad(producto.stock, producto.unidad_medida)} a la venta: retira esa "
+                       f"cantidad o menos.")
         raise HTTPException(status_code=422, detail=detalle)
     producto.stock -= datos.cantidad
     # El id se pone aquí (y no al insertar) porque el aviso lo lleva y va en la misma transacción.
@@ -1432,7 +1427,7 @@ def cambiar_oferta_directa(
         queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
         if diferencia > queda:
             raise HTTPException(status_code=422, detail=_no_alcanza(
-                queda, producto.unidad_medida or "kg", "agregar en «En ChakraShop, lo entrego yo»"))
+                queda, producto.unidad_medida, "agregar en «En ChakraShop, lo entrego yo»"))
     if oferta is None and datos.cantidad > 0:
         oferta = models.OfertaDirecta(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
                                       stock=0, asignada=0)
@@ -1461,7 +1456,6 @@ def mandar_al_almacen(
     almacén. Un envío en camino por producto a la vez."""
     productor_id = _productor_id_del_token(credenciales)
     producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
-    unidad = producto.unidad_medida or "kg"
     if producto.estado == "borrador":
         raise HTTPException(status_code=400, detail="Primero publica tu producto: en el borrador eliges cuánto mandas al almacén.")
     ya_viaja = HTTPException(status_code=409, detail="Ya tienes un envío en camino al almacén: cuando llegue, podrás mandar otro.")
@@ -1469,7 +1463,7 @@ def mandar_al_almacen(
         raise ya_viaja
     queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
     if datos.cantidad > queda:
-        raise HTTPException(status_code=422, detail=_no_alcanza(queda, unidad, "mandar al almacén"))
+        raise HTTPException(status_code=422, detail=_no_alcanza(queda, producto.unidad_medida, "mandar al almacén"))
     envio = models.EnvioAlmacen(id=uuid.uuid4(), producto_id=producto.id, productor_id=producto.productor_id,
                                 cantidad=datos.cantidad, al_publicar=False, estado="en_camino",
                                 solicitado_por=usuario.get("sub"))
@@ -2045,17 +2039,15 @@ def publicar_producto(
 def _texto_de_llegada(producto, declarada: int, recibida: int, observaciones: str | None) -> str:
     """El texto que queda en la cadena por la PRIMERA llegada (el envío de cuando se publicó): lo que se declaró, lo que
     llegó y, si hay diferencia u observaciones, también eso. La fecha la pone el bloque."""
-    unidad = producto.unidad_medida or "kg"
+    unidad = producto.unidad_medida
+    llegaron = f"Llegaron al almacén {con_unidad(recibida, unidad)} de {producto.nombre}"
     if recibida == declarada:
-        texto = f"Llegaron al almacén {recibida} {unidad} de {producto.nombre}: la cantidad completa declarada por el productor."
+        texto = f"{llegaron}: la cantidad completa declarada por el productor."
     else:
-        texto = (
-            f"Llegaron al almacén {recibida} {unidad} de {producto.nombre}: "
-            f"{declarada - recibida} {unidad} menos de las {declarada} declaradas por el productor."
-        )
+        texto = f"{llegaron}: {con_unidad(declarada - recibida, unidad)} menos de las {declarada} declaradas por el productor."
     if producto.cantidad_cosechada and producto.cantidad_cosechada > declarada:
-        texto += (f" De su cosecha de {producto.cantidad_cosechada} {unidad}, el productor mandó {declarada} al almacén: "
-                  f"el resto lo tiene él.")
+        texto += (f" De su cosecha de {con_unidad(producto.cantidad_cosechada, unidad)}, el productor mandó {declarada} al "
+                  f"almacén: el resto lo tiene él.")
     if observaciones:
         texto += f" Observaciones: {observaciones}"
     return texto
@@ -2063,14 +2055,14 @@ def _texto_de_llegada(producto, declarada: int, recibida: int, observaciones: st
 
 def _texto_de_otra_llegada(producto, envio, recibida: int, observaciones: str | None) -> str:
     """El texto de la llegada de un «Mandar al almacén»: lo que mandó y cuándo, lo que llegó y la merma si la hubo."""
-    unidad = producto.unidad_medida or "kg"
+    unidad = producto.unidad_medida
     dia = (envio.fecha_creacion + HORAS_PERU).date()
+    llegaron = f"Llegaron al almacén {con_unidad(recibida, unidad)} de {producto.nombre}"
     if recibida == envio.cantidad:
-        texto = (f"Llegaron al almacén {recibida} {unidad} de {producto.nombre} que el productor mandó el {dia:%d/%m/%Y}: "
-                 f"la cantidad completa.")
+        texto = f"{llegaron} que el productor mandó el {dia:%d/%m/%Y}: la cantidad completa."
     else:
-        texto = (f"Llegaron al almacén {recibida} {unidad} de {producto.nombre} de los {envio.cantidad} que el productor "
-                 f"mandó el {dia:%d/%m/%Y}. Merma: {envio.cantidad - recibida} {unidad}.")
+        texto = (f"{llegaron} de los {envio.cantidad} que el productor mandó el {dia:%d/%m/%Y}. "
+                 f"Merma: {con_unidad(envio.cantidad - recibida, unidad)}.")
     if observaciones:
         texto += f" Observaciones: {observaciones}"
     return texto
@@ -2108,14 +2100,14 @@ def _recibir_envio(db: Session, producto, envio, datos: LlegadaAlmacen, usuario:
     - Avisa la llegada (Transporte cierra su recojo, si lo hubo) y a cada reserva que espera."""
     if envio.estado != "en_camino":
         raise HTTPException(status_code=400, detail="Este envío ya llegó al almacén")
-    unidad = producto.unidad_medida or "kg"
     recibida = datos.cantidad_recibida
     if recibida > envio.cantidad:
+        mandado = con_unidad(envio.cantidad, producto.unidad_medida)
         if envio.al_publicar:
-            detalle = (f"No puede llegar más de lo declarado por el productor ({envio.cantidad} {unidad}): esa es la "
+            detalle = (f"No puede llegar más de lo declarado por el productor ({mandado}): esa es la "
                        f"cantidad que certificó la cosecha.")
         else:
-            detalle = f"No puede llegar más de lo que mandó el productor ({envio.cantidad} {unidad})."
+            detalle = f"No puede llegar más de lo que mandó el productor ({mandado})."
         raise HTTPException(status_code=422, detail=detalle)
 
     if envio.al_publicar:
@@ -2215,7 +2207,7 @@ def _cantidad_de_la_reserva(producto, datos: ReservaCrear | None, viaja: int):
         factor = float(alternativa["factor_a_base"])
     if viaja is not None and datos.cantidad * factor > float(viaja):
         raise HTTPException(status_code=422,
-                            detail=f"Solo vienen {viaja} {producto.unidad_medida}: reserva una cantidad menor.")
+                            detail=f"Solo vienen {con_unidad(viaja, producto.unidad_medida)}: reserva una cantidad menor.")
     return datos.cantidad, unidad
 
 
