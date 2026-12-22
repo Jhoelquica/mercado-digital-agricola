@@ -5,8 +5,10 @@
 //      vende entera (el borrador se cierra sin publicarse) y anula esa venta (vuelve a sus borradores).
 //   3. Mira «En ChakraShop, lo entrego yo» con la venta directa encendida, simulada SOLO en este navegador: el interruptor
 //      del clúster no se toca, y el servidor sigue rechazando lo que se intente poner ahí.
+//   4. Lo publica y mira, en otro navegador sin sesión, lo que ve quien compra: el día de la cosecha y «Solo cosecha» en
+//      la página del producto y en el QR, sin la ubicación exacta de la chacra ni la del agricultor.
 // Al terminar, también si algo falla, borra el producto y el registro (el DELETE de limpieza QA, dentro de los pods).
-// Quedan, como en e2e:siembra, la foto en MinIO y el bloque de la cosecha en Certificación.
+// Quedan las dos fotos en MinIO (la de la cosecha y la del producto) y el bloque de la cosecha en Certificación.
 //   npm run e2e:ya-coseche        ANCHO=390 lo corre con el ancho de un celular.
 import { chromium } from 'playwright';
 import {
@@ -25,6 +27,7 @@ const misRegistros = () => api('/productores/productores/produccion/me');
 const ch01 = (await api('/productores/chacras/me')).find((c) => c.codigo === 'CH-01');
 // Lo que creó esta corrida, según la respuesta del servidor: es lo único que se borra al final.
 let creado = null;
+let fotoDelProducto = null;
 
 // El día de Perú, como lo cuentan la pantalla y el servidor.
 const dia = (menos) => new Date(Date.now() - 5 * 3600_000 - menos * 86400_000).toISOString().slice(0, 10);
@@ -209,6 +212,41 @@ async function recorrer() {
   ok('con el interruptor apagado, el servidor lo rechaza y se ve por qué', await contiene(tercera.formulario.locator('.fuera-error'), '«En ChakraShop, lo entrego yo» por ahora no está disponible'), await texto(tercera.formulario.locator('.fuera-error')));
   const alFinal = (await misProductos()).find((x) => x.id === producto.id);
   ok('y no anotó la venta ni creó la oferta', alFinal.fuera?.vendido === 700 && alFinal.fuera?.oferta_directa === null, alFinal.fuera);
+
+  // ---------------------------------------------------------------- 4. lo que ve quien compra
+  await p.unroute('**/api/productos/productos/venta-directa');
+  await p.goto(`${BASE}/productor/borradores`, { waitUntil: 'domcontentloaded' });
+  await tarjeta.waitFor({ timeout: 20000 });
+  await tarjeta.locator('.reparto-rapido', { hasText: 'Todo' }).click();
+  if (!(await tarjeta.locator('.borrador-categoria').inputValue())) await tarjeta.locator('.borrador-categoria').selectOption('tuberculo');
+  await tarjeta.locator('.borrador-precio').fill('3');
+  await tarjeta.locator('.gestor-fotos .upload-input').setInputFiles(FOTO);
+  await tarjeta.locator('.upload-miniatura').first().waitFor({ timeout: 20000 });
+  ok('con la categoría, el precio y la foto ya no falta nada', (await tarjeta.locator('.borrador-falta').count()) === 0);
+  await tarjeta.locator('.btn-publicar-borrador').click();
+  await esperarToast('Producto publicado');
+  const publicado = (await misProductos()).find((x) => x.id === producto.id);
+  fotoDelProducto = publicado.imagen_principal ?? publicado.imagen_url ?? null;
+  ok('se publicó lo que le quedaba: 300 kg en camino al almacén', publicado.estado === 'en_transito' && Number(publicado.stock) === 300, publicado);
+
+  const visita = await (await b.newContext({ viewport: { width: ANCHO, height: 900 }, locale: 'es-PE', timezoneId: 'America/Lima' })).newPage();
+  const erroresVisita = vigilarErrores(visita);
+  const respuestas = [];
+  visita.on('response', async (r) => { if (/json/.test(r.headers()['content-type'] ?? '')) respuestas.push(await r.text().catch(() => '')); });
+  await visita.goto(`${BASE}/producto/${producto.id}`, { waitUntil: 'domcontentloaded' });
+  await visita.locator('.seguimiento').waitFor({ timeout: 20000 });
+  const cosechado = await texto(visita.locator('.detalle-cosecha'));
+  ok('la página del producto dice qué día se cosechó y hace cuánto', /^cosechado el \d{1,2} de \S+ de \d{4} · hace 10 días$/.test(cosechado), cosechado);
+  ok('con la etiqueta «Solo cosecha»', (await visita.locator('.seguimiento').getAttribute('data-seguimiento')) === 'solo-cosecha' && await contiene(visita.locator('.seguimiento'), 'Solo cosecha'));
+  ok('y no dice que la foto sea de la chacra', !(await contiene(visita.locator('main'), 'Foto tomada en la chacra')) && await contiene(visita.locator('main'), 'Foto de la cosecha'));
+  ok('sin desborde a lo ancho en la página del producto', await visita.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await visita.goto(`${BASE}/verificar?producto_id=${producto.id}`, { waitUntil: 'domcontentloaded' });
+  await visita.locator('.seguimiento').waitFor({ timeout: 20000 });
+  ok('el QR dice lo mismo, con la cadena íntegra', (await visita.locator('.seguimiento').getAttribute('data-seguimiento')) === 'solo-cosecha' && await contiene(visita.locator('body'), 'Cadena íntegra, sin alteraciones'));
+  // Ni el punto de la chacra ni el del agricultor al registrar (el mapa usa una zona aproximada).
+  const exactas = [ch01.ubicacion_latitud, ch01.ubicacion_longitud, PUNTO.latitude].map((x) => Number(x).toFixed(4));
+  ok('ninguna respuesta trae la ubicación exacta', respuestas.length > 0 && !respuestas.some((r) => exactas.some((x) => r.includes(x))), respuestas.filter((r) => exactas.some((x) => r.includes(x))).map((r) => r.slice(0, 200)));
+  ok('sin errores en la consola de quien compra', erroresVisita.length === 0, erroresVisita);
 }
 
 try {
@@ -226,7 +264,7 @@ try {
     ok('borrado el producto de prueba', borrarEnElPod('productos', 8002, `/productos/${creado.producto_id}`), creado.producto_id);
     ok('borrado el registro de prueba', borrarEnElPod('productores', 8001, `/productores/produccion/${creado.id}`), creado.id);
     console.log(`   DATO: queda en Certificación la cadena del producto ${creado.producto_id}`);
-    console.log(`   DATO: queda en MinIO la foto ${creado.foto_cosecha_url}`);
+    console.log(`   DATO: quedan en MinIO las fotos ${creado.foto_cosecha_url} ${fotoDelProducto ?? ''}`);
   }
 }
 cerrar(`${ANCHO} px`);

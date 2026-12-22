@@ -63,8 +63,10 @@ que necesita `e2e:borrador` para tener uno que publicar. `ANCHO=390` lo corre co
 nunca futura) y, en su borrador, la reparte entre las tres opciones de «¿Cómo vendes tu cosecha?»: anota ventas por su
 cuenta hasta venderla entera (el borrador se cierra sin publicarse) y anula una (vuelve a sus borradores). «En
 ChakraShop, lo entrego yo» se mira encendido solo en ese navegador, con la respuesta del interruptor simulada: el del
-clúster no se toca. Al terminar, también si falla, borra el producto y el registro que creó; quedan la foto en MinIO y
-el bloque de la cosecha en Certificación. `ANCHO=390` lo corre con el ancho de un celular.
+clúster no se toca. Después publica lo que le queda y mira, como visitante sin sesión, la página del producto y el QR: el
+día de la cosecha, «Solo cosecha» y ninguna respuesta con la ubicación exacta. Al terminar, también si falla, borra el
+producto y el registro que creó; quedan sus dos fotos en MinIO y el bloque de la cosecha en Certificación. `ANCHO=390` lo
+corre con el ancho de un celular.
 
 `e2e:geocerca` recorre la geocerca por contorno de punta a punta. Por la API le pone un contorno a la chacra CH-02 del
 agricultor QA, registra una siembra fuera y una cosecha dentro, y publica el producto. Después comprueba la frase sellada
