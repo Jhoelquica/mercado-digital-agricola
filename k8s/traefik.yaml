@@ -126,6 +126,12 @@ spec:
               containerPort: 8000
             - name: traefik-dash
               containerPort: 8080
+          # Sigue atendiendo 5 s después de que Kubernetes mande apagarlo: es lo que tarda en salir del balanceo. Sin esto,
+          # reiniciar el gateway dejaba visitas sin respuesta (scripts/probar_despliegue_sin_cortes.py traefik-gateway).
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           readinessProbe:
             httpGet:
               path: /ping
