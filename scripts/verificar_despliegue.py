@@ -38,7 +38,8 @@ Qué comprueba:
     un pago por pedido, un cargo de Culqi por pago, un retiro pendiente, una oferta directa y un envío al almacén en
     camino por producto, y un sello por referencia en la cadena; y la regla que separa las siembras de las cosechas
     registradas sin siembra (FALLA si falta alguno).
-  - Transferencias: ninguna lleva más de HORAS_MAX_REVISION (12) horas en revisión esperando al admin (AVISO si no).
+  - Transferencias: ninguna lleva más de HORAS_MAX_REVISION (12) horas en revisión esperando al admin, y ninguna
+    devolución a mano lleva más de DIAS_PARA_DEVOLVER (2) días sin hacerse (AVISO si no).
   - Venta directa (en el clúster o en compose): todas las copias de Productos y de Pedidos ven el mismo interruptor
     (FALLA si no); si la ConfigMap venta-directa ya dice otra cosa, falta reiniciarlos (AVISO). Y los dos la leen de esa
     ConfigMap: ninguno tiene un valor propio, aunque hoy coincida (FALLA si no).
@@ -464,6 +465,13 @@ def comprobar_conciliacion(consultar, donde, contexto):
     comprobar(f"{donde}: ninguna transferencia espera más de {conciliacion.HORAS_MAX_REVISION} h en revisión (el admin la "
               "aprueba o la rechaza)", not esperando, "",
               "; ".join(f"pedido {pedido} hace {horas} h" for pedido, horas in esperando[:6]), "AVISO")
+    try:
+        por_devolver = conciliacion.devoluciones_a_mano_sin_hacer(consultar)
+    except Exception as error:  # noqa: BLE001 - igual: un aviso
+        por_devolver = [("?", f"no se pudo revisar: {error}")]
+    comprobar(f"{donde}: ninguna devolución por transferencia espera más de {conciliacion.DIAS_PARA_DEVOLVER} días (el admin "
+              "la hace y la anota)", not por_devolver, "",
+              "; ".join(f"pedido {pedido} hace {dias} días" for pedido, dias in por_devolver[:6]), "AVISO")
     atascadas = [f"{servicio}: {n} pendiente(s), el más antiguo de hace {segundos} s" for servicio, n, segundos in cajas
                  if n and segundos > LIMITE_PENDIENTE_EN_BANDEJA_S]
     sin_bandeja = [servicio for servicio, n, _ in cajas if n is None]

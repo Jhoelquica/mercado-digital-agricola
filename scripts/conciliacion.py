@@ -22,7 +22,9 @@ Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene l
      pedido así no cuenta además en las reglas 1 ni 5 (no hay que confirmarlo ni crearle un envío).
 
 Aparte (no es una inconsistencia, es trabajo atrasado): transferencias_en_revision_hace_mucho(), las que llevan más de
-HORAS_MAX_REVISION horas esperando al admin; verificar_despliegue.py avisa para que el comprador no quede esperando.
+HORAS_MAX_REVISION horas esperando al admin, y devoluciones_a_mano_sin_hacer(), lo pagado por transferencia que hay que
+devolver a mano y lleva más de DIAS_PARA_DEVOLVER días sin anotarse como hecho. verificar_despliegue.py avisa para que el
+comprador no quede esperando.
 
 Lo que todavía está en camino no cuenta: si la bandeja de salida del servicio que avisa tiene ese evento pendiente, o lo
 publicó hace menos de EN_CAMINO_MINUTOS, se espera. Si un pendiente se atasca, verificar_despliegue.py avisa aparte
@@ -56,6 +58,8 @@ PAGADOS = ("aprobado", "adelanto_pagado")
 SIN_COBRO = {"pendiente": ("rechazado", "cancelado"), "en_revision": ("rechazado",)}
 # Una transferencia que lleva más que esto en revisión deja al comprador esperando (verificar_despliegue.py avisa).
 HORAS_MAX_REVISION = int(os.environ.get("HORAS_MAX_REVISION", "12"))
+# Lo pagado por transferencia lo devuelve un admin a mano: pasados estos días sin anotarse como hecho, se avisa.
+DIAS_PARA_DEVOLVER = int(os.environ.get("DIAS_PARA_DEVOLVER", "2"))
 CUMPLIDOS = ("entregado", "en_agencia")
 RECOJO_EN_CURSO = ("pendiente_asignacion", "propuesto", "asignado", "recogido", "en_almacen", "en_camino")
 CON_BANDEJA = ("pedidos", "pagos", "transporte", "productos")
@@ -184,6 +188,15 @@ def transferencias_en_revision_hace_mucho(consultar, horas=HORAS_MAX_REVISION) -
         "SELECT pedido_id, EXTRACT(EPOCH FROM timezone('utc', now()) - fecha_constancia) / 3600 FROM pagos "
         f"WHERE estado = 'en_revision' AND fecha_constancia < timezone('utc', now()) - interval '{int(horas)} hours' "
         "ORDER BY fecha_constancia"))]
+
+
+def devoluciones_a_mano_sin_hacer(consultar, dias=DIAS_PARA_DEVOLVER) -> list:
+    """[(pedido_id, días esperando)] de lo pagado por transferencia que se canceló y nadie anotó como devuelto en más de
+    `dias` (se anota en Transferencias, en el panel del admin)."""
+    return [(fila[0], int(float(fila[1]))) for fila in consultar("pagos", (
+        "SELECT pedido_id, EXTRACT(EPOCH FROM timezone('utc', now()) - fecha_reembolso) / 86400 FROM pagos "
+        "WHERE estado = 'reembolsado' AND reembolso_manual > 0 AND devolucion_fecha IS NULL "
+        f"AND fecha_reembolso < timezone('utc', now()) - interval '{int(dias)} days' ORDER BY fecha_reembolso"))]
 
 
 def _en_proceso_hace_mucho(consultar) -> list:
@@ -325,6 +338,14 @@ def main():
     for servicio, pendientes, segundos in bandejas(consultar):
         print(f"Bandeja de salida de {servicio}: "
               + ("todavía no existe" if pendientes is None else f"{pendientes} pendiente(s), el más antiguo de hace {segundos} s"))
+    atrasadas = transferencias_en_revision_hace_mucho(consultar)
+    print(f"AVISO, trabajo atrasado: transferencias en revisión hace más de {HORAS_MAX_REVISION} h: {len(atrasadas)}")
+    for pedido_id, horas in atrasadas:
+        print(f"     - pedido {pedido_id}, hace {horas} h")
+    por_devolver = devoluciones_a_mano_sin_hacer(consultar)
+    print(f"AVISO, trabajo atrasado: devoluciones a mano sin hacer hace más de {DIAS_PARA_DEVOLVER} días: {len(por_devolver)}")
+    for pedido_id, dias in por_devolver:
+        print(f"     - pedido {pedido_id}, hace {dias} días")
     print(f"Excepciones documentadas (no cuentan; scripts/excepciones_conciliacion.json): {len(aplicadas)}")
     for excepcion, frase in aplicadas:
         print(f"     - regla {excepcion['regla']}: {frase}. Motivo: {excepcion['motivo']} (documentada el {excepcion['fecha']})")

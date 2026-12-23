@@ -102,7 +102,8 @@ def _procesar_mensaje(ch, method, properties, body):
     elif evento == "pago_a_beneficiario" and datos.get("usuario_id"):
         # El pago semanal a un agricultor o repartidor: Pagos manda a quién avisarle.
         _guardar_notificacion(usuario_id=datos["usuario_id"], tipo=evento, mensaje=mensaje_cobro(datos), evento_id=evento_id)
-    elif evento in ("pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado", "pago_reembolsado") and datos.get("pedido_id"):
+    elif (evento in ("pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado", "pago_reembolsado", "devolucion_hecha")
+          and datos.get("pedido_id")):
         # Pagos no manda el usuario: se toma del aviso de pedido_creado de ese pedido (ver _guardar_notificacion).
         _guardar_notificacion(pedido_id=datos["pedido_id"], tipo=evento, mensaje=mensaje_pago(datos), evento_id=evento_id)
     elif evento == "devolucion_a_mano" and datos.get("pedido_id"):

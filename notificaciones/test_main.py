@@ -260,6 +260,17 @@ def test_la_devolucion_a_mano_les_llega_a_los_admins_y_no_al_comprador(monkeypat
         ("devolucion_a_mano", "None", "admin"), ("pedido_creado", comprador, None), ("pago_reembolsado", comprador, None)}
 
 
+def test_cuando_el_admin_ya_la_devolvio_se_entera_el_comprador_y_no_los_admins():
+    pedido_id, comprador = str(uuid.uuid4()), str(uuid.uuid4())
+    _procesar({"evento": "pedido_creado", "pedido_id": pedido_id, "usuario_id": comprador, "evento_id": str(uuid.uuid4())})
+    _procesar({"evento": "devolucion_hecha", "pedido_id": pedido_id, "monto": "53.00", "numero_operacion": "DEV-9001",
+               "fecha": "2026-12-23", "evento_id": str(uuid.uuid4())})
+    [aviso] = [a for a in _avisos_de(pedido_id) if a.tipo == "devolucion_hecha"]
+    assert (str(aviso.usuario_id), aviso.rol_destino) == (comprador, None)
+    assert aviso.mensaje == ("Ya te devolvimos S/ 53.00 por transferencia, a la misma cuenta con que pagaste (operación "
+                             "DEV-9001, del 23/12/2026).")
+
+
 def test_todo_aviso_que_sale_al_celular_tiene_su_titulo(monkeypatch):
     """Un tipo sin título sale como "ChakraShop · Aviso": quien lo recibe no sabe de qué se trata sin abrirlo."""
     import avisos_externos
@@ -268,7 +279,7 @@ def test_todo_aviso_que_sale_al_celular_tiene_su_titulo(monkeypatch):
     for evento in ("pedido_creado", "envio_actualizado", "producto_disponible", "recojo_actualizado", "recojo_sin_vehiculo",
                    "recojo_anulado_contratado", "retiro_solicitado", "retiro_cancelado", "retiro_entregado", "retiro_por_vencer",
                    "retiro_vencido", "pago_a_beneficiario", "pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado",
-                   "pago_reembolsado", "devolucion_a_mano"):
+                   "pago_reembolsado", "devolucion_a_mano", "devolucion_hecha"):
         _procesar({"evento": evento, "pedido_id": str(uuid.uuid4()), "producto_id": str(uuid.uuid4()),
                    "usuario_id": str(uuid.uuid4()), "evento_id": str(uuid.uuid4())})
-    assert len(tipos) == 18 and tipos == set(avisos_externos.TITULOS)
+    assert len(tipos) == 19 and tipos == set(avisos_externos.TITULOS)

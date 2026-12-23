@@ -19,7 +19,7 @@ import re
 import json
 import math
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import threading
 import time
 import httpx
@@ -360,6 +360,8 @@ def obtener_pago(
     pagado_o_devuelto = pago.estado in ("aprobado", "reembolsado", "cancelado")
     datos["parte_a_pagar"] = None if pagado_o_devuelto else parte
     datos["monto_a_pagar"] = None if pagado_o_devuelto else float(monto_de(pago, parte))
+    if usuario.get("rol") != "admin":
+        datos.pop("devolucion_anotada_por")  # qué admin lo anotó no le toca saberlo al comprador
     return datos
 
 @app.delete("/pagos/{pago_id}")
@@ -1772,6 +1774,85 @@ def devolver_por_plazo(pedido_id: uuid.UUID, datos: DevolucionPorPlazo, db: Sess
     if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PAGOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
     return _devolver_pedido(db, pedido_id, MOTIVO_DEL_PLAZO_VENCIDO[datos.plazo], por_plazo=True)
+
+
+# ============ Devoluciones a mano: lo que se pagó por transferencia (decisión del usuario del 2026-12-23) ============
+# Una transferencia no la devuelve Culqi: la devuelve un admin y lo anota aquí con la operación y el día. Las que llevan
+# más de DIAS_PARA_DEVOLVER días sin hacerse las avisa también scripts/conciliacion.py.
+DIAS_PARA_DEVOLVER = 2
+DEVOLUCIONES_HECHAS_A_MOSTRAR = 30
+
+
+def _dia_en_peru(momento: datetime) -> date:
+    return (momento - logica_cobros.HORAS_PERU).date()
+
+
+def _devolucion_a_mano_salida(pago) -> dict:
+    return {
+        "pedido_id": str(pago.pedido_id),
+        "monto": float(pago.reembolso_manual),
+        "motivo": pago.motivo_reembolso,
+        "desde": pago.fecha_reembolso,
+        "atrasada": (pago.devolucion_fecha is None
+                     and pago.fecha_reembolso < datetime.utcnow() - timedelta(days=DIAS_PARA_DEVOLVER)),
+        # Con qué operación pagó, para encontrarla en el banco. Un pedido en camión pudo pagar con dos transferencias
+        # (adelanto y saldo) y solo queda guardada la última: ahí no se dice ninguna.
+        "numero_operacion": pago.numero_operacion if pago.monto_adelanto is None else None,
+        "tiene_constancia": bool(pago.constancia_objeto),
+        "devuelta_el": pago.devolucion_fecha,
+        "operacion_de_la_devolucion": pago.devolucion_operacion,
+    }
+
+
+@app.get("/pagos/admin/devoluciones")
+def devoluciones_a_mano(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("admin"))):
+    """Lo pagado por transferencia de los pedidos que se cancelaron: lo que falta devolver, lo más antiguo primero, y lo
+    último que ya se devolvió."""
+    a_mano = db.query(models.Pago).filter(models.Pago.estado == "reembolsado", models.Pago.reembolso_manual > 0)
+    faltan = a_mano.filter(models.Pago.devolucion_fecha.is_(None)).order_by(models.Pago.fecha_reembolso.asc()).all()
+    hechas = (a_mano.filter(models.Pago.devolucion_fecha.isnot(None))
+              .order_by(models.Pago.devolucion_anotada_en.desc()).limit(DEVOLUCIONES_HECHAS_A_MOSTRAR).all())
+    return {"dias_para_devolver": DIAS_PARA_DEVOLVER, "pendientes": [_devolucion_a_mano_salida(p) for p in faltan],
+            "hechas": [_devolucion_a_mano_salida(p) for p in hechas]}
+
+
+class DevolucionHecha(BaseModel):
+    numero_operacion: str
+    fecha: date
+
+    @field_validator("numero_operacion")
+    @classmethod
+    def _operacion_valida(cls, valor: str) -> str:
+        limpio = (valor or "").strip()
+        if not NUMERO_OPERACION.match(limpio):
+            raise ValueError("El número de operación tiene de 4 a 30 letras o números: está en la constancia de tu banco")
+        return limpio
+
+
+@app.post("/pagos/admin/devoluciones/{pedido_id}/hecha")
+def anotar_devolucion_hecha(pedido_id: uuid.UUID, datos: DevolucionHecha, db: Session = Depends(get_db),
+                            usuario: dict = Depends(requiere_rol("admin"))):
+    """El admin ya transfirió el dinero (fuera del sistema) y lo anota con la operación y el día. En el mismo commit queda
+    el aviso al comprador, una sola vez: repetirlo igual no hace nada, y con otros datos da 409 (ya la anotó alguien)."""
+    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).with_for_update().first()
+    if pago is None or pago.estado != "reembolsado" or not pago.reembolso_manual:
+        raise HTTPException(status_code=404, detail="Este pedido no tiene una devolución por transferencia.")
+    if pago.devolucion_fecha is not None:
+        if (pago.devolucion_operacion, pago.devolucion_fecha) == (datos.numero_operacion, datos.fecha):
+            return _devolucion_a_mano_salida(pago)
+        raise HTTPException(status_code=409, detail=(
+            f"Esta devolución ya está anotada: operación {pago.devolucion_operacion}, del {pago.devolucion_fecha:%d/%m/%Y}."))
+    cancelado_el = _dia_en_peru(pago.fecha_reembolso)
+    if datos.fecha > _dia_en_peru(datetime.utcnow()):
+        raise HTTPException(status_code=422, detail="La fecha no puede ser futura: anótala cuando ya hayas transferido.")
+    if datos.fecha < cancelado_el:
+        raise HTTPException(status_code=422, detail=f"El pedido se canceló el {cancelado_el:%d/%m/%Y}: la devolución no puede ser de antes.")
+    pago.devolucion_fecha, pago.devolucion_operacion = datos.fecha, datos.numero_operacion
+    pago.devolucion_anotada_por, pago.devolucion_anotada_en = usuario.get("sub"), datetime.utcnow()
+    registrar_evento(db, "devolucion_hecha", {"pedido_id": str(pago.pedido_id), "monto": _dinero(pago.reembolso_manual),
+                                              "numero_operacion": datos.numero_operacion, "fecha": datos.fecha.isoformat()})
+    db.commit()
+    return _devolucion_a_mano_salida(pago)
 
 
 # ============ Cobros semanales de agricultores y repartidores (ver logica_cobros.py) ============

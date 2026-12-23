@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Boolean, Column, String, Numeric, DateTime, Integer, UniqueConstraint, Index, text
+from sqlalchemy import Boolean, Column, Date, String, Numeric, DateTime, Integer, UniqueConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
 
@@ -79,6 +79,12 @@ class Pago(Base):
     reembolso_ids = Column(String, nullable=True)
     motivo_reembolso = Column(String, nullable=True)
     fecha_reembolso = Column(DateTime, nullable=True)
+    # La devolución a mano (reembolso_manual) ya hecha: el día y la operación de la transferencia, y qué admin lo anotó y
+    # cuándo. Con devolucion_fecha en NULL, todavía falta devolverla.
+    devolucion_fecha = Column(Date, nullable=True)
+    devolucion_operacion = Column(String, nullable=True)
+    devolucion_anotada_por = Column(UUID(as_uuid=True), nullable=True)
+    devolucion_anotada_en = Column(DateTime, nullable=True)
     # ---- Cobro y devolución en dos fases (ver IntentoPago y main.procesar_pago) ----
     # Mientras Culqi cobra, el pago está "procesando" (o "reembolso_procesando" mientras devuelve): ningún otro cobro, el
     # vencimiento ni la reposición de stock lo tocan. Aquí queda qué parte se cobra, de qué estado venía (al que vuelve

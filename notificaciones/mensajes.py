@@ -247,6 +247,10 @@ def mensaje_pago(datos):
             partes.append(f"Los {manual} que pagaste por transferencia te los devolvemos también por transferencia, a la "
                           "misma cuenta. Lo hacemos a mano y puede tardar unos días.")
         return " ".join(partes)
+    if evento == "devolucion_hecha":
+        dia = "/".join(reversed(str(datos.get("fecha") or "").split("-")))
+        return (f"Ya te devolvimos {monto or 'tu dinero'} por transferencia, a la misma cuenta con que pagaste "
+                f"(operación {datos.get('numero_operacion')}, del {dia}).")
     if evento == "pago_rechazado" and datos.get("vencido"):
         return ("Venció el plazo para pagar tu pedido y los productos volvieron al catálogo. Si siguen disponibles, "
                 "puedes pagarlo desde Mis Pedidos.")
