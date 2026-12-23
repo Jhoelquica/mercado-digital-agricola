@@ -48,12 +48,15 @@ URL_DE_LA_BASE = URL.create(
 # actualización, el mantenimiento del nodo) cada conexión vieja del pool falla UNA vez con un 500 antes de renovarse.
 # connect_timeout: una base que no contesta (en vez de rechazar) dejaba colgada la petición hasta el límite de TCP, unos
 # 2 minutos; ahora una conexión nueva se rinde a los 5 segundos.
+# hide_parameters: el error de una consulta dice qué consulta falló, pero no con qué valores. Un corte de la base al
+# guardar escribía en el log lo que se estaba guardando: teléfonos, DNI o el punto de entrega de un agricultor (su casa).
 engine = create_engine(
     URL_DE_LA_BASE,
     pool_pre_ping=True,
     pool_size=_entero("DB_POOL_SIZE", 5),
     max_overflow=_entero("DB_MAX_OVERFLOW", 10),
     connect_args={"connect_timeout": 5},
+    hide_parameters=True,
 )
 SessionLocal = sessionmaker(bind=engine)
 Base = declarative_base()

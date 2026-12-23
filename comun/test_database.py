@@ -1,5 +1,7 @@
 """Pruebas de comun/database.py: las variables de la conexión, el pool y la sesión de cada petición."""
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from comun import database
 
@@ -63,6 +65,15 @@ def test_una_conexion_nueva_se_rinde_a_los_5_segundos(correr_python):
     )
     resultado = correr_python(codigo)
     assert "connect_timeout = 5" in resultado.stdout, resultado.stderr
+
+
+def test_el_error_de_una_consulta_no_escribe_los_valores():
+    # Ese texto termina en el log (el traceback de un 500, o un exc_info): no debe llevar el teléfono, el DNI ni el punto
+    # de entrega de nadie.
+    with pytest.raises(DBAPIError) as fallo, database.engine.connect() as conexion:
+        conexion.execute(text("SELECT * FROM una_tabla_que_no_existe WHERE punto = :punto"), {"punto": -13.157801})
+    assert "una_tabla_que_no_existe" in str(fallo.value)  # qué consulta falló sí se dice
+    assert "13.157801" not in str(fallo.value)
 
 
 def test_get_db_cierra_la_sesion_aunque_la_peticion_falle(monkeypatch):

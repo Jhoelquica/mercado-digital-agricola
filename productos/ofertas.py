@@ -1,6 +1,6 @@
 """«En ChakraShop, lo entrego yo»: la oferta directa del agricultor (decisiones del usuario del 2026-12-21).
 
-- El interruptor de la venta directa (venta_directa_activa) está APAGADO por defecto. Apagado, los compradores no ven
+- El interruptor de la venta directa (comun/venta_directa.py) está APAGADO por defecto. Apagado, los compradores no ven
   las ofertas directas y ningún pedido descuenta de ellas, aunque llegue por la API. El agricultor tampoco puede subir la
   suya («Por ahora no disponible»); la que ya tenía sí la puede bajar o quitar: sirve antes del lanzamiento y también si
   un día se apaga como freno. Es la variable de entorno VENTA_DIRECTA_ACTIVA, que Productos y Pedidos leen de una sola
@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 import httpx
 
 import models
+from comun.venta_directa import venta_directa_activa
 
 logger = logging.getLogger("productos.ofertas")
 
@@ -32,11 +33,6 @@ LOTE = 50                         # ofertas por pasada; lo que sobre, en la sigu
 EVENTO_EN_LA_CADENA = "venta_directa"
 CERTIFICACION_URL = os.getenv("CERTIFICACION_URL", "http://localhost:8008")
 ESTADOS_PUBLICADOS = ("en_transito", "disponible")
-
-
-def venta_directa_activa() -> bool:
-    """El interruptor. Se lee en cada llamada (no al importar): así las pruebas lo cambian con monkeypatch.setenv."""
-    return (os.getenv("VENTA_DIRECTA_ACTIVA") or "").strip().lower() in ("1", "true", "si", "sí", "yes")
 
 
 def a_la_venta(oferta, producto) -> bool:

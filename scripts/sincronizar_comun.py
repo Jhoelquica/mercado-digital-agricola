@@ -50,6 +50,8 @@ CON_DOCUMENTOS = ("usuarios", "transporte")
 CON_BANDEJA_DE_SALIDA = ("productos", "pedidos", "transporte", "pagos")
 # Los que escriben cantidades con su unidad en un aviso, un mensaje o un bloque de la cadena.
 CON_UNIDADES = ("productores", "productos", "notificaciones")
+# Los que leen el interruptor de la venta directa (comun/venta_directa.py).
+CON_VENTA_DIRECTA = ("productos", "pedidos")
 
 # Qué servicios llevan cada archivo de comun/. Un archivo nuevo en comun/ tiene que agregarse aquí.
 DESTINOS = {
@@ -73,7 +75,9 @@ DESTINOS = {
     "test_migraciones.py": CON_MIGRACION_DE_COLUMNAS,
     "test_rabbitmq.py": CON_RABBITMQ,
     "test_unidades.py": CON_UNIDADES,
+    "test_venta_directa.py": CON_VENTA_DIRECTA,
     "unidades.py": CON_UNIDADES,
+    "venta_directa.py": CON_VENTA_DIRECTA,
 }
 # Las pruebas y sus ayudas viajan con el código, pero un servicio no debe tener su propio módulo con el mismo nombre que
 # uno común: el de comun/ dejaría de ser el único (y un logging.py suelto taparía al de Python).
