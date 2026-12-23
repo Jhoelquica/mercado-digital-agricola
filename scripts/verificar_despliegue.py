@@ -13,7 +13,8 @@ Qué comprueba:
   - Datos y rutas públicas: catálogo, condiciones de compra, una foto de producto y el QR (cadena íntegra).
   - Seguridad (gateway): una ruta protegida sin sesión da 401; una ruta pública con un token inválido da 401 (el
     ForwardAuth corre también en las rutas generales); /docs, /openapi.json y /metrics dan 403; y ninguna ruta interna
-    (las que piden un secreto de servicio, sacadas del código) llega a su servicio desde fuera. Con --contexto, toda
+    (las que piden un secreto de servicio, sacadas del código) llega a su servicio desde fuera, tampoco escrita con la
+    barra codificada (%2F), que el gateway no toma por una barra y el servicio sí. Con --contexto, toda
     ruta de /api de los IngressRoute pasa por el ForwardAuth, auth-jwt o auth-sesion (FALLA si alguna no).
   - Tokens RS256 (con --contexto): la clave privada (Secret jwt-firma) solo la monta Usuarios y su archivo solo está en
     sus pods, ningún Deployment ni el Secret credenciales-app usan ya JWT_SECRET, la ConfigMap jwt-claves-publicas
@@ -43,13 +44,11 @@ Qué comprueba:
 Código de salida: 0 = todo bien (los AVISO no cuentan), 1 = hay al menos un FALLA.
 """
 import argparse
-import ast
 import base64
 import hashlib
 import hmac
 import json
 import os
-import re
 import shutil
 import socket
 import ssl
@@ -63,6 +62,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import conciliacion  # scripts/conciliacion.py: lo inconsistente entre servicios
+import rutas_internas  # scripts/rutas_internas.py: las que piden un secreto de servicio, sacadas del código
 
 SERVICIOS = {"usuarios": 8006, "productores": 8001, "productos": 8002, "pedidos": 8003,
              "transporte": 8004, "notificaciones": 8005, "pagos": 8007, "certificacion": 8008}
@@ -320,36 +320,21 @@ def comprobar_tokens_forjados(base, contexto_k, timeout, tls):
               "4 de 4 rechazados", "; ".join(aceptados))
 
 
-def rutas_internas(raiz=None) -> list:
-    """[(método, ruta de /api)] de los endpoints que solo usan otros servicios: los que reciben x_servicio_secreto. Salen
-    del código de cada servicio, para que uno nuevo no se olvide en la regla «bloqueados» de k8s/traefik-routes.yaml
-    (le pasó a eventos-productos en diciembre de 2026: el secreto lo protegía, pero se alcanzaba desde fuera)."""
-    raiz = raiz or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-    rutas = []
-    for servicio in SERVICIOS:
-        with open(os.path.join(raiz, servicio, "main.py"), encoding="utf-8") as archivo:
-            arbol = ast.parse(archivo.read())
-        for funcion in ast.walk(arbol):
-            if not isinstance(funcion, ast.FunctionDef) or "x_servicio_secreto" not in [a.arg for a in funcion.args.args]:
-                continue
-            for decorador in funcion.decorator_list:
-                if isinstance(decorador, ast.Call) and isinstance(decorador.func, ast.Attribute) and decorador.args:
-                    ruta = re.sub(r"\{[^}]+\}", "00000000-0000-4000-8000-000000000000", decorador.args[0].value)
-                    rutas.append((decorador.func.attr.upper(), f"/api/{servicio}{ruta}"))
-    return rutas
-
-
 def comprobar_rutas_internas(base, timeout, tls):
-    """FALLA si una ruta interna llega a su servicio desde fuera. Se piden sin secreto: bloqueada, contesta el gateway
-    (403 sin JSON); si no, contesta el servicio («No autorizado», en JSON)."""
-    rutas = rutas_internas()
+    """FALLA si una ruta interna llega a su servicio desde fuera, escrita como es o con la barra codificada (%2F). Se piden
+    sin secreto: bloqueada, contesta el gateway (403 sin JSON); si no, contesta el servicio («No autorizado», en JSON)."""
+    internas, sin_ruta = rutas_internas.buscar(SERVICIOS)
+    rutas = [(metodo, forma) for metodo, ruta in internas for forma in (ruta, rutas_internas.con_la_barra_codificada(ruta))]
+
     def llega(metodo_y_ruta):
         estado, _, cuerpo = pedir(base + metodo_y_ruta[1], timeout, tls, metodo=metodo_y_ruta[0])
         return estado != 403 or como_json(cuerpo) is not None
     with ThreadPoolExecutor(max_workers=8) as hilos:
         abiertas = [f"{metodo} {ruta}" for (metodo, ruta), abierta in zip(rutas, hilos.map(llega, rutas)) if abierta]
+    abiertas += [f"{donde} pide el secreto y no se ve en qué ruta está" for donde in sin_ruta]
     comprobar("Gateway bloquea las rutas internas (las que piden un secreto de servicio)", rutas and not abiertas,
-              f"{len(rutas)} rutas", f"llegan al servicio: {'; '.join(abiertas[:4])} (regla «bloqueados» de k8s/traefik-routes.yaml)")
+              f"{len(internas)} rutas, también con la barra codificada",
+              f"llegan al servicio: {'; '.join(abiertas[:4])} (regla «bloqueados» de k8s/traefik-routes.yaml)")
 
 
 def rutas_de_api_sin_forwardauth(ingressroutes) -> list:
@@ -640,7 +625,8 @@ def main():
                              cabeceras={"Authorization": "Bearer token.que-no.vale"})
         comprobar("Ruta pública con un token inválido se rechaza en el gateway (401)", estado == 401, "HTTP 401",
                   f"HTTP {estado} (se esperaba 401: ¿la ruta general sin auth-sesion?)")
-        for ruta in ("/api/usuarios/docs", "/api/productos/openapi.json", "/api/productos/metrics"):
+        for ruta in ("/api/usuarios/docs", "/api/usuarios%2Fdocs", "/api/productos/openapi.json", "/api/productos/metrics",
+                     "/api/productos%2Fmetrics"):
             estado, _, _ = pedir(base + ruta, args.timeout, tls)
             comprobar(f"Gateway bloquea {ruta}", estado == 403, "HTTP 403", f"HTTP {estado} (se esperaba 403)")
         comprobar_rutas_internas(base, args.timeout, tls)

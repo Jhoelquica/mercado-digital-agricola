@@ -16,7 +16,9 @@ Y comprueba, sin arreglarlo (se corrige a mano):
 - que ningún servicio publique directo en RabbitMQ: todo evento pasa por la bandeja de salida (comun/bandeja_salida.py)
   y solo su relevo publica;
 - que definiciones.json declare las colas de todos los consumidores (y sus .fallidos), durables y con sus enlaces: así
-  existen desde que RabbitMQ arranca, aunque su consumidor todavía no se haya conectado.
+  existen desde que RabbitMQ arranca, aunque su consumidor todavía no se haya conectado;
+- que la regla «bloqueados» del gateway cubra todas las rutas internas, las que piden un secreto de servicio
+  (scripts/rutas_internas.py).
 
 Uso (desde la raíz del repositorio):
     python scripts/sincronizar_comun.py               # copia comun/ a los servicios
@@ -28,6 +30,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+import rutas_internas  # scripts/rutas_internas.py
 
 RAIZ = Path(__file__).resolve().parents[1]
 ORIGEN = RAIZ / "comun"
@@ -327,6 +331,7 @@ def problemas() -> list:
     encontrados.extend(libreria_del_jwt())
     encontrados.extend(publicaciones_directas())
     encontrados.extend(topologia_sin_declarar())
+    encontrados.extend(rutas_internas.sin_bloquear(TODOS))
     return encontrados
 
 
@@ -382,7 +387,8 @@ def main():
     print(f"comun/: las {copias} copias coinciden ({len(DESTINOS)} archivos en {len(TODOS)} servicios), las "
           f"definiciones de RabbitMQ en k8s/rabbitmq.yaml (con las {len(suscripciones_de_los_consumidores())} colas de "
           f"los consumidores), las {compartidas} dependencias compartidas tienen la misma versión en todos (PyJWT "
-          f"{'.'.join(map(str, PYJWT_MINIMO))} o más, sin python-jose), y solo el relevo de la bandeja de salida publica.")
+          f"{'.'.join(map(str, PYJWT_MINIMO))} o más, sin python-jose), solo el relevo de la bandeja de salida publica y el "
+          f"gateway bloquea las {len(rutas_internas.buscar(TODOS)[0])} rutas internas.")
 
 
 if __name__ == "__main__":

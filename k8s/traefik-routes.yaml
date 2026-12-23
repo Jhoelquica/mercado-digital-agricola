@@ -534,6 +534,10 @@ spec:
 #     Certificación): las protege un secreto de servicio, pero no tienen por qué ser alcanzables desde afuera.
 #   - Los DELETE de limpieza de pruebas (QA_LIMPIEZA_SECRETO). Los DELETE con sesión que sí usa el frontend
 #     (/productos/imagenes/{id}, /productos/unidades/{id}) tienen otra forma de ruta y pasan.
+#   - Cualquier ruta de /api con la barra codificada (%2F): el gateway no la toma por una barra, pero el servicio sí, y
+#     con ella /api/usuarios%2Fdocs o /api/pagos/pagos/interno%2F... se saltaban las reglas de abajo. Nadie la usa.
+# Que cubra todas las rutas internas lo comprueban scripts/sincronizar_comun.py --verificar (con el código) y
+# scripts/verificar_despliegue.py (pidiéndolas desde fuera): ver scripts/rutas_internas.py.
 # Prioridad 200: le gana a todas las demás rutas.
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -547,6 +551,7 @@ spec:
       priority: 200
       match: >-
         PathRegexp(`^/api/[a-z]+/(docs|redoc|openapi\.json|metrics)$`)
+        || PathRegexp(`(?i)^/api.*%2f`)
         || PathRegexp(`^/api/[a-z]+/[a-z]+/interno/`)
         || (Method(`POST`) && PathRegexp(`^/api/productos/productos/[^/]+/stock/reponer$`))
         || (Method(`PATCH`) && PathRegexp(`^/api/productos/productos/[^/]+/stock$`))
