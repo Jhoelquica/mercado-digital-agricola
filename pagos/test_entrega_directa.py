@@ -7,6 +7,8 @@ Los pedidos que entrega el propio agricultor («En ChakraShop, lo entrego yo»; 
   reintento de liquidaciones los crean antes. Los dos caben en el mismo pedido (la clave única lleva el concepto).
 - Lo que debe por recojos se descuenta de esa venta, una sola vez, aunque la entrega llegue repetida o a la vez.
 - El stock que vuelve (o que se reserva otra vez) es el de su oferta directa, no el del almacén.
+- Si se le vence un plazo, Transporte pide la devolución: solo de un pedido directo que no se entregó, una sola vez. Lo
+  pagado por transferencia se devuelve a mano, con aviso a los admins y al comprador.
 
 Mismo andamiaje que test_main.py: Postgres real, y Culqi, Productos y Pedidos simulados.
 """
@@ -534,3 +536,174 @@ def test_volver_a_pagar_un_pedido_directo_reserva_de_su_oferta_y_no_del_almacen(
     monkeypatch.setattr(main, "reservar_stock", lambda items, *, origen: reservas.append(origen))
     _cobrar(monkeypatch, evento["pedido_id"], "tarjeta")
     assert reservas == ["directo"] and _pago_de(evento["pedido_id"]).estado == "aprobado"
+
+
+# ---------------------------------------------------------------- la devolución cuando se vence un plazo
+
+def _por_plazo(pedido_id, plazo="entrega", headers=DE_TRANSPORTE):
+    return client.post(f"/pagos/interno/{pedido_id}/devolver-por-plazo", json={"plazo": plazo}, headers=headers)
+
+
+@pytest.fixture
+def devolver(monkeypatch):
+    """Culqi devuelve lo que se le pida; anota las devoluciones y el stock que vuelve."""
+    hecho = {"culqi": [], "stock": []}
+    monkeypatch.setattr(main, "crear_devolucion", lambda cargo, monto, **kw: hecho["culqi"].append((cargo, monto)) or
+                        {"status_code": 201, "data": {"id": f"ref_{uuid.uuid4().hex[:10]}"}})
+    monkeypatch.setattr(main, "compensar_stock", lambda items, pedido_id=None, *, origen: hecho["stock"].append((str(pedido_id), origen)))
+    return hecho
+
+
+@pytest.mark.parametrize("plazo, motivo", [("confirmacion", "El agricultor no confirmó la entrega a tiempo"),
+                                           ("entrega", "El agricultor no entregó el pedido a tiempo")])
+@pytest.mark.parametrize("metodo", ["tarjeta", "yape"])
+def test_un_plazo_vencido_le_devuelve_al_comprador_el_producto_y_el_envio(bandeja, devolver, metodo, plazo, motivo):
+    pedido_id = _pedido_pagado(metodo)["pedido_id"]
+    cargo = _pago_de(pedido_id).culqi_charge_id
+
+    resp = _por_plazo(pedido_id, plazo)
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["estado"], resp.json()["monto_reembolsado"], resp.json()["reembolso_manual"]) == ("reembolsado", 108.0, None)
+    assert _por_plazo(pedido_id, plazo).status_code == 200  # Transporte puede repetirlo: no devuelve dos veces
+    assert devolver == {"culqi": [(cargo, 108.0)], "stock": [(pedido_id, "directo")]}
+    avisos = [m for m in bandeja() if m.get("pedido_id") == pedido_id and m["evento"] != "pago_confirmado"]
+    assert [(m["evento"], m["motivo"], m["monto"], m["manual"]) for m in avisos] == [("pago_reembolsado", motivo, "108.00", None)]
+    assert _pago_de(pedido_id).motivo_reembolso == motivo and _liquidaciones(pedido_id) == {}
+
+
+def test_lo_pagado_por_transferencia_se_devuelve_a_mano_y_se_les_avisa_a_los_admins(monkeypatch, bandeja, devolver):
+    pedido_id = _pedido_pagado("transferencia")["pedido_id"]
+    _cambiar_pago(pedido_id, numero_operacion="OP-1234")
+    for _ in range(2):  # repetirlo no manda otro aviso
+        resp = _por_plazo(pedido_id)
+        assert (resp.status_code, resp.json()["reembolso_manual"], resp.json()["monto_reembolsado"]) == (200, 108.0, 0.0)
+    assert devolver == {"culqi": [], "stock": [(pedido_id, "directo")]}  # Culqi no tiene nada que devolver; el stock vuelve igual
+
+    del_comprador, de_los_admins = [m for m in bandeja() if m.get("pedido_id") == pedido_id]
+    assert (del_comprador["evento"], del_comprador["monto"], del_comprador["manual"]) == ("pago_reembolsado", "0.00", "108.00")
+    assert {k: v for k, v in de_los_admins.items() if k != "evento_id"} == {
+        "evento": "devolucion_a_mano", "pedido_id": pedido_id, "monto": "108.00", "numero_operacion": "OP-1234",
+        "motivo": "El agricultor no entregó el pedido a tiempo"}
+
+
+def test_si_lo_cancela_un_admin_tambien_queda_avisado_lo_que_hay_que_devolver_a_mano(bandeja, devolver):
+    """Un pedido en camión: el adelanto por transferencia y el saldo con tarjeta. Solo lo primero es a mano y, como pudo
+    pagar con dos transferencias, no se dice con qué operación."""
+    pedido_id = _pedido_pagado("transferencia", origen="almacen", productor_id=None)["pedido_id"]
+    _cambiar_pago(pedido_id, monto=1000, monto_adelanto=700, numero_operacion="OP-9", metodo_saldo="tarjeta",
+                  culqi_charge_id_saldo=f"chr_test_{uuid.uuid4().hex[:12]}")
+    _como("admin")
+    resp = client.post(f"/pagos/admin/{pedido_id}/devolver", headers=CON_TOKEN, json={"motivo": "  Se malogró   el camión "})
+    assert (resp.status_code, resp.json()["monto_reembolsado"], resp.json()["reembolso_manual"]) == (200, 300.0, 700.0)
+    [a_mano] = [m for m in bandeja("devolucion_a_mano") if m["pedido_id"] == pedido_id]
+    assert (a_mano["monto"], a_mano["motivo"], a_mano["numero_operacion"]) == ("700.00", "Se malogró el camión", None)
+    assert devolver["stock"] == [(pedido_id, "almacen")]
+
+
+def test_la_devolucion_por_plazo_solo_la_pide_transporte_y_solo_donde_corresponde(devolver):
+    directo = _pedido_pagado()["pedido_id"]
+    assert _por_plazo(directo, headers={}).status_code == 403
+    assert _por_plazo(directo, headers={"X-Servicio-Secreto": "otro"}).status_code == 403
+    assert _por_plazo(directo, plazo="porque sí").status_code == 422
+    assert _por_plazo(uuid.uuid4()).status_code == 404
+    del_almacen = _pedido_pagado(origen="almacen", productor_id=None)["pedido_id"]
+    assert _por_plazo(del_almacen).status_code == 409  # lo lleva un repartidor: no hay plazo del agricultor
+    sin_pagar = _pedido_creado()
+    _recibir(sin_pagar)
+    assert _por_plazo(sin_pagar["pedido_id"]).status_code == 409
+    entregado = _pedido_pagado()["pedido_id"]
+    _entregar(entregado)
+    resp = _por_plazo(entregado)
+    assert resp.status_code == 409 and "ya entregó" in resp.json()["detail"]
+    assert devolver == {"culqi": [], "stock": []}
+    assert [_pago_de(p).estado for p in (directo, del_almacen, sin_pagar["pedido_id"], entregado)] == ["aprobado", "aprobado", "pendiente", "aprobado"]
+    assert set(_liquidaciones(entregado)) == {None, "envio"}  # lo que ya ganó sigue siendo suyo
+
+
+def test_si_culqi_no_devuelve_a_la_primera_queda_a_medias_y_se_termina_sola(monkeypatch, bandeja, devolver):
+    pedido_id = _pedido_pagado()["pedido_id"]
+    funciona = main.crear_devolucion
+    monkeypatch.setattr(main, "crear_devolucion", lambda cargo, monto, **kw: {"status_code": 400, "data": {"user_message": "No se pudo"}})
+    resp = _por_plazo(pedido_id)
+    assert resp.status_code == 202 and resp.json()["estado"] == "reembolso_procesando"
+    assert devolver["stock"] == [] and not [m for m in bandeja("pago_reembolsado") if m["pedido_id"] == pedido_id]
+
+    # El ciclo de la conciliación la termina (y las que otras pruebas dejaron a medias: aquí solo se mira esta).
+    monkeypatch.setattr(main, "crear_devolucion", funciona)
+    _con_db(lambda db: main.reintentar_devoluciones_a_medias(db, ahora=datetime.utcnow() + timedelta(minutes=5)))
+    assert _pago_de(pedido_id).estado == "reembolsado"
+    assert [vuelta for vuelta in devolver["stock"] if vuelta[0] == pedido_id] == [(pedido_id, "directo")]
+    [aviso] = [m for m in bandeja("pago_reembolsado") if m["pedido_id"] == pedido_id]
+    assert aviso["motivo"] == "El agricultor no entregó el pedido a tiempo"
+
+
+def test_si_la_entrega_se_esta_anotando_la_devolucion_la_espera_y_no_devuelve(devolver):
+    """El plazo vence justo cuando el agricultor entrega: las dos cosas bloquean la fila del pago. Aquí la entrega llegó
+    primero y su commit tarda; sin el bloqueo, la devolución no la vería y el agricultor se quedaría sin producto ni pago."""
+    pedido_id, respuestas = _pedido_pagado()["pedido_id"], []
+    db = main.SessionLocal()
+    try:
+        db.query(models.Pago.id).filter(models.Pago.pedido_id == pedido_id).with_for_update().first()
+        db.add(models.EntregaPedido(pedido_id=pedido_id, estado="entregado", fecha=datetime.utcnow()))
+        db.flush()
+        hilo = threading.Thread(target=lambda: respuestas.append(_por_plazo(pedido_id)))
+        hilo.start()
+        hilo.join(1)
+        assert hilo.is_alive() and respuestas == []  # espera
+        db.commit()
+        hilo.join(20)
+    finally:
+        db.close()
+    assert [r.status_code for r in respuestas] == [409] and devolver["culqi"] == []
+    assert _pago_de(pedido_id).estado == "aprobado"
+
+
+def test_una_entrega_que_llega_mientras_se_decide_la_devolucion_la_espera_y_no_se_liquida():
+    """Al revés: el plazo llegó primero. La entrega no se anota hasta que la devolución termina de decidirse, y entonces ya
+    no se liquida: el dinero vuelve al comprador."""
+    pedido_id = _pedido_pagado()["pedido_id"]
+    anotada = lambda: _con_db(lambda db: db.query(models.EntregaPedido).filter(models.EntregaPedido.pedido_id == pedido_id).count())
+    db = main.SessionLocal()
+    try:
+        pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).with_for_update().first()
+        hilo = threading.Thread(target=lambda: _entregar(pedido_id))
+        hilo.start()
+        hilo.join(1)
+        assert hilo.is_alive() and anotada() == 0
+        pago.estado = "reembolso_procesando"
+        db.commit()
+        hilo.join(20)
+    finally:
+        db.close()
+    assert anotada() == 1 and _liquidaciones(pedido_id) == {}
+
+
+def test_entregar_y_devolver_a_la_vez_nunca_hacen_las_dos_cosas(devolver):
+    """Diez pedidos con la entrega y el plazo a la vez, sin saber cuál llega primero: o cobra el agricultor o se le
+    devuelve al comprador."""
+    pedidos = [_pedido_pagado()["pedido_id"] for _ in range(10)]
+    juntos = threading.Barrier(2)
+    respuestas = {}
+
+    def entregar():
+        for pedido_id in pedidos:
+            juntos.wait()
+            _entregar(pedido_id)
+
+    def vencer():
+        for pedido_id in pedidos:
+            juntos.wait()
+            respuestas[pedido_id] = _por_plazo(pedido_id).status_code
+
+    hilos = [threading.Thread(target=entregar), threading.Thread(target=vencer)]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join(60)
+    _reintentar()
+
+    assert len(respuestas) == 10
+    for pedido_id, codigo in respuestas.items():
+        cobro, estado = set(_liquidaciones(pedido_id)), _pago_de(pedido_id).estado
+        assert (codigo, estado, cobro) in ((200, "reembolsado", set()), (409, "aprobado", {None, "envio"})), (codigo, estado, cobro)

@@ -244,7 +244,8 @@ def mensaje_pago(datos):
             partes.append(f"Te devolvimos {devuelto} al medio con que pagaste; puede tardar unos días en verse en tu cuenta.")
         manual = soles(datos.get("manual"))
         if manual:
-            partes.append(f"Los {manual} que pagaste por transferencia te los devolvemos a la misma cuenta.")
+            partes.append(f"Los {manual} que pagaste por transferencia te los devolvemos también por transferencia, a la "
+                          "misma cuenta. Lo hacemos a mano y puede tardar unos días.")
         return " ".join(partes)
     if evento == "pago_rechazado" and datos.get("vencido"):
         return ("Venció el plazo para pagar tu pedido y los productos volvieron al catálogo. Si siguen disponibles, "
@@ -255,3 +256,14 @@ def mensaje_pago(datos):
         return (_con_motivo("No aprobamos la transferencia de tu saldo", datos.get("motivo"))
                 + " Vuelve a pagarlo desde Mis Pedidos para que descarguen tu pedido.")
     return None
+
+
+def mensaje_devolucion_a_mano(datos):
+    """Para los admins: un pedido pagado por transferencia se canceló y su dinero lo tiene que devolver una persona."""
+    monto = soles(datos.get("monto")) or "lo pagado"
+    pedido = str(datos.get("pedido_id") or "")[:8]
+    operacion = (datos.get("numero_operacion") or "").strip()
+    return (_con_motivo(f"Falta devolver {monto} por transferencia al comprador del pedido #{pedido}, que se canceló",
+                        datos.get("motivo"))
+            + f" Pagó por transferencia{f' (operación {operacion})' if operacion else ''}, así que Culqi no lo devuelve: "
+              "hazlo tú, a la misma cuenta.")

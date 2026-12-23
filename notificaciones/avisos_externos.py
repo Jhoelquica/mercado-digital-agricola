@@ -68,6 +68,12 @@ TITULOS = {
     "pago_reembolsado": "Tu pago",
     "recojo_sin_vehiculo": "Recojo sin vehículo",
     "recojo_anulado_contratado": "Recojo anulado",
+    "devolucion_a_mano": "Devolución por hacer",
+    "retiro_solicitado": "Retiro del almacén",
+    "retiro_cancelado": "Tu retiro",
+    "retiro_entregado": "Tu retiro",
+    "retiro_por_vencer": "Tu retiro",
+    "retiro_vencido": "Tu retiro",
 }
 
 

@@ -516,6 +516,9 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
 .notif-icon.tipo-retiro_cancelado { background: #ffe0da; color: #b3401f; }
 .notif-icon.tipo-retiro_vencido { background: #eef0f2; color: #5a6570; }
 
+/* Algo que un admin tiene que hacer: en ámbar, como lo que está por vencer. */
+.notif-icon.tipo-devolucion_a_mano { background: var(--acento-cosecha-suave); color: var(--acento-cosecha-texto); }
+
 @media (prefers-reduced-motion: reduce) {
   .fuera-seg { transition: none; }
   .fuera-form { animation: none; }

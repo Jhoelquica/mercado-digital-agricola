@@ -20,12 +20,14 @@ const TIPOS: Record<string, { grupo: string; icono: string; titulo: string }> = 
   saldo_pagado: { grupo: 'pedido', icono: 'wallet', titulo: 'Saldo recibido' },
   pago_rechazado: { grupo: 'pedido', icono: 'alert-circle', titulo: 'Pago no completado' },
   saldo_rechazado: { grupo: 'pedido', icono: 'alert-circle', titulo: 'Saldo no aprobado' },
-  pago_reembolsado: { grupo: 'pedido', icono: 'receipt-refund', titulo: 'Pedido cancelado: dinero devuelto' },
+  // "Devolución", no "dinero devuelto": lo pagado por transferencia lo devuelve después una persona.
+  pago_reembolsado: { grupo: 'pedido', icono: 'receipt-refund', titulo: 'Pedido cancelado: devolución de tu dinero' },
   pago_a_beneficiario: { grupo: 'pedido', icono: 'cash', titulo: 'Te pagamos' },
   recojo_actualizado: { grupo: 'envio', icono: 'plant-2', titulo: 'Recojo de tu cosecha' },
   // H8, para los admins
   recojo_sin_vehiculo: { grupo: 'envio', icono: 'truck-off', titulo: 'Recojo sin vehículo' },
   recojo_anulado_contratado: { grupo: 'envio', icono: 'truck-return', titulo: 'Recojo anulado' },
+  devolucion_a_mano: { grupo: 'pedido', icono: 'building-bank', titulo: 'Devolución por hacer' },
   // Retiros del almacén (2026-12-21): el primero es para los admins; los demás, para el agricultor que lo pidió.
   retiro_solicitado: { grupo: 'producto', icono: 'package-export', titulo: 'Retiro del almacén pedido' },
   retiro_cancelado: { grupo: 'producto', icono: 'circle-x', titulo: 'Retiro cancelado' },
@@ -95,6 +97,9 @@ function TarjetaNotificacion({ n, i, nueva }: { n: Notificacion; i: number; nuev
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver retiros del almacén <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.tipo === 'recojo_sin_vehiculo' || n.tipo === 'recojo_anulado_contratado') {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver productos en tránsito <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
+  } else if (n.tipo === 'devolucion_a_mano') {
+    // Para los admins. Sin botón: el aviso ya trae el monto y la operación, y "Mis pedidos" es del comprador.
+    acciones = <span className="notif-chip"><i className="ti ti-receipt" aria-hidden="true" /> Pedido #{String(n.pedido_id).slice(0, 8)}</span>;
   } else if (n.pedido_id) {
     acciones = (
       <>
@@ -144,11 +149,12 @@ function SkeletonNotificaciones() {
 const claveVisto = (usuarioId: string | null | undefined) => `agro_notif_visto_${usuarioId}`;
 
 // Si este navegador recuerda pedidos, solo se muestran los avisos de esos pedidos (y los de productos, que no cuelgan de
-// ninguno). "Nuevas" son las posteriores a la última visita a esta pantalla, guardada solo en este navegador.
+// ninguno, y los de su rol, que son de pedidos de otros). "Nuevas" son las posteriores a la última visita a esta pantalla,
+// guardada solo en este navegador.
 async function cargarNotificaciones(usuarioId: string | null | undefined) {
   const ids = new Set(leerPedidosRecordados(usuarioId));
   const todas = await notificaciones.listarTodas();
-  const lista = ids.size ? todas.filter((n) => !n.pedido_id || ids.has(String(n.pedido_id))) : todas;
+  const lista = ids.size ? todas.filter((n) => !n.pedido_id || n.rol_destino || ids.has(String(n.pedido_id))) : todas;
   let visto: number | null = null;
   try { visto = Number(localStorage.getItem(claveVisto(usuarioId))) || null; } catch { /* sin almacenamiento: no hay marcas */ }
   const nuevas = new Set(visto ? lista.filter((n) => parsearFechaServidor(n.fecha_envio).getTime() > (visto as number)).map((n) => n.id) : []);

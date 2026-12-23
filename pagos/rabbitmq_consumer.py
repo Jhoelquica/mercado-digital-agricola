@@ -88,6 +88,9 @@ def _procesar_mensaje(ch, method, properties, body):
         # que vendió en él (ver logica_cobros.py). Idempotente: vale la primera vez que se cumplió.
         db = SessionLocal()
         try:
+            # Se turna con una devolución por plazo (main._devolver_pedido bloquea la misma fila): la que llega segunda ve
+            # lo que hizo la primera.
+            db.query(models.Pago.id).filter(models.Pago.pedido_id == datos["pedido_id"]).with_for_update().first()
             if not db.query(models.EntregaPedido).filter(models.EntregaPedido.pedido_id == datos["pedido_id"]).first():
                 db.add(models.EntregaPedido(pedido_id=datos["pedido_id"], estado=datos["estado"], fecha=datetime.utcnow()))
                 db.commit()

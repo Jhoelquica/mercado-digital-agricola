@@ -340,7 +340,7 @@ function AlertaPago({ d, total, costoEnvio, alCambiar }: { d: DatosPedido; total
     );
   }
   if (pago?.estado === 'reembolsado') {
-    // El admin canceló el pedido ya pagado: por qué y cuánto se devolvió.
+    // Un pedido ya pagado que se canceló (un admin, o el plazo del agricultor que lo entregaba): por qué y cómo vuelve el dinero.
     const devuelto = Number(pago.monto_reembolsado) || 0;
     const aMano = Number(pago.reembolso_manual) || 0;
     const motivo = (pedido.motivo_cancelacion || '').replace(/[.\s]+$/, '');
@@ -348,7 +348,7 @@ function AlertaPago({ d, total, costoEnvio, alCambiar }: { d: DatosPedido; total
       <div className="mp-alerta mp-alerta-info" role="status">
         <i className="ti ti-receipt-refund" />
         <div><strong>Cancelamos este pedido{motivo && `: ${motivo}`}</strong>{' '}
-          <span>{devuelto > 0 && `Te devolvimos ${formatearMoneda(devuelto)} al medio con que pagaste; puede tardar unos días en verse en tu cuenta. `}{aMano > 0 && `Los ${formatearMoneda(aMano)} que pagaste por transferencia te los devolvemos a la misma cuenta.`}</span></div>
+          <span>{devuelto > 0 && `Te devolvimos ${formatearMoneda(devuelto)} al medio con que pagaste; puede tardar unos días en verse en tu cuenta. `}{aMano > 0 && `Los ${formatearMoneda(aMano)} que pagaste por transferencia te los devolvemos también por transferencia, a la misma cuenta. Lo hacemos a mano y puede tardar unos días.`}</span></div>
       </div>
     );
   }

@@ -1,5 +1,6 @@
 """Textos de los avisos (mensajes.py): funciones puras, sin base de datos."""
-from mensajes import mensaje_envio, mensaje_pago, mensaje_pedido_creado, mensaje_recojo, soles
+from mensajes import (mensaje_devolucion_a_mano, mensaje_envio, mensaje_pago, mensaje_pedido_creado, mensaje_recojo,
+                      soles)
 
 
 def test_la_agencia_da_la_guia_donde_recoger_y_que_el_flete_se_paga_al_recoger():
@@ -71,7 +72,22 @@ def test_al_cancelar_un_pedido_pagado_se_dice_por_que_y_cuanto_se_devolvio():
     assert texto == ("Cancelamos tu pedido: No hubo repartidor. Te devolvimos S/ 40.80 al medio con que pagaste; "
                      "puede tardar unos días en verse en tu cuenta.")
     a_mano = mensaje_pago({"evento": "pago_reembolsado", "motivo": "x", "monto": "0.00", "manual": "25.00"})
-    assert "Te devolvimos" not in a_mano and "S/ 25.00 que pagaste por transferencia" in a_mano
+    assert a_mano == ("Cancelamos tu pedido: x. Los S/ 25.00 que pagaste por transferencia te los devolvemos también por "
+                      "transferencia, a la misma cuenta. Lo hacemos a mano y puede tardar unos días.")
+    # Un pedido en camión con el adelanto por tarjeta y el saldo por transferencia: las dos cosas.
+    mixto = mensaje_pago({"evento": "pago_reembolsado", "motivo": "x", "monto": "70.00", "manual": "30.00"})
+    assert "Te devolvimos S/ 70.00 al medio con que pagaste" in mixto and "Los S/ 30.00 que pagaste por transferencia" in mixto
+
+
+def test_a_los_admins_se_les_dice_cuanto_devolver_a_quien_y_con_que_operacion_pago():
+    base = {"evento": "devolucion_a_mano", "pedido_id": "1a2b3c4d-0000-0000-0000-000000000000", "monto": "108.00",
+            "motivo": "El agricultor no entregó el pedido a tiempo"}
+    assert mensaje_devolucion_a_mano({**base, "numero_operacion": "OP-1234"}) == (
+        "Falta devolver S/ 108.00 por transferencia al comprador del pedido #1a2b3c4d, que se canceló: El agricultor no "
+        "entregó el pedido a tiempo. Pagó por transferencia (operación OP-1234), así que Culqi no lo devuelve: hazlo tú, a "
+        "la misma cuenta.")
+    sin_operacion = mensaje_devolucion_a_mano({**base, "motivo": None, "numero_operacion": None})
+    assert "que se canceló. Pagó por transferencia, así que" in sin_operacion
 
 
 

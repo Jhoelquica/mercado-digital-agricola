@@ -232,3 +232,43 @@ def test_un_retiro_nuevo_le_llega_a_los_admins_y_lo_demas_al_agricultor():
     del_agricultor = sorted(a.tipo for a in avisos if a.tipo != "retiro_solicitado")
     assert del_agricultor == ["retiro_cancelado", "retiro_entregado", "retiro_por_vencer", "retiro_vencido"]
     assert all(str(a.usuario_id) == agricultor for a in avisos if a.tipo != "retiro_solicitado")
+
+
+# ============ Una devolución que hay que hacer a mano: para los admins, no para el comprador ============
+
+def test_la_devolucion_a_mano_les_llega_a_los_admins_y_no_al_comprador(monkeypatch):
+    import avisos_externos
+    mandados = []
+    monkeypatch.setattr(avisos_externos, "despachar", lambda usuario_id, tipo, mensaje, rol=None: mandados.append((tipo, usuario_id, rol)))
+    pedido_id, comprador = str(uuid.uuid4()), str(uuid.uuid4())
+    a_mano = {"evento": "devolucion_a_mano", "pedido_id": pedido_id, "monto": "108.00", "motivo": "x", "numero_operacion": "OP-1234"}
+    # Hay uno antes y otro después del primer aviso del comprador: ninguno se le atribuye a él...
+    _procesar({**a_mano, "evento_id": str(uuid.uuid4())})
+    _procesar({"evento": "pedido_creado", "pedido_id": pedido_id, "usuario_id": comprador, "evento_id": str(uuid.uuid4())})
+    _procesar({**a_mano, "evento_id": str(uuid.uuid4())})
+    # ... y los que siguen, que no dicen de quién son, encuentran al comprador aunque el primero del pedido sea de los admins.
+    _procesar({"evento": "pago_reembolsado", "pedido_id": pedido_id, "motivo": "x", "monto": "0.00", "manual": "108.00",
+               "evento_id": str(uuid.uuid4())})
+
+    de_los_admins = [a for a in _avisos_de(pedido_id) if a.tipo == "devolucion_a_mano"]
+    del_comprador = [a for a in _avisos_de(pedido_id) if a.tipo != "devolucion_a_mano"]
+    assert [(a.rol_destino, a.usuario_id) for a in de_los_admins] == [("admin", None)] * 2
+    assert {(a.tipo, str(a.usuario_id), a.rol_destino) for a in del_comprador} == {
+        ("pedido_creado", comprador, None), ("pago_reembolsado", comprador, None)}
+    # Al celular, lo mismo: el de los admins va al rol y nunca al comprador.
+    assert {(tipo, str(usuario), rol) for tipo, usuario, rol in mandados} == {
+        ("devolucion_a_mano", "None", "admin"), ("pedido_creado", comprador, None), ("pago_reembolsado", comprador, None)}
+
+
+def test_todo_aviso_que_sale_al_celular_tiene_su_titulo(monkeypatch):
+    """Un tipo sin título sale como "ChakraShop · Aviso": quien lo recibe no sabe de qué se trata sin abrirlo."""
+    import avisos_externos
+    tipos = set()
+    monkeypatch.setattr(avisos_externos, "despachar", lambda usuario_id, tipo, mensaje, rol=None: tipos.add(tipo))
+    for evento in ("pedido_creado", "envio_actualizado", "producto_disponible", "recojo_actualizado", "recojo_sin_vehiculo",
+                   "recojo_anulado_contratado", "retiro_solicitado", "retiro_cancelado", "retiro_entregado", "retiro_por_vencer",
+                   "retiro_vencido", "pago_a_beneficiario", "pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado",
+                   "pago_reembolsado", "devolucion_a_mano"):
+        _procesar({"evento": evento, "pedido_id": str(uuid.uuid4()), "producto_id": str(uuid.uuid4()),
+                   "usuario_id": str(uuid.uuid4()), "evento_id": str(uuid.uuid4())})
+    assert len(tipos) == 18 and tipos == set(avisos_externos.TITULOS)

@@ -35,3 +35,16 @@ test('aprobada la transferencia, ya no está en revisión', () => {
   expect(estadoGeneralPedido(d).etiqueta).not.toBe('Pago en revisión');
   expect(pasoDelPago(d).estado).toBe('hecho');
 });
+
+test('cancelado y pagado por transferencia: se dice cómo vuelve el dinero, no que ya se devolvió', () => {
+  const devuelto = (metodo: string, montos: object) => ({ pedido: pedido('cancelado'), envio: null, pago: { ...pago('reembolsado', metodo), ...montos } as Pago });
+  const porCulqi = devuelto('tarjeta', { monto_reembolsado: 108, reembolso_manual: null });
+  expect(estadoGeneralPedido(porCulqi).etiqueta).toBe('Cancelado · dinero devuelto');
+  expect([pasoDelPago(porCulqi).detalle, textoEstadoPago(porCulqi.pago)]).toEqual(['Devuelto', 'Devuelto · tarjeta']);
+  // La API manda los montos como número o como texto, según el servicio.
+  for (const reembolso_manual of [108, '108.00']) {
+    const aMano = devuelto('transferencia', { monto_reembolsado: 0, reembolso_manual });
+    expect(estadoGeneralPedido(aMano).etiqueta).toBe('Cancelado · devolución por transferencia');
+    expect([pasoDelPago(aMano).detalle, textoEstadoPago(aMano.pago)]).toEqual(['Devolución', 'Devolución por transferencia']);
+  }
+});

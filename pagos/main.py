@@ -58,7 +58,7 @@ PAGOS_A_PRODUCTOS_SECRETO = os.getenv("PAGOS_A_PRODUCTOS_SECRETO") or sys.exit("
 QA_LIMPIEZA_SECRETO = os.getenv("QA_LIMPIEZA_SECRETO") or sys.exit("Falta la variable de entorno QA_LIMPIEZA_SECRETO: el servicio no arranca sin ella.")  # eliminar_pago (DELETE de limpieza QA)
 # Pagos -> Pedidos: GET /pedidos/interno/{id}/para-cobrar, para crear el pago al cobrar si pedido_creado no llegó.
 PAGOS_A_PEDIDOS_SECRETO = os.getenv("PAGOS_A_PEDIDOS_SECRETO") or sys.exit("Falta la variable de entorno PAGOS_A_PEDIDOS_SECRETO: el servicio no arranca sin ella.")
-TRANSPORTE_A_PAGOS_SECRETO = os.getenv("TRANSPORTE_A_PAGOS_SECRETO") or sys.exit("Falta la variable de entorno TRANSPORTE_A_PAGOS_SECRETO: el servicio no arranca sin ella.")  # para /pagos/interno/liquidar-repartidor
+TRANSPORTE_A_PAGOS_SECRETO = os.getenv("TRANSPORTE_A_PAGOS_SECRETO") or sys.exit("Falta la variable de entorno TRANSPORTE_A_PAGOS_SECRETO: el servicio no arranca sin ella.")  # para /pagos/interno/: liquidar-repartidor, liquidar-recojo y devolver-por-plazo
 
 # Cuenta a la que el comprador transfiere. En el clúster local y en docker-compose van los datos de una cuenta de
 # EJEMPLO (lo dice el propio nombre del banco); en un despliegue real, los de la cuenta del negocio. Si falta alguno,
@@ -1461,9 +1461,21 @@ def rechazar_transferencia(
 
 
 
-# ============ Devolver lo pagado de un pedido que se cancela (lo pide Pedidos, con el token del admin) ============
+# ============ Devolver lo pagado de un pedido que se cancela ============
+# Lo pide Pedidos, con el token del admin (devolver_pago), o Transporte, cuando el agricultor que entrega él mismo dejó
+# vencer un plazo (devolver_por_plazo). Las dos hacen lo mismo: _devolver_pedido.
 class Devolucion(BaseModel):
     motivo: str = Field(min_length=3, max_length=300)
+
+
+class DevolucionPorPlazo(BaseModel):
+    plazo: Literal["confirmacion", "entrega"]
+
+
+# El motivo que lee el comprador en su aviso y en Mis pedidos (y los admins, si hay que devolver a mano).
+MOTIVO_DEL_PLAZO_VENCIDO = {"confirmacion": "El agricultor no confirmó la entrega a tiempo",
+                            "entrega": "El agricultor no entregó el pedido a tiempo"}
+SIN_PAGO_QUE_DEVOLVER = "Este pedido no tiene un pago confirmado que devolver."
 
 
 def _cobros_a_devolver(pago) -> tuple[list, Decimal]:
@@ -1616,7 +1628,8 @@ def _devolver_cargo(db: Session, pago_id, pedido_id, cargo: str, monto: Decimal,
 
 def _terminar_devolucion_si_corresponde(db: Session, pago_id) -> bool:
     """Si ya se devolvieron todos los cargos, el pago queda "reembolsado" con su aviso (pago_reembolsado), en un commit y
-    una sola vez; después se devuelve el stock. Devuelve si terminó ahora."""
+    una sola vez; después se devuelve el stock. Lo pagado por transferencia no lo devuelve Culqi: en ese mismo commit
+    queda el aviso para los admins (devolucion_a_mano), con lo que necesitan para hacerlo. Devuelve si terminó ahora."""
     pago = (db.query(models.Pago).filter(models.Pago.id == pago_id, models.Pago.estado == "reembolso_procesando")
             .with_for_update().first())
     if pago is None:
@@ -1641,6 +1654,12 @@ def _terminar_devolucion_si_corresponde(db: Session, pago_id) -> bool:
     registrar_evento(db, "pago_reembolsado", {"pedido_id": str(pago.pedido_id), "motivo": pago.motivo_reembolso,
                                               "monto": _dinero(pago.monto_reembolsado),
                                               "manual": _dinero(manual) if manual else None})
+    if manual:
+        registrar_evento(db, "devolucion_a_mano", {
+            "pedido_id": str(pago.pedido_id), "monto": _dinero(manual), "motivo": pago.motivo_reembolso,
+            # Con qué operación pagó, para encontrarla en el banco. Un pedido en camión pudo pagar con dos (adelanto y
+            # saldo) y solo queda guardada la última: ahí no se dice ninguna.
+            "numero_operacion": pago.numero_operacion if pago.monto_adelanto is None else None})
     items, pedido_id, origen = pago.items, pago.pedido_id, pago.origen
     db.commit()
     compensar_stock(items, pedido_id=pedido_id, origen=origen)
@@ -1699,37 +1718,32 @@ def _marcar_devolucion_para_revision(db: Session, pago_id, cargo: str) -> None:
     db.commit()
 
 
-@app.post("/pagos/admin/{pedido_id}/devolver")
-def devolver_pago(pedido_id: uuid.UUID, datos: Devolucion, db: Session = Depends(get_db),
-                  usuario: dict = Depends(requiere_rol("admin"))):
-    """Paso de la saga de cancelación de un pedido pagado (cancelar_pedido_pagado en Pedidos, DESPUÉS de cancelar el
-    envío). Devuelve en Culqi cada cobro (tarjeta o Yape), en dos fases; lo pagado por transferencia queda anotado para
-    devolverlo a mano. Al terminar anula las ganancias que todavía no se pagaron, avisa (pago_reembolsado) y devuelve el
-    stock. Idempotente: repetirlo retoma lo que falte sin devolver dos veces. Responde 200 si quedó todo devuelto y 202
-    si quedó a medias (se reintenta sola y, al tope, queda para revisión manual)."""
-    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).first()
+def _devolver_pedido(db: Session, pedido_id, motivo: str, por_plazo: bool = False):
+    """Devuelve en Culqi cada cobro (tarjeta o Yape), en dos fases; lo pagado por transferencia queda anotado para
+    devolverlo a mano, con su aviso a los admins. Al terminar anula las ganancias que todavía no se pagaron, avisa al
+    comprador (pago_reembolsado) y devuelve el stock a donde estaba. Idempotente: repetirlo retoma lo que falte sin
+    devolver dos veces. Responde 200 si quedó todo devuelto y 202 si quedó a medias (se reintenta sola y, al tope, queda
+    para revisión manual).
+
+    Se decide y se marca con la fila del pago bloqueada, en un commit corto. por_plazo: solo un pedido que entrega el
+    agricultor y que todavía no entregó; el consumidor bloquea la misma fila al anotar una entrega, así que o se entregó
+    o se devuelve, nunca las dos cosas."""
+    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).with_for_update().populate_existing().first()
     if not pago:
         raise HTTPException(status_code=404, detail="No hay registro de pago para ese pedido")
+    if por_plazo and not pago.es_directo:
+        raise HTTPException(status_code=409, detail="Este pedido no lo entrega el agricultor: no tiene un plazo que venza.")
     if pago.estado == "reembolsado":
         return _resumen_devolucion(pago)
     if pago.estado != "reembolso_procesando":
+        if por_plazo and db.query(models.EntregaPedido.pedido_id).filter(models.EntregaPedido.pedido_id == pedido_id).first():
+            raise HTTPException(status_code=409, detail="El agricultor ya entregó este pedido: no se devuelve.")
         if pago.estado not in ("aprobado", "adelanto_pagado"):
-            raise HTTPException(status_code=409, detail="Este pedido no tiene un pago confirmado que devolver.")
-        motivo = " ".join(datos.motivo.split())
-        cambiados = (db.query(models.Pago)
-                     .filter(models.Pago.id == pago.id, models.Pago.estado.in_(("aprobado", "adelanto_pagado")))
-                     .update({models.Pago.estado_antes_de_procesar: models.Pago.estado,
-                              models.Pago.estado: "reembolso_procesando", models.Pago.procesando_desde: datetime.utcnow(),
-                              models.Pago.motivo_reembolso: motivo}, synchronize_session=False))
-        db.commit()
-        if not cambiados:
-            pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).first()
-            if pago.estado == "reembolsado":
-                return _resumen_devolucion(pago)
-            if pago.estado != "reembolso_procesando":
-                raise HTTPException(status_code=409, detail="Este pedido no tiene un pago confirmado que devolver.")
+            raise HTTPException(status_code=409, detail=SIN_PAGO_QUE_DEVOLVER)
+        pago.estado_antes_de_procesar, pago.estado = pago.estado, "reembolso_procesando"
+        pago.procesando_desde, pago.motivo_reembolso = datetime.utcnow(), motivo
     pago_id = pago.id
-    db.rollback()
+    db.commit()  # nada bloqueado mientras se llama a Culqi
     faltan = _devolver_lo_que_falta(db, pago_id)
     pago = db.query(models.Pago).filter(models.Pago.id == pago_id).first()
     if not faltan:
@@ -1739,6 +1753,25 @@ def devolver_pago(pedido_id: uuid.UUID, datos: Devolucion, db: Session = Depends
         "pendientes": [{"cargo": cargo, "estado": estado} for cargo, estado in faltan.items()],
         "detalle": "La devolución quedó a medias: se reintenta sola y, si no sale, queda para revisión manual.",
     })
+
+
+@app.post("/pagos/admin/{pedido_id}/devolver")
+def devolver_pago(pedido_id: uuid.UUID, datos: Devolucion, db: Session = Depends(get_db),
+                  usuario: dict = Depends(requiere_rol("admin"))):
+    """Paso de la saga de cancelación de un pedido pagado (cancelar_pedido_pagado en Pedidos, DESPUÉS de cancelar el
+    envío). El motivo lo escribe el admin y lo lee el comprador. Ver _devolver_pedido."""
+    return _devolver_pedido(db, pedido_id, " ".join(datos.motivo.split()))
+
+
+@app.post("/pagos/interno/{pedido_id}/devolver-por-plazo")
+def devolver_por_plazo(pedido_id: uuid.UUID, datos: DevolucionPorPlazo, db: Session = Depends(get_db),
+                       x_servicio_secreto: str = Header(None)):
+    """Transporte, cuando el agricultor que entrega él mismo no confirmó en 12 h o no entregó en 48 h (decisión del
+    usuario del 2026-12-21) y DESPUÉS de cancelar el envío: se le devuelve todo al comprador, producto y envío. 409 si el
+    pedido sale del almacén o si ya se entregó. Ver _devolver_pedido."""
+    if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PAGOS_SECRETO):
+        raise HTTPException(status_code=403, detail="No autorizado")
+    return _devolver_pedido(db, pedido_id, MOTIVO_DEL_PLAZO_VENCIDO[datos.plazo], por_plazo=True)
 
 
 # ============ Cobros semanales de agricultores y repartidores (ver logica_cobros.py) ============

@@ -361,6 +361,8 @@ Sí se suben las plantillas, con valores de ejemplo que no sirven: `deploy/local
 **Pagos y datos externos**
 - Culqi en modo prueba.
 - El pago semanal a agricultores y repartidores se registra a mano (Yape o transferencia).
+- Si se cancela un pedido pagado por transferencia, Culqi no puede devolverlo: los admins reciben un aviso con el monto y
+  el número de operación, y lo devuelven ellos. Todavía no hay dónde anotar que ya se hizo.
 - La consulta de DNI a RENIEC no se probó con un DNI real.
 
 **Producto**

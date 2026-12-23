@@ -4,8 +4,8 @@ from comun import inbox, rabbitmq
 from comun.database import SessionLocal
 import avisos_externos
 import models
-from mensajes import (mensaje_cobro, mensaje_envio, mensaje_pago, mensaje_pedido_creado, mensaje_recojo,
-                      mensaje_recojo_anulado_contratado, mensaje_recojo_sin_vehiculo, mensaje_retiro)
+from mensajes import (mensaje_cobro, mensaje_devolucion_a_mano, mensaje_envio, mensaje_pago, mensaje_pedido_creado,
+                      mensaje_recojo, mensaje_recojo_anulado_contratado, mensaje_recojo_sin_vehiculo, mensaje_retiro)
 
 
 # Un evento llega por una sola de las 4 colas (cada uno se publica en un solo exchange): basta el nombre del servicio.
@@ -28,10 +28,12 @@ def _guardar_notificacion(tipo: str, mensaje: str, pedido_id: str = None, produc
         # La inferencia por pedido_id (cuando el evento no trae usuario_id, ej.
         # envio_actualizado) solo tiene sentido si el evento es de un pedido — un evento de
         # producto siempre trae su propio usuario_id (la reserva ya lo tiene), así que acá no
-        # hace falta ni tiene con qué inferirlo.
-        if usuario_id is None and pedido_id is not None:
-            anterior = db.query(models.Notificacion).filter(
-                models.Notificacion.pedido_id == pedido_id
+        # hace falta ni tiene con qué inferirlo. Un aviso para un rol tampoco se infiere: con el
+        # comprador del pedido como dueño, le llegaría a él lo que es para los admins. Y como ese
+        # aviso queda sin usuario, se busca en los que sí lo tienen.
+        if usuario_id is None and rol_destino is None and pedido_id is not None:
+            anterior = db.query(models.Notificacion.usuario_id).filter(
+                models.Notificacion.pedido_id == pedido_id, models.Notificacion.usuario_id.isnot(None)
             ).first()
             usuario_id = anterior.usuario_id if anterior else None
 
@@ -103,6 +105,10 @@ def _procesar_mensaje(ch, method, properties, body):
     elif evento in ("pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado", "pago_reembolsado") and datos.get("pedido_id"):
         # Pagos no manda el usuario: se toma del aviso de pedido_creado de ese pedido (ver _guardar_notificacion).
         _guardar_notificacion(pedido_id=datos["pedido_id"], tipo=evento, mensaje=mensaje_pago(datos), evento_id=evento_id)
+    elif evento == "devolucion_a_mano" and datos.get("pedido_id"):
+        # Para todos los admins: lo pagado por transferencia no lo devuelve Culqi, lo devuelven ellos.
+        _guardar_notificacion(pedido_id=datos["pedido_id"], rol_destino="admin", tipo=evento,
+                              mensaje=mensaje_devolucion_a_mano(datos), evento_id=evento_id)
 
     ch.basic_ack(delivery_tag=method.delivery_tag)
 
