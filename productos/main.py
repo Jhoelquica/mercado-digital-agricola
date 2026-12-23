@@ -1403,6 +1403,33 @@ def _envio_en_camino(db: Session, producto_id, bloquear: bool = False):
     return consulta.first()
 
 
+def _exigir_que_entregue(token: str, alternativa: str = "") -> None:
+    """Solo ofrece «En ChakraShop, lo entrego yo» el agricultor que entrega y no está en pausa. Su perfil de entrega lo tiene
+    Pedidos, que lo contesta con el token del propio agricultor, sin decir dónde está ni cuánto cobra. Se llama sin filas
+    tomadas. `alternativa`: lo que puede hacer mientras tanto, para el final del mensaje."""
+    try:
+        with httpx.Client() as client:
+            resp = client.get(f"{PEDIDOS_URL}/entregas/perfil/estado", headers={"Authorization": f"Bearer {token}"}, timeout=5)
+    except httpx.RequestError:
+        resp = None
+    if resp is None or resp.status_code != 200:
+        raise HTTPException(status_code=503, detail="No pudimos comprobar cómo entregas. Intenta de nuevo en un momento.")
+    estado = resp.json()
+    if not estado["entrega"]:
+        raise HTTPException(status_code=409, detail="Para ofrecerlo en «En ChakraShop, lo entrego yo», primero completa cómo "
+                                                    "entregas: tu punto de entrega y cuánto cobras por el envío." + alternativa)
+    if estado["pausada"]:
+        raise HTTPException(status_code=409, detail="Tus entregas están en pausa porque se te vencieron pedidos sin confirmar o "
+                                                    "sin entregar. Un administrador tiene que reactivarlas." + alternativa)
+
+
+def _producto_y_oferta_bloqueados(db: Session, producto_id, productor_id: str):
+    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
+    oferta = db.query(models.OfertaDirecta).filter(
+        models.OfertaDirecta.producto_id == producto.id).with_for_update().first()
+    return producto, oferta
+
+
 @app.put("/productos/{producto_id}/oferta-directa")
 def cambiar_oferta_directa(
         producto_id: uuid.UUID,
@@ -1414,19 +1441,22 @@ def cambiar_oferta_directa(
     """«En ChakraShop, lo entrego yo»: cuánto ofrece el agricultor para entregarlo él mismo (0 = quitar la oferta). Lo que
     sube sale de «Te queda por vender»; lo que baja vuelve ahí. Lo ya vendido no se toca: si de 100 se vendieron 30 y pone
     20, quedan 20 a la venta y 50 vuelven a lo suyo. Se puede preparar en el borrador.
-    Con el interruptor apagado no se puede subir («Por ahora no disponible»), pero lo que ya ofrecía se baja o se quita
-    cuando quiera.
+    Con el interruptor apagado no se puede subir («Por ahora no disponible»), y solo la sube quien entrega y no está en
+    pausa; pero lo que ya ofrecía se baja o se quita siempre, sin preguntarle nada a nadie.
     El producto se bloquea primero (y después la oferta, como al descontar un pedido): una venta por su cuenta, un pedido
     directo o un «Mandar al almacén» a la vez no pueden usar dos veces lo mismo."""
     productor_id = _productor_id_del_token(credenciales)
-    producto = _producto_del_productor(db, producto_id, productor_id, bloquear=True)
-    oferta = db.query(models.OfertaDirecta).filter(
-        models.OfertaDirecta.producto_id == producto.id).with_for_update().first()
+    producto, oferta = _producto_y_oferta_bloqueados(db, producto_id, productor_id)
     diferencia = datos.cantidad - (oferta.stock if oferta else 0)
     if diferencia > 0:
         if not ofertas.venta_directa_activa():
             raise HTTPException(status_code=409, detail="«En ChakraShop, lo entrego yo» por ahora no está disponible. Lo que "
                                                         "ya pusiste ahí sí lo puedes bajar o quitar.")
+        db.rollback()  # no se espera a Pedidos con las filas tomadas: después se vuelve a mirar todo
+        _exigir_que_entregue(credenciales.credentials)
+        producto, oferta = _producto_y_oferta_bloqueados(db, producto_id, productor_id)
+        diferencia = datos.cantidad - (oferta.stock if oferta else 0)
+    if diferencia > 0:
         queda = resumenes_fuera(db, [producto])[str(producto.id)]["disponible"]
         if diferencia > queda:
             raise HTTPException(status_code=422, detail=_no_alcanza(
@@ -1971,8 +2001,8 @@ def publicar_producto(
     """Saca el borrador a la venta. Lo que puso para el almacén (su stock) viaja como su primer envío: queda
     "en_transito" (visible y reservable) hasta que un Admin confirme la llegada. Con 0 para el almacén (2026-12-21: todo
     lo tiene él) pasa directo a "disponible", si tiene algo en su oferta directa y la venta directa está abierta.
-    La fila se bloquea (después de preguntarle a Productores: nunca se espera a otro servicio con la fila tomada): un
-    cambio de la oferta a la vez no se mezcla con la publicación."""
+    La fila se bloquea (después de preguntarles a Productores y a Pedidos: nunca se espera a otro servicio con la fila
+    tomada): un cambio de la oferta a la vez no se mezcla con la publicación."""
     producto = db.query(models.Producto).filter(models.Producto.id == producto_id).first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
@@ -1985,6 +2015,14 @@ def publicar_producto(
     productor = resp.json()
     if str(producto.productor_id) != str(productor["id"]):
         raise HTTPException(status_code=403, detail="No puedes publicar un producto que no te pertenece")
+
+    # Lo que puso para entregarlo él sale a la venta ahora. Pudo dejar de entregar, o quedar en pausa, después de prepararlo.
+    ofrece = db.query(models.OfertaDirecta.id).filter(models.OfertaDirecta.producto_id == producto.id,
+                                                      models.OfertaDirecta.stock > 0).first()
+    db.rollback()
+    if ofrece and ofertas.venta_directa_activa():
+        _exigir_que_entregue(credenciales.credentials,
+                             " Si quieres publicarlo ya, quita lo que pusiste en «En ChakraShop, lo entrego yo».")
 
     producto = db.query(models.Producto).filter(
         models.Producto.id == producto_id).with_for_update().populate_existing().first()

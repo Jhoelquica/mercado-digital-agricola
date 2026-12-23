@@ -7,6 +7,7 @@ lote (decisiones del usuario del 2026-12-21).
 - descontar/reponer con origen "directo" usan el stock de la oferta, no el del almacén. Con la venta directa cerrada (el
   interruptor VENTA_DIRECTA_ACTIVA, apagado por defecto) los compradores no la ven, nada descuenta de ella y el
   agricultor no la puede subir; bajar o quitar la que ya tenía, sí.
+- Solo la sube (y solo la publica) el agricultor que entrega y no está en pausa: lo contesta Pedidos.
 - El borrador puede mandar 0 al almacén; publicar crea el primer envío al almacén (o, con 0, pasa directo a la venta).
 - POST /productos/{id}/envios-almacen («Mandar al almacén»): solo de lo que le queda y uno en camino a la vez. Su llegada
   suma al stock y sella su propio bloque, con la merma si llegó menos; nunca se recibe más de lo mandado.
@@ -61,11 +62,15 @@ class _Respuesta:
         return self._data
 
 
-class _ClienteProductores:
-    """Productores simulado: GET /productores/me devuelve siempre el mismo perfil."""
+class _OtrosServicios:
+    """Productores simulado (GET /productores/me devuelve siempre el mismo perfil) y Pedidos (si ese agricultor entrega).
+    Con entregas=None, Pedidos no responde. Anota cuántas veces se le preguntó a Pedidos."""
 
     def __init__(self, productor_id):
         self._productor_id = productor_id
+        self.entregas = {"entrega": True, "pausada": False}
+        self.preguntas = 0
+        self.mientras_pregunta = lambda: None
 
     def __enter__(self):
         return self
@@ -73,13 +78,22 @@ class _ClienteProductores:
     def __exit__(self, *exc):
         return False
 
-    def get(self, *args, **kwargs):
-        return _Respuesta(200, {"id": str(self._productor_id), "nombre": "Productor QA"})
+    def get(self, url, **kwargs):
+        if not url.endswith("/entregas/perfil/estado"):
+            return _Respuesta(200, {"id": str(self._productor_id), "nombre": "Productor QA"})
+        self.preguntas += 1
+        assert kwargs["headers"] == AUTH  # con el token del agricultor: no hace falta otra clave
+        self.mientras_pregunta()
+        if self.entregas is None:
+            raise main.httpx.ConnectError("Pedidos no responde")
+        return _Respuesta(200, self.entregas)
 
 
 def _soy_productor(monkeypatch, productor_id):
     _como("productor")
-    monkeypatch.setattr(main.httpx, "Client", lambda *a, **kw: _ClienteProductores(productor_id))
+    servicios = _OtrosServicios(productor_id)
+    monkeypatch.setattr(main.httpx, "Client", lambda *a, **kw: servicios)
+    return servicios
 
 
 def _abrir_venta_directa(monkeypatch):
@@ -367,6 +381,76 @@ def test_con_la_venta_directa_cerrada_la_oferta_no_se_sube_pero_si_se_baja(monke
     quitar = _ofrecer(producto.id, 0)
     assert quitar.status_code == 200, quitar.text
     assert (_oferta(producto.id).stock, quitar.json()["resumen"]["disponible"]) == (0, 400)
+
+
+NO_LA_SUBE = [({"entrega": False, "pausada": False}, 409, "primero completa cómo entregas"),
+              ({"entrega": True, "pausada": True}, 409, "Tus entregas están en pausa"),
+              (None, 503, "No pudimos comprobar cómo entregas")]
+
+
+@pytest.mark.parametrize("entregas, codigo, mensaje", NO_LA_SUBE)
+def test_solo_la_sube_quien_entrega_pero_bajarla_o_quitarla_puede_siempre(monkeypatch, entregas, codigo, mensaje):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    pedidos = _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
+    assert _ofrecer(producto.id, 100).status_code == 200 and pedidos.preguntas == 1
+
+    pedidos.entregas = entregas  # dejó de entregar, quedó en pausa, o Pedidos no contesta
+    subir = _ofrecer(producto.id, 101)
+    assert subir.status_code == codigo and mensaje in subir.json()["detail"], subir.text
+    assert (_oferta(producto.id).stock, _oferta(producto.id).asignada, pedidos.preguntas) == (100, 100, 2)
+    for menos in (100, 40, 0):
+        resp = _ofrecer(producto.id, menos)
+        assert resp.status_code == 200 and _oferta(producto.id).stock == menos, resp.text
+    assert pedidos.preguntas == 2  # para eso no se le pregunta a nadie
+
+
+@pytest.mark.parametrize("entregas, codigo, mensaje", NO_LA_SUBE)
+def test_un_borrador_con_oferta_solo_lo_publica_quien_entrega(monkeypatch, entregas, codigo, mensaje):
+    productor_id = uuid.uuid4()
+    borrador, sin_oferta = _borrador_listo(productor_id, stock=600), _borrador_listo(productor_id, stock=600)
+    pedidos = _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
+    assert _ofrecer(borrador.id, 100).status_code == 200
+    pedidos.entregas = entregas
+
+    def publicar(producto):
+        return client.patch(f"/productos/{producto.id}/publicar", headers=AUTH)
+
+    frenado = publicar(borrador)
+    assert frenado.status_code == codigo and mensaje in frenado.json()["detail"], frenado.text
+    assert codigo == 503 or "quita lo que pusiste en «En ChakraShop, lo entrego yo»" in frenado.json()["detail"]
+    assert _fila(borrador.id).estado == "borrador" and _envios(borrador.id) == []
+    assert publicar(sin_oferta).status_code == 200  # el que va todo al almacén no depende de eso
+    assert _ofrecer(borrador.id, 0).status_code == 200
+    assert publicar(borrador).status_code == 200
+
+
+def test_mientras_se_pregunta_si_entrega_se_puede_seguir_vendiendo(monkeypatch):
+    """La pregunta a Pedidos puede tardar: no deja tomadas las filas, y lo que se venda mientras tanto cuenta."""
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)
+    pedidos = _soy_productor(monkeypatch, productor_id)
+    _abrir_venta_directa(monkeypatch)
+    _cadena(monkeypatch)
+    assert _ofrecer(producto.id, 100).status_code == 200
+    ventas = []
+
+    def vender_mientras():
+        hilo = threading.Thread(target=lambda: ventas.append(_descontar([(producto.id, 30)], origen="directo").status_code))
+        hilo.start()
+        hilo.join(timeout=5)
+        ventas.append("tardó" if hilo.is_alive() else "enseguida")
+
+    pedidos.mientras_pregunta = vender_mientras
+    resp = _ofrecer(producto.id, 120)
+    assert ventas == [200, "enseguida"] and resp.status_code == 200, (ventas, resp.text)
+    # Vendió 30 y ofrece 120: salieron 150 de lo suyo.
+    assert (_oferta(producto.id).stock, _oferta(producto.id).asignada) == (120, 150)
+    assert resp.json()["resumen"]["disponible"] == 250
 
 
 def test_con_la_venta_directa_cerrada_nadie_la_ve_ni_compra_de_ella(monkeypatch):
