@@ -21,6 +21,13 @@ spec:
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
+          # Como en los 8 servicios: al desplegar, el pod viejo sigue atendiendo 5 segundos, hasta que el gateway deja de
+          # mandarle visitas. Sin esto, 38 de 2538 visitas se quedaban sin respuesta en dos despliegues (502 o más de
+          # 6 segundos). La prueba: python scripts/probar_despliegue_sin_cortes.py frontend
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           readinessProbe:
             httpGet:
               path: /healthz

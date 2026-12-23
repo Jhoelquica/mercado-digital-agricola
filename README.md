@@ -65,6 +65,8 @@ python scripts/verificar_despliegue.py --base http://localhost:8000 --contexto d
 - **APIs:** `http://localhost:8000/api/<servicio>/...`. El gateway es la única entrada: valida el JWT (y que la sesión
   no se haya cerrado) en todas las rutas y limita las peticiones. Los servicios no se publican en el host (son
   ClusterIP), así que no se le puede dar la vuelta. Ver [Sesiones y claves de firma](#sesiones-y-claves-de-firma-de-los-tokens).
+  Una ruta con la barra, la contrabarra o el nulo codificados (`%2F`, `%5C`, `%00`) da 400: un texto libre va en la
+  consulta (`?nombre=…`), nunca dentro de la ruta.
 - **Grafana, Prometheus y la consola de MinIO:** tampoco se publican. Para desarrollo se abren solo en `127.0.0.1` con
   `kubectl port-forward`:
 
@@ -282,6 +284,7 @@ bash scripts/correr_pruebas.sh                  # los 8 servicios y las reglas d
 bash scripts/correr_pruebas.sh pedidos pagos    # solo algunos
 bash scripts/correr_pruebas.sh --cobertura      # con cobertura (pytest-cov)
 python scripts/probar_contorno_chacra.py        # contorno, geocerca y cadenas contra el clúster local (crea y borra QA-CTN)
+python scripts/probar_despliegue_sin_cortes.py frontend   # reinicia un servicio del clúster local y cuenta visitas sin respuesta
 ```
 
 - **Cómo corren:** cada suite usa `pytest` dentro de la imagen de su servicio, contra un PostgreSQL desechable
