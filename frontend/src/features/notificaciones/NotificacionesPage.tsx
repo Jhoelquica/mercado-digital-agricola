@@ -22,6 +22,7 @@ const TIPOS: Record<string, { grupo: string; icono: string; titulo: string }> = 
   saldo_rechazado: { grupo: 'pedido', icono: 'alert-circle', titulo: 'Saldo no aprobado' },
   // "Devolución", no "dinero devuelto": lo pagado por transferencia lo devuelve después una persona.
   pago_reembolsado: { grupo: 'pedido', icono: 'receipt-refund', titulo: 'Pedido cancelado: devolución de tu dinero' },
+  devolucion_hecha: { grupo: 'pedido', icono: 'receipt-refund', titulo: 'Te devolvimos tu dinero' },
   pago_a_beneficiario: { grupo: 'pedido', icono: 'cash', titulo: 'Te pagamos' },
   recojo_actualizado: { grupo: 'envio', icono: 'plant-2', titulo: 'Recojo de tu cosecha' },
   // H8, para los admins
@@ -98,8 +99,13 @@ function TarjetaNotificacion({ n, i, nueva }: { n: Notificacion; i: number; nuev
   } else if (n.tipo === 'recojo_sin_vehiculo' || n.tipo === 'recojo_anulado_contratado') {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver productos en tránsito <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.tipo === 'devolucion_a_mano') {
-    // Para los admins. Sin botón: el aviso ya trae el monto y la operación, y "Mis pedidos" es del comprador.
-    acciones = <span className="notif-chip"><i className="ti ti-receipt" aria-hidden="true" /> Pedido #{String(n.pedido_id).slice(0, 8)}</span>;
+    // Para los admins: "Mis pedidos" es del comprador; ellos la anotan en Transferencias.
+    acciones = (
+      <>
+        <span className="notif-chip"><i className="ti ti-receipt" aria-hidden="true" /> Pedido #{String(n.pedido_id).slice(0, 8)}</span>
+        <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transferencias#devoluciones'); }}>Ver devoluciones por hacer <i className="ti ti-arrow-right" aria-hidden="true" /></button>
+      </>
+    );
   } else if (n.pedido_id) {
     acciones = (
       <>

@@ -61,6 +61,9 @@ export interface Pago {
   reembolso_ids: string | null;
   motivo_reembolso: string | null;
   fecha_reembolso: string | null;
+  // Lo que se devuelve a mano (reembolso_manual), cuando ya se hizo: el día ("AAAA-MM-DD") y la operación.
+  devolucion_fecha: string | null;
+  devolucion_operacion: string | null;
   parte_a_pagar: string | null;
   monto_a_pagar: number | null;
 }
@@ -87,6 +90,27 @@ export interface TransferenciaEnRevision {
   numero_operacion: string | null;
   fecha_constancia: string | null;
   motivo_rechazo: string | null;
+}
+
+// Lo pagado por transferencia de un pedido cancelado: lo devuelve un admin a mano y lo anota.
+export interface DevolucionAMano {
+  pedido_id: string;
+  monto: number;
+  motivo: string | null;
+  desde: string;
+  // Lleva más de `dias_para_devolver` sin hacerse.
+  atrasada: boolean;
+  // Con qué operación pagó (null si el pedido pudo pagarse con dos transferencias).
+  numero_operacion: string | null;
+  tiene_constancia: boolean;
+  devuelta_el: string | null;
+  operacion_de_la_devolucion: string | null;
+}
+
+export interface DevolucionesAMano {
+  dias_para_devolver: number;
+  pendientes: DevolucionAMano[];
+  hechas: DevolucionAMano[];
 }
 
 // Un cobro o una devolución que no se resolvió solo (lleva más de 10 minutos en proceso): con la referencia que va en la
@@ -135,6 +159,9 @@ export const pagos = {
   },
   admin: {
     transferencias: () => request<TransferenciaEnRevision[]>('pagos', '/pagos/admin/transferencias', { auth: true }),
+    devoluciones: () => request<DevolucionesAMano>('pagos', '/pagos/admin/devoluciones', { auth: true }),
+    anotarDevolucion: (pedidoId: string, datos: Esquemas['DevolucionHecha']) =>
+      request<DevolucionAMano>('pagos', `/pagos/admin/devoluciones/${pedidoId}/hecha`, { method: 'POST', body: datos, auth: true }),
     porRevisar: () => request<PagoPorRevisar[]>('pagos', '/pagos/admin/por-revisar', { auth: true }),
     resolver: (referencia: string, datos: ResolucionDelCaso) =>
       request<CasoResuelto>('pagos', `/pagos/admin/por-revisar/${referencia}/resolver`, { method: 'POST', body: datos, auth: true }),

@@ -12,7 +12,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { diasHasta } from '../../lib/diaDeRecojo';
 import { formatearMoneda } from '../../lib/formato';
 import { etiquetaMes, FrasesVentas, frasesVentas, GraficoVentasMes, HeroVentas, kilos, KpisVentas, RankingProductos, Reparto, TablaProductoMes, VentasVacias } from '../ventas/ventas';
-import { usePendientesPorCapacidad, useProductoresAdmin, useProductosEnTransito, useTransferencias } from './comun';
+import { useDevoluciones, usePendientesPorCapacidad, useProductoresAdmin, useProductosEnTransito, useTransferencias } from './comun';
 import { useRetirosAlmacen } from './RetirosAlmacen';
 
 function Destacado({ id, urgente, icono, alAbrir, children }: { id: string; urgente?: boolean; icono: string; alAbrir: () => void; children: ReactNode }) {
@@ -30,6 +30,7 @@ function ResumenAdmin() {
   const capacidad = usePendientesPorCapacidad();
   const lista = useProductoresAdmin();
   const transferencias = useTransferencias();
+  const devoluciones = useDevoluciones();
   const retiros = useRetirosAlmacen('pendiente');
   if (transito.isLoading && capacidad.isLoading && lista.isLoading && transferencias.isLoading) {
     return <div className="card-panel resumen-panel"><div className="resumen-stats">{[0, 1, 2].map((i) => <div className="resumen-stat" key={i}><div className="skeleton" style={{ width: 44, height: 44, borderRadius: '50%', flexShrink: 0 }} /><div style={{ flex: 1 }}><div className="skeleton skeleton-line w-40" style={{ marginBottom: 8 }} /><div className="skeleton skeleton-line w-70" /></div></div>)}</div></div>;
@@ -38,6 +39,8 @@ function ResumenAdmin() {
   const porCapacidad = capacidad.data?.length ?? 0;
   const totalProductores = lista.data?.length ?? 0;
   const porRevisar = transferencias.data?.length ?? 0;
+  const porDevolver = devoluciones.data?.pendientes ?? [];
+  const atrasadas = porDevolver.filter((d) => d.atrasada).length;
   const porEntregar = retiros.data?.length ?? 0;
   // Los que vienen hoy: si no se entregan hoy, vencen esta noche.
   const vienenHoy = retiros.data?.filter((r) => r.fecha_recojo && diasHasta(r.fecha_recojo) <= 0).length ?? 0;
@@ -57,6 +60,13 @@ function ResumenAdmin() {
       {porRevisar > 0 && (
         <Destacado id="btn-resumen-transferencias" urgente icono="building-bank" alAbrir={() => navegar('/admin/transferencias')}>
           {porRevisar} {porRevisar === 1 ? 'transferencia espera' : 'transferencias esperan'} tu revisión: hasta entonces el pedido no sale a reparto
+        </Destacado>
+      )}
+      {porDevolver.length > 0 && (
+        <Destacado id="btn-resumen-devoluciones" urgente={atrasadas > 0} icono="receipt-refund" alAbrir={() => navegar('/admin/transferencias#devoluciones')}>
+          {porDevolver.length === 1 ? '1 devolución por transferencia por hacer' : `${porDevolver.length} devoluciones por transferencia por hacer`}
+          {atrasadas > 0 && ` (${atrasadas === porDevolver.length ? '' : `${atrasadas} `}con más de ${devoluciones.data?.dias_para_devolver} días)`}
+          {porDevolver.length === 1 ? ': el comprador espera su dinero' : ': los compradores esperan su dinero'}
         </Destacado>
       )}
       {enTransito > 0 && (

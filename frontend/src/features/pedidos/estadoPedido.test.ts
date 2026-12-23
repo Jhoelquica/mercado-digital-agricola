@@ -46,5 +46,9 @@ test('cancelado y pagado por transferencia: se dice cómo vuelve el dinero, no q
     const aMano = devuelto('transferencia', { monto_reembolsado: 0, reembolso_manual });
     expect(estadoGeneralPedido(aMano).etiqueta).toBe('Cancelado · devolución');
     expect([pasoDelPago(aMano).detalle, textoEstadoPago(aMano.pago)]).toEqual(['Devolución', 'Devolución por transferencia']);
+    // Cuando el admin ya la hizo y lo anotó, sí se dice "devuelto".
+    const hecha = { ...aMano, pago: { ...aMano.pago, devolucion_fecha: '2026-12-23', devolucion_operacion: 'DEV-9001' } as Pago };
+    expect(estadoGeneralPedido(hecha).etiqueta).toBe('Cancelado · dinero devuelto');
+    expect([pasoDelPago(hecha).detalle, textoEstadoPago(hecha.pago)]).toEqual(['Devuelto', 'Devuelto · transferencia']);
   }
 });

@@ -37,10 +37,10 @@ function CancelarConDevolucion({ d, monto, comoSeDevuelve }: { d: PedidoSinEntre
         toast('Pedido cancelado. La devolución quedó en proceso: se reintenta sola y, si no sale, aparece en "Cobros por revisar en Culqi".');
       } else {
         toast(aMano > 0
-          ? `Pedido cancelado. Falta que devuelvas ${formatearMoneda(aMano)} por transferencia al comprador: te queda el aviso en Notificaciones.`
+          ? `Pedido cancelado. Falta que devuelvas ${formatearMoneda(aMano)} por transferencia al comprador: queda en «Devoluciones por hacer», en Transferencias.`
           : `Pedido cancelado: se devolvieron ${formatearMoneda(dev.monto_reembolsado)} y el comprador ya tiene el aviso.`);
       }
-      await refrescar('sin-entregar', 'capacidad');
+      await refrescar('sin-entregar', 'capacidad', 'devoluciones');
     } catch (err) {
       setEnviando(false);
       setError((err as Error).message || 'No se pudo cancelar el pedido.');
@@ -86,9 +86,9 @@ function TarjetaSinEntregar({ d, indice }: { d: PedidoSinEntregar; indice: numbe
     acciones = <p className="viaje-nota"><i className="ti ti-truck" aria-hidden="true" /> Ya salió ({ETIQUETAS_ESTADO_ENVIO[envio.estado || ''] || envio.estado}): no se puede cancelar.</p>;
   } else {
     const comoSeDevuelve = metodos.every((m) => m === 'transferencia')
-      ? 'Pagó por transferencia: Culqi no puede devolverlo, lo devuelves tú a la misma cuenta del comprador (te queda el aviso en Notificaciones).'
+      ? 'Pagó por transferencia: Culqi no puede devolverlo, lo devuelves tú a la misma cuenta del comprador (queda en «Devoluciones por hacer», en Transferencias).'
       : porTransferencia
-        ? 'Lo pagado por transferencia lo devuelves tú a la misma cuenta del comprador (te queda el aviso en Notificaciones); lo pagado con tarjeta o Yape lo devuelve Culqi.'
+        ? 'Lo pagado por transferencia lo devuelves tú a la misma cuenta del comprador (queda en «Devoluciones por hacer», en Transferencias); lo pagado con tarjeta o Yape lo devuelve Culqi.'
         : 'Culqi lo devuelve a la tarjeta o Yape con que pagó (puede tardar unos días en verse).';
     acciones = <CancelarConDevolucion d={d} monto={formatearMoneda(pagado)} comoSeDevuelve={comoSeDevuelve} />;
   }

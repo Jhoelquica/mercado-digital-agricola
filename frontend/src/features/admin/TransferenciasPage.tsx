@@ -1,6 +1,6 @@
 // /admin/transferencias: las constancias que subieron los compradores. Al aprobar, el pedido se confirma y sale a reparto; al
 // rechazar, se devuelve el stock y el comprador ve el motivo. Arriba, solo si hay, los cobros y devoluciones de Culqi que no
-// se resolvieron solos (con la referencia para buscarlos en el panel de Culqi).
+// se resolvieron solos (con la referencia para buscarlos en el panel de Culqi). Abajo, lo que hay que devolver a mano.
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../../api/errors';
 import { pagos, type PagoPorRevisar, type ResultadoDelCaso, type TransferenciaEnRevision } from '../../api/pagos';
@@ -8,6 +8,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { manejarError, toast } from '../../components/Toast';
 import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
 import { copiarAlPortapapeles, EncabezadoSeccion, MensajeError, PasosDeRevision, usePagosPorRevisar, useRefrescarAdmin, useTransferencias, Vacio, VisorDocumento } from './comun';
+import { DevolucionesPorHacer } from './DevolucionesPorHacer';
 
 function TarjetaTransferencia({ t, indice }: { t: TransferenciaEnRevision; indice: number }) {
   const refrescar = useRefrescarAdmin();
@@ -253,6 +254,7 @@ export default function TransferenciasPage() {
       <p className="muted admin-nota">Antes de aprobar, revisa en el banco que el dinero llegó, con el número de operación y el monto. Al aprobar, el pedido se confirma y sale a reparto; al rechazar, se devuelve el stock y el comprador ve el motivo.</p>
       <div id="transferencias-lista" className="grid-admin">{consulta.isLoading ? <SkeletonFilas cantidad={1} /> : lista.map((t, i) => <TarjetaTransferencia key={t.pedido_id} t={t} indice={i} />)}</div>
       {consulta.data && !lista.length && <Vacio icono="building-bank" titulo="No hay transferencias por revisar" detalle="Cuando un comprador suba la constancia de su transferencia, aparece acá." />}
+      <DevolucionesPorHacer />
     </div>
   );
 }

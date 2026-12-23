@@ -10,7 +10,7 @@ import { productos } from '../../api/productos';
 import { transporte, type EnvioDetalle, type RutaEnvio } from '../../api/transporte';
 import { useAuth } from '../../auth/AuthContext';
 import { manejarError, toast } from '../../components/Toast';
-import { formatearFechaServidor, formatearMoneda, hashCorto, parsearFechaServidor } from '../../lib/formato';
+import { formatearDia, formatearFechaServidor, formatearMoneda, hashCorto, parsearFechaServidor } from '../../lib/formato';
 import { horaDeLima } from '../../lib/pedidoPendiente';
 import { unidadCorta, unidadPlural } from '../../lib/productos';
 import { MediaProducto } from '../catalogo/TarjetasProducto';
@@ -348,7 +348,9 @@ function AlertaPago({ d, total, costoEnvio, alCambiar }: { d: DatosPedido; total
       <div className="mp-alerta mp-alerta-info" role="status">
         <i className="ti ti-receipt-refund" />
         <div><strong>Cancelamos este pedido{motivo && `: ${motivo}`}</strong>{' '}
-          <span>{devuelto > 0 && `Te devolvimos ${formatearMoneda(devuelto)} al medio con que pagaste; puede tardar unos días en verse en tu cuenta. `}{aMano > 0 && `Los ${formatearMoneda(aMano)} que pagaste por transferencia te los devolvemos también por transferencia, a la misma cuenta. Lo hacemos a mano y puede tardar unos días.`}</span></div>
+          <span>{devuelto > 0 && `Te devolvimos ${formatearMoneda(devuelto)} al medio con que pagaste; puede tardar unos días en verse en tu cuenta. `}{aMano > 0 && (pago.devolucion_fecha
+            ? `Ya te devolvimos ${formatearMoneda(aMano)} por transferencia, a la misma cuenta con que pagaste (operación ${pago.devolucion_operacion}, del ${formatearDia(pago.devolucion_fecha)}).`
+            : `Los ${formatearMoneda(aMano)} que pagaste por transferencia te los devolvemos también por transferencia, a la misma cuenta. Lo hacemos a mano y puede tardar unos días.`)}</span></div>
       </div>
     );
   }

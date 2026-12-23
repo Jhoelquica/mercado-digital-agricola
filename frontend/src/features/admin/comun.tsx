@@ -4,7 +4,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ganancias } from '../../api/ganancias';
-import { pagos, type Pago, type PagoPorRevisar } from '../../api/pagos';
+import { pagos, type DevolucionAMano, type Pago, type PagoPorRevisar } from '../../api/pagos';
 import { pedidos, type Pedido } from '../../api/pedidos';
 import { productores } from '../../api/productores';
 import { productos } from '../../api/productos';
@@ -24,6 +24,16 @@ export const usePagosPorRevisar = () => useQuery<PagoPorRevisar[]>({
   queryKey: ['admin', 'por-revisar'],
   queryFn: conAviso(pagos.admin.porRevisar, 'cargar los cobros por revisar'),
   refetchInterval: (consulta) => (consulta.state.data?.some((p) => !p.puede_resolver) ? 15000 : false),
+});
+// Lo pagado por transferencia que hay que devolver a mano, con el pedido de cada una: el nombre y el teléfono del comprador.
+export type DevolucionPendiente = DevolucionAMano & { pedido: Pedido | null };
+export const useDevoluciones = () => useQuery({
+  queryKey: ['admin', 'devoluciones'],
+  queryFn: conAviso(async () => {
+    const lista = await pagos.admin.devoluciones();
+    const pendientes: DevolucionPendiente[] = await Promise.all(lista.pendientes.map(async (d) => ({ ...d, pedido: await pedidos.obtener(d.pedido_id).catch(() => null) })));
+    return { ...lista, pendientes };
+  }, 'cargar las devoluciones por hacer'),
 });
 export const useReclamosRuc = () => useQuery({ queryKey: ['admin', 'reclamos-ruc'], queryFn: conAviso(() => usuarios.admin.reclamosRuc(), 'cargar los reclamos de RUC') });
 export const useTransportistas = (estado: string) => useQuery({

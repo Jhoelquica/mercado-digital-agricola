@@ -1,5 +1,6 @@
 // Regenera src/api/esquemas/*.ts (los cuerpos que acepta cada servicio) desde el OpenAPI del clúster:
-//   node scripts/generar-esquemas.mjs
+//   node scripts/generar-esquemas.mjs            (los 8)
+//   node scripts/generar-esquemas.mjs pagos      (solo ese)
 // El gateway bloquea /openapi.json, así que se lee DENTRO de cada pod con kubectl exec: no hace falta abrir puertos
 // (scripts/abrir-puertos.ps1) ni pasar por el gateway. Solo se conservan los esquemas: las rutas no
 // hacen falta porque el cliente las escribe a mano, como api.js, y muchas son internas entre servicios.
@@ -14,7 +15,12 @@ const PUERTOS = {
 };
 const temporal = mkdtempSync(join(tmpdir(), 'esquemas-'));
 
+const elegidos = process.argv.slice(2);
+const desconocido = elegidos.find((s) => !(s in PUERTOS));
+if (desconocido) throw new Error(`"${desconocido}" no es un servicio: ${Object.keys(PUERTOS).join(', ')}`);
+
 for (const [servicio, puerto] of Object.entries(PUERTOS)) {
+  if (elegidos.length && !elegidos.includes(servicio)) continue;
   const leer = `import urllib.request,sys;sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:${puerto}/openapi.json').read().decode())`;
   const spec = JSON.parse(execFileSync('kubectl', ['exec', `deploy/${servicio}`, '-c', servicio, '--', 'python', '-c', leer], { encoding: 'utf8', maxBuffer: 1 << 26 }));
   const entrada = join(temporal, `${servicio}.json`);

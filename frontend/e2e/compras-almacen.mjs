@@ -4,7 +4,8 @@
 //      código y una foto, y recién ahí se crea la suya.
 //   2. Tarjeta → el admin lo cancela en "Pedidos sin entregar": Culqi devuelve el dinero y nadie tiene que hacer nada más.
 //   3. Transferencia → el admin la aprueba y después cancela el pedido: ese dinero lo devuelve una persona, así que les
-//      llega un aviso a los admins, y al comprador se le dice cómo vuelve.
+//      llega un aviso a los admins, y al comprador se le dice cómo vuelve. El admin lo anota como devuelto en
+//      "Devoluciones por hacer", con su operación, y el comprador se entera.
 // Cada pedido se cierra antes de hacer el siguiente, para que el envío siempre le toque a qa-repartidor. Al terminar (o si
 // falla) borra lo que creó y deja el stock, los descuentos y al repartidor como estaban.
 //   npm run e2e:compras        (PRODUCTO=<id> compra otro; CAPTURAS=<carpeta> guarda capturas a 1280 y a 390)
@@ -214,8 +215,8 @@ async function todo() {
   await porAprobar.locator('.btn-confirmar-aprobacion').click();
   await toast(pa, 'Transferencia aprobada');
   await revisarPagado('transferencia', transferencia, antes);
-  const explicacion = await cancelarComoAdmin(pa, transferencia.pedidoId, 'Prueba QA: pago por transferencia', `Falta que devuelvas ${soles(transferencia.total)} por transferencia al comprador: te queda el aviso en Notificaciones`);
-  ok('transferencia: antes de cancelar se le dice que lo devuelve él', explicacion.includes('lo devuelves tú a la misma cuenta del comprador (te queda el aviso en notificaciones)'), explicacion);
+  const explicacion = await cancelarComoAdmin(pa, transferencia.pedidoId, 'Prueba QA: pago por transferencia', `Falta que devuelvas ${soles(transferencia.total)} por transferencia al comprador: queda en «Devoluciones por hacer», en Transferencias`);
+  ok('transferencia: antes de cancelar se le dice que lo devuelve él', explicacion.includes('lo devuelves tú a la misma cuenta del comprador (queda en «devoluciones por hacer», en transferencias)'), explicacion);
   const devueltoAMano = await pagoDe(transferencia.pedidoId);
   ok('transferencia: todo queda por devolver a mano', devueltoAMano.estado === 'reembolsado' && !Number(devueltoAMano.monto_reembolsado) && Number(devueltoAMano.reembolso_manual) === transferencia.total, devueltoAMano);
   await revisarCancelado('transferencia', transferencia.pedidoId, antes);
@@ -228,7 +229,8 @@ async function todo() {
   await aviso.first().waitFor({ timeout: 20000 });
   ok('admin: un solo aviso "Devolución por hacer", con el monto, la operación y el motivo', (await aviso.count()) === 1 && (await contiene(aviso.locator('.notif-titulo'), 'Devolución por hacer'))
     && (await contiene(aviso, `Falta devolver ${soles(transferencia.total)} por transferencia`)) && (await contiene(aviso, transferencia.operacion)) && (await contiene(aviso, 'Prueba QA: pago por transferencia')), await texto(aviso.first()));
-  ok('admin: no lo manda a "Mis pedidos", que es del comprador', (await aviso.locator('button').count()) === 0 && (await contiene(aviso.locator('.notif-chip'), `Pedido #${corto}`)));
+  const irADevolver = aviso.first().locator('.notif-accion');
+  ok('admin: el aviso lleva a "Devoluciones por hacer" y no a "Mis pedidos", que es del comprador', (await irADevolver.count()) === 1 && (await contiene(irADevolver, 'Ver devoluciones por hacer')) && (await contiene(aviso.locator('.notif-chip'), `Pedido #${corto}`)));
   await captura(pa, 'aviso_admin', aviso.first());
 
   // Lo que ve el comprador
@@ -257,6 +259,32 @@ async function todo() {
     return etiqueta.left < t.getBoundingClientRect().left || etiqueta.right > t.getBoundingClientRect().right;
   }).length);
   ok('Mis pedidos en un celular de 360: ninguna etiqueta de estado se sale de su tarjeta', cortadas === 0, cortadas);
+  await pc.setViewportSize({ width: 1280, height: 900 });
+
+  // El admin hace la transferencia desde su banco y la anota, llegando desde el aviso
+  await irADevolver.click();
+  const porDevolver = pa.locator(`.devolucion-card[data-pedido-id="${transferencia.pedidoId}"]`);
+  await porDevolver.waitFor({ timeout: 30000 });
+  ok('devolución: el admin ve cuánto, con qué operación pagó y a quién llamar', (await contiene(porDevolver, soles(transferencia.total))) && (await contiene(porDevolver, transferencia.operacion))
+    && (await contiene(porDevolver, 'Por devolver')) && (await porDevolver.locator('a[href="tel:912345678"]').count()) === 1, await texto(porDevolver));
+  await captura(pa, 'devolucion_admin', porDevolver);
+  await porDevolver.locator('.btn-devolucion-hecha').click();
+  await porDevolver.locator('.btn-devolucion-anotar').click();
+  ok('devolución: sin el número de operación no se anota', (await contiene(porDevolver.locator('.form-entrega-mensaje.error'), 'Escribe el número de operación')) && !(await pagoDe(transferencia.pedidoId)).devolucion_fecha);
+  const operacionDev = `DEV-${transferencia.operacion}`;
+  await porDevolver.locator('input[name=numero_operacion]').fill(operacionDev);
+  await porDevolver.locator('.btn-devolucion-anotar').click();
+  await toast(pa, `Devolución de ${soles(transferencia.total)} anotada`);
+  await porDevolver.waitFor({ state: 'detached', timeout: 15000 });
+  ok('devolución: pasa a "Devoluciones ya hechas", con su operación', await contiene(pa.locator(`#devoluciones-hechas tr[data-pedido-id="${transferencia.pedidoId}"]`), operacionDev));
+  await hastaQue(() => avisosDe(transferencia.pedidoId), (x) => x?.some((n) => n.tipo === 'devolucion_hecha'));
+  const deLaHecha = (await avisosDe(transferencia.pedidoId)).filter((n) => n.tipo === 'devolucion_hecha');
+  ok('comprador: un solo aviso de que ya se la devolvieron, con la operación', deLaHecha.length === 1 && deLaHecha[0].mensaje.includes(`Ya te devolvimos ${soles(transferencia.total)} por transferencia`) && deLaHecha[0].mensaje.includes(operacionDev), deLaHecha);
+  await pc.goto(`${BASE}/comprador/pedidos`, { waitUntil: 'domcontentloaded' });
+  await enMisPedidos(transferencia.pedidoId).waitFor({ timeout: 30000 });
+  await pc.waitForTimeout(1200);
+  ok('Mis pedidos: ahora sí "Cancelado · dinero devuelto", con la operación', (await contiene(enMisPedidos(transferencia.pedidoId).locator('.pill-estado').first(), 'Cancelado · dinero devuelto'))
+    && (await contiene(enMisPedidos(transferencia.pedidoId).locator('.mp-alerta'), operacionDev)), await texto(enMisPedidos(transferencia.pedidoId)));
 
   // Esperado: recién creado el pedido, su pago y su envío todavía no existen (los crean Pagos y Transporte al enterarse).
   const inesperados = errores.flat().filter((e) => !/404 .*\/api\/(transporte\/envios|pagos\/pagos)\/[0-9a-f-]+\)$/.test(e));

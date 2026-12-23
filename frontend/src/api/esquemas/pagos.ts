@@ -37,6 +37,24 @@ export interface components {
             /** Motivo */
             motivo: string;
         };
+        /** DevolucionHecha */
+        DevolucionHecha: {
+            /** Numero Operacion */
+            numero_operacion: string;
+            /**
+             * Fecha
+             * Format: date
+             */
+            fecha: string;
+        };
+        /** DevolucionPorPlazo */
+        DevolucionPorPlazo: {
+            /**
+             * Plazo
+             * @enum {string}
+             */
+            plazo: "confirmacion" | "entrega";
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */

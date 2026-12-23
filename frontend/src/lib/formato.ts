@@ -25,6 +25,11 @@ export function formatearFechaCortaServidor(fechaStr: string | null | undefined)
   return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('es-PE', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+// Un día de calendario sin hora ("2026-12-23") como 23/12/2026. Con Date se leería en UTC y en Perú saldría el día anterior.
+export function formatearDia(dia: string | null | undefined): string {
+  return dia ? dia.split('-').reverse().join('/') : '—';
+}
+
 export function formatearMoneda(valor: number | string | null | undefined): string {
   const n = Number(valor) || 0;
   const monto = Math.abs(n).toFixed(2);

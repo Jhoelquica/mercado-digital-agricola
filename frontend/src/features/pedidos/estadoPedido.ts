@@ -39,16 +39,16 @@ export function pagoRechazadoPedido(d: DatosDeEstado): boolean {
 const ETIQUETAS_ESTADO_PAGO: Record<string, string> = { pendiente: 'Pendiente', en_revision: 'En revisión', aprobado: 'Aprobado', rechazado: 'Rechazado', adelanto_pagado: 'Adelanto pagado (70%)', reembolsado: 'Devuelto', cancelado: 'Cancelado por ti' };
 const ETIQUETAS_METODO_PAGO: Record<string, string> = { tarjeta: 'tarjeta', yape: 'Yape', transferencia: 'transferencia' };
 
-// Lo pagado por transferencia no lo devuelve Culqi: lo devuelve una persona, también por transferencia, y nadie anota cuándo.
-// Ahí no se puede decir "devuelto", como con tarjeta o Yape.
-export function devolucionPorTransferencia(pago: Pago | null | undefined): boolean {
-  return pago?.estado === 'reembolsado' && Number(pago.reembolso_manual) > 0;
+// Lo pagado por transferencia no lo devuelve Culqi: lo devuelve una persona, también por transferencia, y anota el día. Antes
+// de eso no se puede decir "devuelto", como con tarjeta o Yape.
+export function faltaDevolverPorTransferencia(pago: Pago | null | undefined): boolean {
+  return pago?.estado === 'reembolsado' && Number(pago.reembolso_manual) > 0 && !pago.devolucion_fecha;
 }
 
 export function textoEstadoPago(pago: Pago | null): string {
   if (!pago) return '—';
   if (pago.estado === 'rechazado' && pago.vencido_en) return 'Plazo para pagar vencido';
-  if (devolucionPorTransferencia(pago)) return 'Devolución por transferencia';
+  if (faltaDevolverPorTransferencia(pago)) return 'Devolución por transferencia';
   const estado = ETIQUETAS_ESTADO_PAGO[pago.estado || ''] || pago.estado || '';
   // El método solo se sabe cuando hubo un intento (un pago pendiente, o cancelado sin pagar, no tiene uno elegido).
   return pago.estado === 'pendiente' || pago.estado === 'cancelado' || !pago.metodo ? estado : `${estado} · ${ETIQUETAS_METODO_PAGO[pago.metodo] || pago.metodo}`;
@@ -77,7 +77,7 @@ export function estadoGeneralPedido(d: DatosDeEstado): EstadoGeneral {
       : { clave: 'pago_rechazado', etiqueta: 'Pago rechazado', icono: 'alert-triangle', pill: 'rechazado' };
   }
   if (d.pago?.estado === 'reembolsado') {
-    return { clave: 'pago_rechazado', etiqueta: `Cancelado · ${devolucionPorTransferencia(d.pago) ? 'devolución' : 'dinero devuelto'}`, icono: 'receipt-refund', pill: 'cancelado' };
+    return { clave: 'pago_rechazado', etiqueta: `Cancelado · ${faltaDevolverPorTransferencia(d.pago) ? 'devolución' : 'dinero devuelto'}`, icono: 'receipt-refund', pill: 'cancelado' };
   }
   // Lo canceló el comprador antes de pagar (Pedidos puede ir un instante detrás de Pagos).
   if (pedido.estado === 'cancelado' || d.pago?.estado === 'cancelado') return { clave: 'pago_rechazado', etiqueta: 'Cancelado', icono: 'circle-x', pill: 'cancelado' };
@@ -119,7 +119,7 @@ export function pasosPedido(d: DatosDeEstado): PasoPedido[] {
       hecho: pagoOk,
       error: pagoMal,
       detalle: pagoOk ? 'Confirmado' : enRevision ? 'En revisión'
-        : pagoMal ? (d.pago?.estado === 'reembolsado' ? (devolucionPorTransferencia(d.pago) ? 'Devolución' : 'Devuelto') : pedido.estado === 'cancelado' || d.pago?.estado === 'cancelado' ? 'Cancelado' : 'Rechazado') : 'Pendiente',
+        : pagoMal ? (d.pago?.estado === 'reembolsado' ? (faltaDevolverPorTransferencia(d.pago) ? 'Devolución' : 'Devuelto') : pedido.estado === 'cancelado' || d.pago?.estado === 'cancelado' ? 'Cancelado' : 'Rechazado') : 'Pendiente',
     },
     {
       icono: 'truck',
