@@ -24,7 +24,7 @@ const catalogo = await (await fetch(`${API}/productos/productos`)).json();
 const sirve = (p) => p.estado === 'disponible' && p.unidad_medida === 'kg' && Number(p.stock) >= 5 * KILOS && Number(p.precio) * KILOS >= 30;
 const producto = catalogo.find((p) => p.id === process.env.PRODUCTO) || catalogo.find((p) => p.nombre === 'Habas' && sirve(p)) || catalogo.find(sirve);
 const VENTA = Number(producto.precio) * KILOS;
-const { estado_disponibilidad: libre, id: repartidorId } = await repartidor.api('/transporte/repartidores/me');
+const { estado_disponibilidad: libre } = await repartidor.api('/transporte/repartidores/me');
 console.log(`   ${producto.nombre} a S/ ${producto.precio} × ${KILOS} kg · qa-repartidor: ${libre}`);
 if (libre !== 'disponible') throw new Error('qa-repartidor está ocupado: libéralo antes, o el envío le tocará a otra persona');
 
@@ -45,6 +45,9 @@ const ganancias = (pedidoId, quien) => sqlEnLaBase('pagos', `select monto_bruto,
 const eventosDePagos = (pedidoId, tipo) => sqlEnLaBase('pagos', `select cuerpo from eventos_salientes where tipo='${tipo}' and cuerpo like '%${pedidoId}%';`).map((c) => JSON.parse(c));
 const pagoDe = (pedidoId) => comprador.api(`/pagos/pagos/${pedidoId}`);
 const avisosDe = (pedidoId) => comprador.api(`/notificaciones/notificaciones/${pedidoId}`);
+// Un envío que nadie cierra pasa de un repartidor a otro y los deja ocupados: al limpiar vuelven todos a como estaban.
+const repartidores = () => sqlEnLaBase('transporte', 'select id, estado_disponibilidad from repartidores order by id;');
+const repartidoresIniciales = repartidores();
 const stockInicial = enElStock();
 const descuentosIniciales = descuentosDelAgricultor();
 const pedidos = [];
@@ -269,7 +272,10 @@ function limpiar() {
   const constancias = sqlEnLaBase('pagos', `select constancia_objeto from pagos where pedido_id in (${ids}) and constancia_objeto is not null;`).map((o) => `pagos-constancias/${o}`);
   const fotos = sqlEnLaBase('transporte', `select foto_entrega_url from envios where pedido_id in (${ids}) and foto_entrega_url is not null;`).map((u) => u.replace(/^https?:\/\/[^/]+\//, ''));
   sqlEnLaBase('transporte', `begin; delete from envio_rechazos where envio_id in (select id from envios where pedido_id in (${ids})); delete from envios where pedido_id in (${ids}); delete from eventos_salientes where ${enTexto};
-    update repartidores r set estado_disponibilidad = 'disponible' where r.id = '${repartidorId}' and not exists (select 1 from envios e where e.repartidor_id = r.id and e.estado in ('propuesto','asignado','en_camino','en_destino')) and not exists (select 1 from recojos c where c.repartidor_id = r.id and c.estado in ('propuesto','asignado','recogido')); commit;`);
+    update repartidores r set estado_disponibilidad = 'disponible' where r.estado_disponibilidad = 'ocupado'
+      and r.id in (${repartidoresIniciales.filter((r) => r.endsWith('|disponible')).map((r) => `'${r.split('|')[0]}'`).join(',')})
+      and not exists (select 1 from envios e where e.repartidor_id = r.id and e.estado not in ('entregado', 'cancelado'))
+      and not exists (select 1 from recojos c where c.repartidor_id = r.id and c.estado not in ('completado', 'cancelado')); commit;`);
   sqlEnLaBase('pagos', `begin; delete from liquidaciones where pedido_id in (${ids}); delete from intentos_pago where pedido_id in (${ids}); delete from extensiones_plazo where pago_id in (select id from pagos where pedido_id in (${ids}));
     delete from entregas_pedido where pedido_id in (${ids}); delete from devoluciones_stock where pedido_id in (${ids}); delete from eventos_salientes where ${enTexto}; delete from pagos where pedido_id in (${ids});
     ${descuentosIniciales.map(([id, aplicado]) => `update descuentos_productor set aplicado = ${aplicado} where id = '${id}';`).join(' ')} commit;`);
@@ -288,6 +294,7 @@ function limpiar() {
   const quedan = [['pagos', 'pagos', 'pedido_id'], ['pagos', 'liquidaciones', 'pedido_id'], ['pedidos', 'pedidos', 'id'], ['transporte', 'envios', 'pedido_id'], ['notificaciones', 'notificaciones', 'pedido_id'], ['certificacion', 'certificados_pedido', 'pedido_id']]
     .map(([base, tabla, columna]) => Number(sqlEnLaBase(base, `select count(*) from ${tabla} where ${columna} in (${ids});`)[0])).reduce((s, n) => s + n, 0);
   ok('limpieza: no queda nada de los pedidos de prueba', quedan === 0, quedan);
+  ok('limpieza: los repartidores quedan como estaban', JSON.stringify(repartidores()) === JSON.stringify(repartidoresIniciales), repartidores());
   ok('limpieza: el stock y los descuentos quedan como estaban', enElStock() === stockInicial && JSON.stringify(descuentosDelAgricultor()) === JSON.stringify(descuentosIniciales), { stock: [stockInicial, enElStock()], descuentos: descuentosDelAgricultor() });
 }
 
