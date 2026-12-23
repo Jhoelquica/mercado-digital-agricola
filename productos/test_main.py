@@ -2069,13 +2069,25 @@ def test_el_catalogo_tambien_dice_de_que_siembra_salio_cada_producto():
 # ============ Precio de referencia: solo a la venta, últimos 90 días y con muestra mínima (2026-11-15) ============
 
 def _referencia(nombre):
-    resp = client.get(f"/productos/precio-referencia/{nombre}")
+    resp = client.get("/productos/precio-referencia", params={"nombre": nombre})
     assert resp.status_code == 200, resp.text
     return resp.json()
 
 
 def _nombre_unico(base="Olluco QA"):
     return f"{base} {uuid.uuid4().hex[:8]}"
+
+
+def test_precio_referencia_de_un_nombre_con_barra():
+    # El nombre lo escribe el agricultor: con la barra en la ruta no llegaba (el gateway rechaza %2F).
+    nombre = _nombre_unico("Papa amarilla/huayro QA")
+    for precio, productor in ((2.0, uuid.uuid4()), (3.0, uuid.uuid4()), (4.0, uuid.uuid4())):
+        _crear_producto_directo(nombre=nombre, productor_id=productor, precio=precio)
+
+    datos = _referencia(nombre)
+
+    assert datos["nombre_producto"] == nombre
+    assert datos["precio_promedio"] == 3.0
 
 
 def test_precio_referencia_dos_productores_con_tres_productos_dan_precio():

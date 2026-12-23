@@ -535,7 +535,9 @@ spec:
 #   - Los DELETE de limpieza de pruebas (QA_LIMPIEZA_SECRETO). Los DELETE con sesión que sí usa el frontend
 #     (/productos/imagenes/{id}, /productos/unidades/{id}) tienen otra forma de ruta y pasan.
 #   - Cualquier ruta de /api con la barra codificada (%2F): el gateway no la toma por una barra, pero el servicio sí, y
-#     con ella /api/usuarios%2Fdocs o /api/pagos/pagos/interno%2F... se saltaban las reglas de abajo. Nadie la usa.
+#     con ella /api/usuarios%2Fdocs o /api/pagos/pagos/interno%2F... se saltaban las reglas de abajo. Nadie la usa. Es la
+#     segunda capa: la primera es el filtro del propio gateway (allowEncodedSlash=false en k8s/traefik.yaml), que
+#     contesta 400 antes.
 # Que cubra todas las rutas internas lo comprueban scripts/sincronizar_comun.py --verificar (con el código) y
 # scripts/verificar_despliegue.py (pidiéndolas desde fuera): ver scripts/rutas_internas.py.
 # Prioridad 200: le gana a todas las demás rutas.

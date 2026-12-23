@@ -16,6 +16,9 @@ Qué comprueba:
     (las que piden un secreto de servicio, sacadas del código) llega a su servicio desde fuera, tampoco escrita con la
     barra codificada (%2F), que el gateway no toma por una barra y el servicio sí. Con --contexto, toda
     ruta de /api de los IngressRoute pasa por el ForwardAuth, auth-jwt o auth-sesion (FALLA si alguna no).
+  - Caracteres codificados (gateway): una ruta con %2F, %5C o %00 da 400, dentro y fuera de /api, y en la consulta
+    (?x=a%2Fb) siguen valiendo. Con --contexto, cada entrypoint público (web y, en Google Cloud, websecure) tiene sus
+    tres opciones encodedCharacters en false (FALLA si no).
   - Tokens RS256 (con --contexto): la clave privada (Secret jwt-firma) solo la monta Usuarios y su archivo solo está en
     sus pods, ningún Deployment ni el Secret credenciales-app usan ya JWT_SECRET, la ConfigMap jwt-claves-publicas
     tiene al menos una clave, y el gateway rechaza un token HS256 forjado con esa clave pública, en PEM y en DER.
@@ -320,15 +323,50 @@ def comprobar_tokens_forjados(base, contexto_k, timeout, tls):
               "4 de 4 rechazados", "; ".join(aceptados))
 
 
+# Los caracteres codificados que el gateway rechaza en la ruta, con su opción (k8s/traefik.yaml).
+CARACTERES_CODIFICADOS = {"allowEncodedSlash": "%2F", "allowEncodedBackSlash": "%5C", "allowEncodedNullCharacter": "%00"}
+ENTRYPOINT_INTERNO = "traefik"  # el del panel de Traefik (8080): no se publica en el Service
+
+
+def comprobar_caracteres_codificados(base, timeout, tls):
+    """FALLA si una ruta con la barra, la contrabarra o el nulo codificados pasa del gateway, en /api o fuera (contesta 400
+    sin cuerpo), o si dejan de valer en la consulta, donde los llevan las direcciones firmadas de MinIO."""
+    pasan = []
+    for codigo in CARACTERES_CODIFICADOS.values():
+        for ruta in (f"/catalogo{codigo}x", f"/api/productos/productos{codigo}x", f"/media/productos-imagenes/a{codigo}b"):
+            estado, _, cuerpo = pedir(base + ruta, timeout, tls)
+            if estado != 400 or cuerpo:
+                pasan.append(f"{ruta}: HTTP {estado}")
+    comprobar("Gateway: una ruta con %2F, %5C o %00 se rechaza, también fuera de /api (400)", not pasan, "9 de 9 rechazadas",
+              f"{'; '.join(pasan[:4])} (opciones encodedCharacters de k8s/traefik.yaml)")
+    estado, _, _ = pedir(base + "/healthz?firma=a%2Fb%5Cc", timeout, tls)
+    comprobar("Gateway: en la consulta (?x=a%2Fb) siguen valiendo", estado == 200, "HTTP 200", f"HTTP {estado}")
+
+
+def entrypoints_sin_filtro(deploys) -> list:
+    """En frases, las opciones encodedCharacters que le faltan a un entrypoint público de Traefik. Cada entrypoint tiene
+    las suyas: con las de web no basta en Google Cloud, donde todo entra por websecure."""
+    gateway = next((d for d in deploys if d["metadata"]["name"] == "traefik-gateway"), None)
+    if gateway is None:
+        return ["no encuentro el Deployment traefik-gateway"]
+    opciones = {a.lower() for c in gateway["spec"]["template"]["spec"]["containers"] for a in c.get("args") or []}
+    entrypoints = {a.split(".")[1] for a in opciones if a.startswith("--entrypoints.") and ".address=" in a}
+    faltan = [f"{entrypoint}: {opcion}" for entrypoint in sorted(entrypoints - {ENTRYPOINT_INTERNO})
+              for opcion in CARACTERES_CODIFICADOS
+              if f"--entrypoints.{entrypoint}.http.encodedcharacters.{opcion}=false".lower() not in opciones]
+    return faltan if entrypoints - {ENTRYPOINT_INTERNO} else ["Traefik no tiene ningún entrypoint público"]
+
+
 def comprobar_rutas_internas(base, timeout, tls):
     """FALLA si una ruta interna llega a su servicio desde fuera, escrita como es o con la barra codificada (%2F). Se piden
-    sin secreto: bloqueada, contesta el gateway (403 sin JSON); si no, contesta el servicio («No autorizado», en JSON)."""
+    sin secreto: bloqueada, contesta el gateway sin JSON (403 por la regla «bloqueados», 400 por el carácter codificado);
+    si no, contesta el servicio («No autorizado», en JSON)."""
     internas, sin_ruta = rutas_internas.buscar(SERVICIOS)
     rutas = [(metodo, forma) for metodo, ruta in internas for forma in (ruta, rutas_internas.con_la_barra_codificada(ruta))]
 
     def llega(metodo_y_ruta):
         estado, _, cuerpo = pedir(base + metodo_y_ruta[1], timeout, tls, metodo=metodo_y_ruta[0])
-        return estado != 403 or como_json(cuerpo) is not None
+        return estado not in (400, 403) or como_json(cuerpo) is not None
     with ThreadPoolExecutor(max_workers=8) as hilos:
         abiertas = [f"{metodo} {ruta}" for (metodo, ruta), abierta in zip(rutas, hilos.map(llega, rutas)) if abierta]
     abiertas += [f"{donde} pide el secreto y no se ve en qué ruta está" for donde in sin_ruta]
@@ -630,7 +668,9 @@ def main():
         for ruta in ("/api/usuarios/docs", "/api/usuarios%2Fdocs", "/api/productos/openapi.json", "/api/productos/metrics",
                      "/api/productos%2Fmetrics"):
             estado, _, _ = pedir(base + ruta, args.timeout, tls)
-            comprobar(f"Gateway bloquea {ruta}", estado == 403, "HTTP 403", f"HTTP {estado} (se esperaba 403)")
+            esperado = 400 if "%" in ruta else 403
+            comprobar(f"Gateway bloquea {ruta}", estado == esperado, f"HTTP {esperado}", f"HTTP {estado} (se esperaba {esperado})")
+        comprobar_caracteres_codificados(base, args.timeout, tls)
         comprobar_rutas_internas(base, args.timeout, tls)
 
     email, clave = os.getenv("VERIFICAR_EMAIL"), os.getenv("VERIFICAR_PASSWORD")
@@ -717,6 +757,9 @@ def main():
             malos = [f"{d['metadata']['name']} {d['status'].get('readyReplicas', 0)}/{d['spec']['replicas']}"
                      for d in deploys if d["status"].get("readyReplicas", 0) != d["spec"]["replicas"]]
             comprobar("Kubernetes: réplicas listas = réplicas deseadas en todos los Deployment", not malos, "", ", ".join(malos))
+            sin_filtro = entrypoints_sin_filtro(deploys)
+            comprobar("Gateway: cada entrypoint público rechaza los caracteres codificados (encodedCharacters)", not sin_filtro,
+                      "barra, contrabarra y nulo", f"faltan en k8s/traefik.yaml: {'; '.join(sin_filtro)}")
             propios = con_interruptor_propio(deploys)
             comprobar("Kubernetes: Productos y Pedidos leen ese interruptor de la ConfigMap venta-directa", not propios, "",
                       f"tienen un valor propio o ninguno: {', '.join(propios)}. Reiniciar no lo arregla: kubectl set env "

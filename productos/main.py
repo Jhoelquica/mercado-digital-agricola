@@ -693,12 +693,15 @@ REFERENCIA_MIN_PRODUCTOS = 3
 REFERENCIA_MIN_PRODUCTORES = 2
 
 
-@app.get("/productos/precio-referencia/{nombre_producto}")
-def precio_referencia(nombre_producto: str, db: Session = Depends(get_db)):
+@app.get("/productos/precio-referencia")
+def precio_referencia(nombre: str = Query(..., min_length=1, max_length=200), db: Session = Depends(get_db)):
     """Precio de mercado de referencia para un nombre de cultivo/producto: promedio (AVG) del
     precio entre todos los productos del catálogo con ese nombre exacto (sin distinguir
     mayúsculas/minúsculas). Público — lo usa el Módulo de Gestión Económica de Productores para
     estimar ingresos, pero no requiere pertenecer a nadie en particular.
+
+    El nombre va en la consulta y no en la ruta (2026-12-23): lo escribe el agricultor, y uno con barra («Papa
+    amarilla/huayro») no puede ir en una ruta (el gateway rechaza la barra codificada).
 
     LIMITACIÓN CONOCIDA: promedia el campo "precio" tal cual está en cada producto, sin agrupar
     por unidad_medida — si el mismo nombre de producto existe en el catálogo con precios en
@@ -717,7 +720,7 @@ def precio_referencia(nombre_producto: str, db: Session = Depends(get_db)):
       precio de mercado.
     Siempre devuelve con cuántos productos y productores contó, para mostrar "basado en N productos de M productores".
     """
-    nombre_normalizado = nombre_producto.strip()
+    nombre_normalizado = nombre.strip()
     filas = db.query(models.Producto.precio, models.Producto.productor_id).filter(
         func.lower(models.Producto.nombre) == nombre_normalizado.lower(),
         models.Producto.estado.in_(["en_transito", "disponible"]),

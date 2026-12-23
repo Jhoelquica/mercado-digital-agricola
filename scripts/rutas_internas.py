@@ -60,7 +60,8 @@ def buscar(servicios, raiz=RAIZ) -> tuple:
 
 
 def con_la_barra_codificada(ruta: str) -> str:
-    """La misma ruta escrita con %2F: el servicio la entiende igual, y el gateway tiene que bloquearla también."""
+    """La misma ruta escrita con %2F: el servicio la entiende igual, y la regla tiene que bloquearla también (es la segunda
+    capa: antes, el gateway ya rechaza cualquier %2F con allowEncodedSlash=false)."""
     return "%2F".join(ruta.rsplit("/", 1))
 
 

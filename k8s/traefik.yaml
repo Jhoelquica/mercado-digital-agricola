@@ -98,6 +98,14 @@ spec:
           args:
             # Entrypoint para tráfico normal: los 8 microservicios se enrutan aquí.
             - --entrypoints.web.address=:8000
+            # Una barra, una contrabarra o un nulo codificados en la ruta (%2F, %5C, %00) se rechazan con 400 en todas las
+            # rutas, antes de cualquier middleware y del servicio: el gateway no los toma por lo que son, pero el
+            # servicio sí, y así se saltaban las reglas de k8s/traefik-routes.yaml. Traefik trae este filtro apagado. En
+            # la consulta (?x=a%2Fb) siguen valiendo: las direcciones firmadas de MinIO los llevan ahí.
+            # deploy/gcp/generar_manifiestos.py las repite para websecure; verificar_despliegue.py comprueba que estén.
+            - --entryPoints.web.http.encodedCharacters.allowEncodedSlash=false
+            - --entryPoints.web.http.encodedCharacters.allowEncodedBackSlash=false
+            - --entryPoints.web.http.encodedCharacters.allowEncodedNullCharacter=false
             # Entrypoint separado para el dashboard/API interno de Traefik.
             # SOLO PARA DESARROLLO LOCAL — ver comentario en el Service más abajo sobre por qué
             # "api.insecure" no debe usarse tal cual en un despliegue de producción real.

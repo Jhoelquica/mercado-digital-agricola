@@ -59,6 +59,16 @@ def recursos(limite_cpu, limite_mem, pedido_cpu, pedido_mem):
     )
 
 
+def filtro_de_caracteres(entrypoint) -> list:
+    """Las opciones encodedCharacters del entrypoint web (k8s/traefik.yaml), para otro: cada entrypoint tiene las suyas, y
+    en Google Cloud todo entra por websecure. Se leen de ahí para que no haya dos listas que mantener iguales."""
+    texto = (K8S / "traefik.yaml").read_text(encoding="utf-8")
+    opciones = re.findall(r"(?m)^\s*- --entryPoints\.web\.(http\.encodedCharacters\.\w+=false)\s*$", texto)
+    if len(opciones) < 3:
+        sys.exit("k8s/traefik.yaml no tiene las opciones encodedCharacters del entrypoint web (%2F, %5C y %00)")
+    return [f"--entryPoints.{entrypoint}.{opcion}" for opcion in opciones]
+
+
 def construir(args):
     archivos = sorted(p.name for p in K8S.glob("*.yaml") if p.name not in EXCLUIDOS)
     rel = "../../../k8s"
@@ -97,6 +107,7 @@ def construir(args):
         "--entrypoints.web.http.redirections.entrypoint.to=:443",
         "--entrypoints.web.http.redirections.entrypoint.scheme=https",
         "--entrypoints.websecure.address=:8443",
+        *filtro_de_caracteres("websecure"),
         f"--certificatesresolvers.le.acme.email={args.email}",
         "--certificatesresolvers.le.acme.storage=/acme/acme.json",
         "--certificatesresolvers.le.acme.httpchallenge.entrypoint=web",
