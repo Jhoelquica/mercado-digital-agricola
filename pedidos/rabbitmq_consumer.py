@@ -6,12 +6,14 @@ from sqlalchemy import or_
 
 from comun import inbox, rabbitmq
 from comun.database import SessionLocal
+import entregas
 import models
 
 logger = logging.getLogger("pedidos.rabbitmq_consumer")
 
 COLA_PAGOS = "pedidos_pagos"
 COLA_ENVIOS = "pedidos_envios"
+PLAZOS_DEL_AGRICULTOR = ("confirmacion", "entrega")
 
 
 def _transicion(evento: str):
@@ -24,6 +26,9 @@ def _transicion(evento: str):
       es final: Pagos ya no lo cobra;
     - sin ninguna de las dos ("cancelado sin motivo": el pago se rechazó o venció) lo reabre un pago confirmado (el
       comprador volvió a pagar) y también la entrega (un envío solo nace con un pago confirmado).
+    pago_reembolsado (Pagos ya devolvió todo el dinero, o lo dejó para devolver a mano) cancela cualquiera que no se haya
+    entregado. Cuando lo cancela un admin el pedido ya está cancelado, o lo estará al terminar su saga; cuando se le vence un
+    plazo al agricultor que entrega él mismo, es esto lo que lo cancela.
     transferencia_enviada solo mueve un pendiente: sobre un cancelado sin motivo (un re-pago por transferencia tras un
     rechazo) se ignora y el pedido se reabre con pago_confirmado, como siempre; así un aviso de un intento viejo nunca
     cancela ni adelanta uno nuevo.
@@ -45,25 +50,49 @@ def _transicion(evento: str):
         # final, como su pago en Pagos, y un pago_confirmado ya no lo reabre. Uno en revisión no se cancela así (el
         # dinero puede estar ya transferido: Pagos lo impide).
         return "cancelado", or_(Pedido.estado == "pendiente", cancelado_sin_motivo)
+    if evento == "pago_reembolsado":
+        return "cancelado", or_(Pedido.estado.in_(("pendiente", "en_revision", "confirmado")), cancelado_sin_motivo)
     if evento == "entregado":
         return "entregado", or_(Pedido.estado.in_(("pendiente", "en_revision", "confirmado")), cancelado_sin_motivo)
     raise ValueError(f"Evento sin transición: {evento}")
 
 
 def _por_que_no(db, pedido_id, evento: str, nuevo: str) -> None:
-    """El log de un evento que no movió al pedido: repetido (info), atrasado (warning) o sobre un pedido que el admin
-    canceló con devolución (warning; error si es la entrega: algo se entregó igual, y lo marca la conciliación)."""
+    """El log de un evento que no movió al pedido: repetido (info), atrasado (warning) o sobre un pedido cancelado con
+    devolución (warning). Error si se entregó algo cuyo dinero se devolvió, en el orden que sea: lo marca la conciliación."""
     fila = db.query(models.Pedido.estado, models.Pedido.motivo_cancelacion).filter(models.Pedido.id == pedido_id).first()
     if fila is None:
         logger.warning("Pedido %s: llegó %s y el pedido no existe; se ignora", pedido_id, evento)
     elif fila.estado == nuevo:
         logger.info("Pedido %s: llegó %s y ya estaba '%s'; se ignora", pedido_id, evento, nuevo)
     elif fila.estado == "cancelado" and fila.motivo_cancelacion and evento == "entregado":
-        logger.error("Pedido %s: llegó la entrega de un pedido que el admin canceló con devolución (%s); se ignora. "
+        logger.error("Pedido %s: llegó la entrega de un pedido cancelado con devolución (%s); se ignora. "
                      "REVISAR: la conciliación lo marca", pedido_id, fila.motivo_cancelacion)
+    elif fila.estado == "entregado" and evento == "pago_reembolsado":
+        logger.error("Pedido %s: se devolvió el dinero de un pedido entregado; sigue entregado. REVISAR: la conciliación "
+                     "lo marca", pedido_id)
     else:
         logger.warning("Pedido %s: llegó %s con el pedido en '%s'; no lo hace avanzar y se ignora", pedido_id, evento,
                        fila.estado)
+
+
+def _cambios(evento: str, nuevo: str, datos: dict) -> dict:
+    """Lo que el evento deja escrito en el pedido, además del estado."""
+    cambios = {models.Pedido.estado: nuevo}
+    if evento in ("pedido_cancelado_sin_pagar", "pago_reembolsado"):
+        cambios[models.Pedido.fecha_cancelacion] = datetime.utcnow()
+    if evento == "pago_reembolsado":
+        cambios[models.Pedido.motivo_cancelacion] = datos.get("motivo") or "Se devolvió el pago"
+        if datos.get("plazo") in PLAZOS_DEL_AGRICULTOR:
+            cambios[models.Pedido.plazo_vencido] = datos["plazo"]
+    return cambios
+
+
+def _pausar_al_agricultor_si_corresponde(db, pedido_id) -> None:
+    """Un pedido que se acaba de cancelar por un plazo vencido puede dejar en pausa las entregas de su agricultor."""
+    productor_id = db.query(models.Pedido.productor_id).filter(models.Pedido.id == pedido_id).scalar()
+    if productor_id is not None:
+        entregas.pausar_si_corresponde(db, productor_id)
 
 
 def _aplicar(cola: str, datos: dict, evento: str) -> None:
@@ -76,14 +105,14 @@ def _aplicar(cola: str, datos: dict, evento: str) -> None:
             logger.info("Pedido %s: el %s %s ya se procesó; no se repite", pedido_id, evento, evento_id)
         else:
             nuevo, desde = _transicion(evento)
-            cambios = {models.Pedido.estado: nuevo}
-            if evento == "pedido_cancelado_sin_pagar":
-                cambios[models.Pedido.fecha_cancelacion] = datetime.utcnow()
+            cambios = _cambios(evento, nuevo, datos)
             cambiados = (db.query(models.Pedido)
                          .filter(models.Pedido.id == pedido_id, desde)
                          .update(cambios, synchronize_session=False))
             if cambiados:
                 logger.info("Pedido %s: estado actualizado a '%s' (%s)", pedido_id, nuevo, evento)
+                if models.Pedido.plazo_vencido in cambios:
+                    _pausar_al_agricultor_si_corresponde(db, pedido_id)
             else:
                 _por_que_no(db, pedido_id, evento, nuevo)
         db.commit()
@@ -93,7 +122,8 @@ def _aplicar(cola: str, datos: dict, evento: str) -> None:
 
 def _procesar_mensaje_pago(ch, method, properties, body):
     datos = json.loads(body)
-    if datos.get("evento") in ("transferencia_enviada", "pago_confirmado", "pago_rechazado", "pedido_cancelado_sin_pagar"):
+    if datos.get("evento") in ("transferencia_enviada", "pago_confirmado", "pago_rechazado", "pedido_cancelado_sin_pagar",
+                               "pago_reembolsado"):
         _aplicar(COLA_PAGOS, datos, datos["evento"])
     ch.basic_ack(delivery_tag=method.delivery_tag)
 

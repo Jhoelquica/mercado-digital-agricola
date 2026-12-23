@@ -11,7 +11,8 @@ import re
 import math
 import threading
 import time
-from typing import Literal
+from decimal import Decimal
+from typing import Annotated, Literal
 import uuid
 from datetime import datetime
 import httpx
@@ -31,10 +32,13 @@ from comun.auth import verificar_token, requiere_rol, security
 from comun.database import Base, engine, SessionLocal, get_db
 from comun import bandeja_salida, inbox
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import asegurar_un_pendiente_por_comprador
+from migraciones import asegurar_indice_de_pedidos_directos, asegurar_un_pendiente_por_comprador
+import entregas
 import models
 import reniec
 import ventas
+from tarifas import (RECARGO_ENVIO_POR_KG_EXTRA, calcular_costo_envio, calcular_distancia_km,
+                     calcular_recargo_por_peso, dentro_de_ayacucho)
 from sqlalchemy import func, text
 from fastapi.encoders import jsonable_encoder
 
@@ -43,6 +47,7 @@ logger = logging.getLogger("pedidos")
 Base.metadata.create_all(bind=engine)
 agregar_columnas_faltantes(engine, Base)
 asegurar_un_pendiente_por_comprador(engine)  # un solo pedido sin pagar por comprador (el índice, en una base de antes)
+asegurar_indice_de_pedidos_directos(engine)  # después de las columnas: usa productor_id
 inbox.asegurar_indice_de_fecha(engine)  # el de eventos_procesados, en una tabla de antes
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # la bandeja de antes: le faltan secuencia y exchange
 
@@ -176,7 +181,7 @@ app.add_middleware(
 PRODUCTOS_URL = os.getenv("PRODUCTOS_URL", "http://localhost:8002")
 TRANSPORTE_URL = os.getenv("TRANSPORTE_URL", "http://localhost:8004")
 PAGOS_URL = os.getenv("PAGOS_URL", "http://localhost:8007")
-# "Mis ventas": quién es el agricultor con sesión.
+# "Mis ventas" y el perfil de entrega: quién es el agricultor con sesión.
 PRODUCTORES_URL = os.getenv("PRODUCTORES_URL", "http://localhost:8001")
 # Sin fallback hardcodeado a propósito (ver mismo comentario en usuarios/main.py).
 PEDIDOS_A_PRODUCTOS_SECRETO = os.getenv("PEDIDOS_A_PRODUCTOS_SECRETO") or sys.exit("Falta la variable de entorno PEDIDOS_A_PRODUCTOS_SECRETO: el servicio no arranca sin ella.")  # para llamar a descontar_stock en Productos
@@ -185,64 +190,12 @@ QA_LIMPIEZA_SECRETO = os.getenv("QA_LIMPIEZA_SECRETO") or sys.exit("Falta la var
 PAGOS_A_PEDIDOS_SECRETO = os.getenv("PAGOS_A_PEDIDOS_SECRETO") or sys.exit("Falta la variable de entorno PAGOS_A_PEDIDOS_SECRETO: el servicio no arranca sin ella.")
 TRANSPORTE_A_PEDIDOS_SECRETO = os.getenv("TRANSPORTE_A_PEDIDOS_SECRETO") or sys.exit("Falta la variable de entorno TRANSPORTE_A_PEDIDOS_SECRETO: el servicio no arranca sin ella.")  # obtener_pedido_interno (lo llama Transporte)
 
-# Rango aproximado del departamento de Ayacucho — el pedido solo se acepta si el destino de
-# entrega cae dentro de esta caja (no es el polígono real del departamento, es un rectángulo que
-# lo contiene; suficiente para la validación que se pidió, sin traer una librería de geometría).
-AYACUCHO_LAT_MIN = -15.20
-AYACUCHO_LAT_MAX = -12.85
-AYACUCHO_LNG_MIN = -75.10
-AYACUCHO_LNG_MAX = -73.00
-
 MONTO_MINIMO_PEDIDO = 30.00  # soles, sobre el subtotal (precio × cantidad de cada item, sin envío)
-
-# Copiada tal cual de transporte/main.py (calcular_distancia_km) — cada microservicio de este
-# proyecto es autosuficiente, no hay una librería compartida entre servicios (confirmado: la
-# misma fórmula también vive, con otra variante numérica equivalente, en
-# certificacion/logica_cadena.py para el geofencing de cosechas).
-def calcular_distancia_km(lat1, lon1, lat2, lon2):
-    lat1, lon1, lat2, lon2 = map(float, [lat1, lon1, lat2, lon2])
-    R = 6371  # radio de la Tierra en km
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon/2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
-    return round(R * c, 2)
-
-# Tramos de envío por distancia entre el almacén (ConfiguracionSistema) y el destino del pedido.
-# Cada tupla es (límite_km, costo) — el primer límite que la distancia no supera define el costo;
-# si supera todos, se cobra COSTO_ENVIO_MAS_DE_25KM.
-COSTO_ENVIO_TRAMOS = [
-    (10, 5.00),
-    (25, 8.00),
-]
-COSTO_ENVIO_MAS_DE_25KM = 12.00
-
-def calcular_costo_envio(distancia_km: float) -> float:
-    for limite_km, costo in COSTO_ENVIO_TRAMOS:
-        if distancia_km <= limite_km:
-            return costo
-    return COSTO_ENVIO_MAS_DE_25KM
-
-# Compras por mayor (observación de la presentación del 2026-10-01): un pedido que pasa el umbral de peso (el mismo que
-# pide vehículo grande, configurable por el admin) es "por mayor", y su envío suma este recargo por cada kg de más sobre
-# la tarifa por distancia: el repartidor pone una camioneta y carga más (recibe el 90% del envío, como siempre). Ej.:
-# 200 kg con umbral de 25 kg = 175 kg de más = S/ 17,50 sobre la tarifa por distancia.
-RECARGO_ENVIO_POR_KG_EXTRA = 0.10
-
-def calcular_recargo_por_peso(peso_total_kg, umbral_kg: float) -> float:
-    """0 si el pedido no pasa el umbral o si su peso no se conoce (mismo criterio que requiere_vehiculo_grande)."""
-    if peso_total_kg is None or peso_total_kg <= umbral_kg:
-        return 0.0
-    return round((peso_total_kg - umbral_kg) * RECARGO_ENVIO_POR_KG_EXTRA, 2)
 
 # Validación fail-fast: el destino de entrega debe caer dentro de la región de Ayacucho. La usan
 # crear_pedido y la cotización del envío, para que ambas rechacen exactamente lo mismo.
-def dentro_de_ayacucho(latitud: float, longitud: float) -> bool:
-    return AYACUCHO_LAT_MIN <= latitud <= AYACUCHO_LAT_MAX and AYACUCHO_LNG_MIN <= longitud <= AYACUCHO_LNG_MAX
-
 def validar_destino_en_region(latitud: float, longitud: float):
-    if not (AYACUCHO_LAT_MIN <= latitud <= AYACUCHO_LAT_MAX) or \
-       not (AYACUCHO_LNG_MIN <= longitud <= AYACUCHO_LNG_MAX):
+    if not dentro_de_ayacucho(latitud, longitud):
         raise HTTPException(
             status_code=400,
             detail="El destino del pedido debe estar dentro de la región de Ayacucho.",
@@ -471,6 +424,8 @@ class PedidoCrear(BaseModel):
     # Fuera de Ayacucho hay que elegir cómo llega (agencia o camión) y dar el DNI de quien recibe.
     modalidad_envio: Literal["local", "agencia", "camion"] = "local"
     receptor_dni: str | None = Field(default=None, max_length=12)
+    # Del almacén, o directo del agricultor (lo entrega él). Un pedido es de un solo origen: se pagan por separado.
+    origen: Literal["almacen", "directo"] = models.ORIGEN_ALMACEN
 
 class DestinoLejanoDatos(BaseModel):
     ciudad: str = Field(min_length=2, max_length=80)
@@ -510,6 +465,7 @@ class CotizacionCrear(BaseModel):
     destino_latitud: float
     destino_longitud: float
     items: list[ItemPedido] = Field(min_length=1, max_length=LINEAS_MAXIMAS_POR_PEDIDO)
+    origen: Literal["almacen", "directo"] = models.ORIGEN_ALMACEN
 
 class AlmacenActualizar(BaseModel):
     latitud: float
@@ -594,8 +550,25 @@ def actualizar_umbral_pedido_grande(
         "fecha_actualizacion": config.fecha_actualizacion,
     }
 
-def _validar_items(client, items):
-    """Valida cada línea contra Productos (existe, se puede comprar, unidad, stock) y devuelve
+def _a_la_venta(producto: dict, directo: bool) -> int:
+    """El stock del que se compra: el del almacén o el de la oferta directa del agricultor. 409 si no está a la venta ahí.
+
+    Un borrador (sin precio) o un producto que aún viaja al almacén no se compra; la oferta directa sí se puede comprar
+    mientras la otra parte viaja. Esta es la revisión rápida para dar un mensaje claro antes de tocar la base; la
+    definitiva es atómica, dentro de Productos, al descontar el stock."""
+    nombre, estado = producto.get("nombre", "El producto"), producto.get("estado", "disponible")
+    if directo:
+        oferta = producto.get("oferta_directa")
+        if estado not in ("en_transito", "disponible") or producto.get("precio") is None or not oferta:
+            raise HTTPException(status_code=409, detail=f"{nombre} ya no está en venta directa del agricultor")
+        return oferta["stock"]
+    if estado != "disponible" or producto.get("precio") is None:
+        raise HTTPException(status_code=409, detail=f"{nombre} aún no está disponible para comprar")
+    return producto["stock"]
+
+
+def _validar_items(client, items, origen: str):
+    """Valida cada línea contra Productos (existe, se puede comprar en ese origen, unidad, stock) y devuelve
     [(item, producto, precio_unitario, cantidad_base, peso_kg)]. La usan crear_pedido y la cotización: el envío
     que se muestra antes de pagar sale de los mismos datos que el que se cobra."""
     items_validados = []
@@ -610,11 +583,7 @@ def _validar_items(client, items):
 
         producto = resp.json()
 
-        # Un borrador (sin precio) o un producto que aún viaja al almacén no se compra. Esta es la
-        # revisión rápida para dar un mensaje claro antes de tocar la base; la definitiva es atómica,
-        # dentro de Productos, al descontar el stock (más abajo).
-        if producto.get("estado", "disponible") != "disponible" or producto.get("precio") is None:
-            raise HTTPException(status_code=409, detail=f"{producto.get('nombre', 'El producto')} aún no está disponible para comprar")
+        stock = _a_la_venta(producto, directo=origen == models.ORIGEN_DIRECTO)
 
         if item.unidad is None:
             # Comportamiento de siempre, sin cambios: precio y cantidad ya están en la unidad
@@ -638,7 +607,7 @@ def _validar_items(client, items):
             # unidad que eligió el comprador.
             cantidad_base = item.cantidad * unidad_alt["factor_a_base"]
 
-        if producto["stock"] < cantidad_base:
+        if stock < cantidad_base:
             raise HTTPException(status_code=409, detail=f"Stock insuficiente para {producto['nombre']}")
 
         # Peso real de esta línea (cantidad ya en unidad base): directo si la unidad base del
@@ -656,6 +625,17 @@ def _validar_items(client, items):
 
         items_validados.append((item, producto, precio_unitario, cantidad_base, peso_kg))
     return items_validados
+
+
+def _envio_del_agricultor(db: Session, usuario: dict, datos, items_validados) -> tuple[str, float]:
+    """Un pedido directo: quién lo entrega (todo el carrito tiene que ser suyo) y cuánto cobra por llevarlo, sin el recargo
+    por peso. Cuenta como uno de los lugares que este comprador puede consultar hoy (ver entregas.destino_de_hoy)."""
+    agricultores = {str(producto["productor_id"]) for _, producto, _, _, _ in items_validados}
+    if len(agricultores) > 1:
+        raise HTTPException(status_code=422, detail="Lo que entrega cada agricultor se compra aparte, y aquí hay productos de varios.")
+    [productor_id] = agricultores
+    latitud, longitud, _ = entregas.destino_de_hoy(db, usuario.get("sub"), datos.destino_latitud, datos.destino_longitud)
+    return productor_id, entregas.costo_base_de(db, productor_id, latitud, longitud)
 
 
 # ---- Un solo pedido sin pagar por comprador ----
@@ -688,7 +668,8 @@ def _es_el_mismo_pedido(pedido, datos: PedidoCrear) -> bool:
     """El mismo carrito (productos, unidades y cantidades) con los mismos datos de entrega: el pedido que ya está
     reservado sirve tal cual. Cualquier diferencia es otro pedido (el envío, por ejemplo, depende del destino)."""
     modalidad = pedido.modalidad_envio or "local"
-    return (_lineas(pedido.items) == _lineas(datos.items)
+    return ((pedido.origen or models.ORIGEN_ALMACEN) == datos.origen
+            and _lineas(pedido.items) == _lineas(datos.items)
             and math.isclose(pedido.destino_latitud, datos.destino_latitud, abs_tol=1e-7)
             and math.isclose(pedido.destino_longitud, datos.destino_longitud, abs_tol=1e-7)
             and modalidad == datos.modalidad_envio
@@ -707,6 +688,7 @@ def _resumen_del_pendiente(pedido) -> dict:
         "total": round(subtotal + costo_envio, 2),
         "monto_adelanto": float(pedido.monto_adelanto) if pedido.monto_adelanto is not None else None,
         "modalidad_envio": pedido.modalidad_envio or "local",
+        "origen": pedido.origen or models.ORIGEN_ALMACEN,
         "items": [{"producto_id": str(i.producto_id), "producto_nombre": i.producto_nombre, "cantidad": i.cantidad,
                    "unidad": i.unidad} for i in pedido.items],
     }
@@ -725,22 +707,35 @@ def _responder_con_el_pendiente(usuario: dict, pendiente, datos: PedidoCrear) ->
 
 @app.post("/pedidos")
 def crear_pedido(datos: PedidoCrear, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("comprador"))):
+    directo = datos.origen == models.ORIGEN_DIRECTO
+    if directo:
+        entregas.exigir_abierta()  # apagada, aunque el pedido llegue por la API
+
+    # El mismo carrito que ya tiene sin pagar: ese pedido, sin validar nada otra vez. Lo que él mismo reservó puede haber
+    # agotado el stock, y no por eso dejó de estar reservado para él.
+    pendiente = _pedido_pendiente_de(db, usuario.get("sub"))
+    if pendiente is not None and _es_el_mismo_pedido(pendiente, datos):
+        return _responder_con_el_pendiente(usuario, pendiente, datos)
+
     # Validación 1 (fail-fast, antes de tocar la base de datos): el destino es la región de Ayacucho (reparto local) o
-    # una de las ciudades lejanas que el admin habilitó; fuera de eso, 400.
-    destino = destino_lejano_para(db, datos.destino_latitud, datos.destino_longitud)
-    receptor_nombre = None
+    # una de las ciudades lejanas que el admin habilitó; fuera de eso, 400. A las ciudades lejanas todo sale del almacén.
+    destino = receptor_nombre = None
+    if directo:
+        validar_destino_en_region(datos.destino_latitud, datos.destino_longitud)
+    else:
+        destino = destino_lejano_para(db, datos.destino_latitud, datos.destino_longitud)
     if destino is None:
         if datos.modalidad_envio != "local":
             raise HTTPException(status_code=422, detail="Dentro de Ayacucho el pedido va con un repartidor local.")
-        # El costo de envío se calcula acá (no depende de los items) — ver calcular_envio_a_destino.
-        _, costo_envio = calcular_envio_a_destino(db, datos.destino_latitud, datos.destino_longitud)
+        if not directo:  # el del agricultor depende de quién es: se calcula después de validar los items
+            _, costo_envio = calcular_envio_a_destino(db, datos.destino_latitud, datos.destino_longitud)
     else:
         if datos.modalidad_envio not in MODALIDADES_LEJANAS:
             raise HTTPException(status_code=422, detail=f"Para {destino.ciudad} elige cómo llega tu pedido: por agencia de carga o en camión.")
         receptor_nombre = nombre_en_reniec((datos.receptor_dni or "").strip())
 
     with httpx.Client() as client:
-        items_validados = _validar_items(client, datos.items)
+        items_validados = _validar_items(client, datos.items, datos.origen)
 
         # Validación 2 (fail-fast, todavía antes de tocar la base de datos): el subtotal (precio ×
         # cantidad de cada item, sin contar envío) debe alcanzar el mínimo de compra. precio_unitario
@@ -752,6 +747,10 @@ def crear_pedido(datos: PedidoCrear, db: Session = Depends(get_db), usuario: dic
                 status_code=400,
                 detail="El monto mínimo de compra es S/30.00. Agrega más productos para continuar.",
             )
+
+        productor_id = None
+        if directo:
+            productor_id, costo_envio = _envio_del_agricultor(db, usuario, datos, items_validados)
 
         peso_total_kg = _peso_total(items_validados)
         umbral_kg = _umbral_pedido_grande_kg(db)
@@ -797,6 +796,8 @@ def crear_pedido(datos: PedidoCrear, db: Session = Depends(get_db), usuario: dic
             peso_total_kg=peso_total_kg,
             requiere_vehiculo_grande=requiere_vehiculo_grande,
             recargo_envio_peso=recargo_envio_peso,
+            origen=datos.origen,
+            productor_id=productor_id,
             **lejano,
         )
         db.add(nuevo_pedido)
@@ -819,7 +820,7 @@ def crear_pedido(datos: PedidoCrear, db: Session = Depends(get_db), usuario: dic
         try:
             resp_stock = client.post(
                 f"{PRODUCTOS_URL}/productos/interno/descontar-stock-lote",
-                json={"lineas": [
+                json={"origen": datos.origen, "lineas": [
                     {"producto_id": str(item.producto_id), "cantidad": cantidad_base}
                     for item, _, _, cantidad_base, _ in items_validados
                 ]},
@@ -862,7 +863,8 @@ def crear_pedido(datos: PedidoCrear, db: Session = Depends(get_db), usuario: dic
             # El stock ya salió de Productos pero el pedido no quedó guardado: se devuelve (compensación de la saga).
             db.rollback()
             logger.error("No se pudo guardar el pedido después de descontar el stock: se devuelve", exc_info=True)
-            _devolver_stock(client, [(item.producto_id, cantidad_base) for item, _, _, cantidad_base, _ in items_validados])
+            _devolver_stock(client, datos.origen,
+                            [(item.producto_id, cantidad_base) for item, _, _, cantidad_base, _ in items_validados])
             raise HTTPException(status_code=503, detail="No se pudo registrar tu pedido y no se te cobró nada. Intenta de nuevo en unos momentos.")
 
     # El commit vence los atributos del pedido ya cargados: se vuelven a leer para la respuesta.
@@ -884,6 +886,10 @@ def _datos_para_cobrar(nuevo_pedido, usuario_id: str, filas_con_base) -> dict:
         "usuario_id": usuario_id,
         "comprador_nombre": nuevo_pedido.comprador_nombre,
         "costo_envio": float(nuevo_pedido.costo_envio),
+        # De dónde vuelve a salir el stock si se reintenta el pago y a quién se le liquida: lo que entrega el propio
+        # agricultor es suyo, la venta y el envío.
+        "origen": nuevo_pedido.origen or models.ORIGEN_ALMACEN,
+        "productor_id": str(nuevo_pedido.productor_id) if nuevo_pedido.productor_id else None,
         # Pagos cobra el adelanto en vez del total cuando el pedido va en camión (el resto al llegar).
         "modalidad_envio": nuevo_pedido.modalidad_envio or "local",
         "monto_adelanto": float(nuevo_pedido.monto_adelanto) if nuevo_pedido.monto_adelanto is not None else None,
@@ -903,21 +909,24 @@ def _datos_para_cobrar(nuevo_pedido, usuario_id: str, filas_con_base) -> dict:
     }
 
 
-def _devolver_stock(client, lineas) -> None:
-    """Compensación de la saga del pedido: devuelve a Productos lo que se descontó para un pedido que no se pudo guardar.
+def _devolver_stock(client, origen: str, lineas) -> None:
+    """Compensación de la saga del pedido: devuelve a Productos (al almacén o a la oferta directa, de donde salió) lo que se
+    descontó para un pedido que no se pudo guardar.
     Si tampoco se puede devolver, queda en el log para corregirlo a mano (con las cantidades exactas)."""
     try:
         resp = client.post(
             f"{PRODUCTOS_URL}/productos/interno/reponer-stock-lote",
-            json={"lineas": [{"producto_id": str(producto_id), "cantidad": cantidad} for producto_id, cantidad in lineas]},
+            json={"origen": origen,
+                  "lineas": [{"producto_id": str(producto_id), "cantidad": cantidad} for producto_id, cantidad in lineas]},
             headers={"X-Servicio-Secreto": PEDIDOS_A_PRODUCTOS_SECRETO},
             timeout=5,
         )
     except httpx.RequestError:
-        logger.error("Productos no respondió al devolver el stock de un pedido que no se guardó. REVISAR A MANO: %s", lineas, exc_info=True)
+        logger.error("Productos no respondió al devolver el stock (%s) de un pedido que no se guardó. REVISAR A MANO: %s",
+                     origen, lineas, exc_info=True)
         return
     if resp.status_code != 200:
-        logger.error("Productos no devolvió el stock (HTTP %s). REVISAR A MANO: %s", resp.status_code, lineas)
+        logger.error("Productos no devolvió el stock (%s) (HTTP %s). REVISAR A MANO: %s", origen, resp.status_code, lineas)
 
 
 # Público a propósito (mismo criterio que /configuracion/almacen): el comprador ve cuánto le va a
@@ -949,9 +958,15 @@ def cotizar_costo_recojo(latitud: float, longitud: float, peso_kg: float = Query
 # compra es por mayor (pasa el umbral de peso) y cuánto suma el recargo por los kg de más.
 @app.post("/pedidos/cotizar")
 def cotizar_pedido(datos: CotizacionCrear, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("comprador"))):
-    destino = destino_lejano_para(db, datos.destino_latitud, datos.destino_longitud)
+    directo = datos.origen == models.ORIGEN_DIRECTO
+    destino = None
+    if directo:
+        entregas.exigir_abierta()
+        validar_destino_en_region(datos.destino_latitud, datos.destino_longitud)
+    else:
+        destino = destino_lejano_para(db, datos.destino_latitud, datos.destino_longitud)
     with httpx.Client() as client:
-        items_validados = _validar_items(client, datos.items)
+        items_validados = _validar_items(client, datos.items, datos.origen)
     peso_total_kg = _peso_total(items_validados)
     umbral_kg = _umbral_pedido_grande_kg(db)
     subtotal = round(sum(precio * item.cantidad for item, _, precio, _, _ in items_validados), 2)
@@ -968,12 +983,17 @@ def cotizar_pedido(datos: CotizacionCrear, db: Session = Depends(get_db), usuari
                 "camion": opcion_camion(destino, subtotal, peso_total_kg),
             },
         }
-    distancia_km, costo_base = calcular_envio_a_destino(db, datos.destino_latitud, datos.destino_longitud)
+    if directo:
+        # Sin la distancia: el comprador solo ve cuánto le cuesta (ver entregas.py).
+        productor_id, costo_base = _envio_del_agricultor(db, usuario, datos, items_validados)
+        quien = {"tipo": "directo", "productor_id": productor_id}
+    else:
+        distancia_km, costo_base = calcular_envio_a_destino(db, datos.destino_latitud, datos.destino_longitud)
+        quien = {"tipo": "local", "distancia_km": distancia_km}
     recargo = calcular_recargo_por_peso(peso_total_kg, umbral_kg)
     return {
-        "tipo": "local",
-        "distancia_km": distancia_km,
-        "subtotal": round(sum(precio * item.cantidad for item, _, precio, _, _ in items_validados), 2),
+        **quien,
+        "subtotal": subtotal,
         "peso_total_kg": peso_total_kg,
         "umbral_kg": umbral_kg,
         "por_mayor": peso_total_kg is not None and peso_total_kg > umbral_kg,
@@ -1147,7 +1167,9 @@ def resumen_de_entrega_interno(
     if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PEDIDOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
     pedido = _pedido_o_404(db, pedido_id)
-    distancia_km, _ = calcular_envio_a_destino(db, pedido.destino_latitud, pedido.destino_longitud)
+    distancia_km = None  # el que entrega el agricultor no sale del almacén, y desde dónde sale no se dice
+    if not pedido.es_directo:
+        distancia_km, _ = calcular_envio_a_destino(db, pedido.destino_latitud, pedido.destino_longitud)
     return {
         "distancia_km": distancia_km,
         "peso_total_kg": float(pedido.peso_total_kg) if pedido.peso_total_kg is not None else None,
@@ -1323,19 +1345,220 @@ def eliminar_pedido(pedido_id: str, db: Session = Depends(get_db), x_servicio_se
     return {"mensaje": "Pedido eliminado"}
 
 
-# ============ Ventas para los paneles (ver ventas.py) ============
-def _productor_autenticado(token: str) -> str:
-    """El id de productor del agricultor con sesión (Productores lo resuelve con su token)."""
+def _perfil_de_productor(token: str, para: str) -> dict:
+    """El perfil de productor (id, nombre...) del agricultor con sesión: Productores lo resuelve con su token. `para`: qué
+    quería hacer, para decírselo si todavía no lo tiene."""
     try:
         with httpx.Client() as client:
             resp = client.get(f"{PRODUCTORES_URL}/productores/me", headers={"Authorization": f"Bearer {token}"}, timeout=5)
     except httpx.RequestError:
         raise HTTPException(status_code=503, detail="No se pudo consultar tu perfil. Intenta de nuevo en un momento.")
     if resp.status_code == 404:
-        raise HTTPException(status_code=404, detail="Completa primero tu perfil de productor para ver tus ventas.")
+        raise HTTPException(status_code=404, detail=f"Completa primero tu perfil de productor para {para}.")
     if resp.status_code != 200:
         raise HTTPException(status_code=503, detail="No se pudo consultar tu perfil. Intenta de nuevo en un momento.")
-    return str(resp.json()["id"])
+    return resp.json()
+
+
+# ============ «En ChakraShop, lo entrego yo»: cómo entrega cada agricultor (ver entregas.py) ============
+# Su punto de entrega solo sale en GET y PUT /entregas/perfil, que son suyos. En las demás rutas, el response_model es la
+# garantía: aunque se devolviera la fila entera, solo salen sus campos.
+PrecioDeTramo = Annotated[Decimal, Field(ge=0, le=entregas.PRECIO_MAXIMO, decimal_places=2)]
+
+
+class PerfilDeEntregaDatos(BaseModel):
+    """Lo que guarda el agricultor: siempre completo, lo que no manda queda vacío. Un precio vacío es «No llego»."""
+    entrega: bool
+    punto_latitud: float | None = None
+    punto_longitud: float | None = None
+    precio_10km: PrecioDeTramo | None = None
+    precio_25km: PrecioDeTramo | None = None
+    precio_region: PrecioDeTramo | None = None
+
+
+class PerfilDeEntregaSalida(BaseModel):
+    configurado: bool  # si ya lo guardó alguna vez; si no, los precios son los sugeridos
+    entrega: bool
+    punto_latitud: float | None
+    punto_longitud: float | None
+    precio_10km: float | None
+    precio_25km: float | None
+    precio_region: float | None
+    pausada: bool
+    vencidos: int  # los que cuentan hoy para la pausa
+    vencidos_para_pausar: int = entregas.VENCIDOS_PARA_PAUSAR
+    dias_de_los_vencidos: int = entregas.DIAS_DE_LOS_VENCIDOS
+
+
+def _perfil_para_el_agricultor(db: Session, perfil) -> PerfilDeEntregaSalida:
+    if perfil is None:
+        return PerfilDeEntregaSalida(configurado=False, entrega=False, punto_latitud=None, punto_longitud=None,
+                                     **entregas.PRECIOS_SUGERIDOS, pausada=False, vencidos=0)
+    return PerfilDeEntregaSalida(
+        configurado=True, entrega=perfil.entrega, punto_latitud=perfil.punto_latitud, punto_longitud=perfil.punto_longitud,
+        **{columna: getattr(perfil, columna) for columna in entregas.PRECIOS_SUGERIDOS},
+        pausada=perfil.pausada_en is not None, vencidos=entregas.vencidos_de(db, perfil))
+
+
+@app.get("/entregas/perfil", response_model=PerfilDeEntregaSalida)
+def mi_perfil_de_entrega(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor"))):
+    return _perfil_para_el_agricultor(db, entregas.perfil_de(db, usuario.get("sub")))
+
+
+# Se puede llenar aunque la venta directa esté cerrada: así queda listo para cuando se abra.
+@app.put("/entregas/perfil", response_model=PerfilDeEntregaSalida)
+def guardar_mi_perfil_de_entrega(datos: PerfilDeEntregaDatos, db: Session = Depends(get_db),
+                                 usuario: dict = Depends(requiere_rol("productor")),
+                                 credenciales: HTTPAuthorizationCredentials = Depends(security)):
+    productor = _perfil_de_productor(credenciales.credentials, "decir cómo entregas")
+    return _perfil_para_el_agricultor(db, entregas.guardar_perfil(db, productor, usuario.get("sub"), datos))
+
+
+class EstadoDeEntrega(BaseModel):
+    entrega: bool
+    pausada: bool
+
+
+# Productos, con el token del agricultor, antes de dejarle ofrecer algo «En ChakraShop, lo entrego yo»: solo lo ofrece
+# quien entrega. Sin su punto ni sus precios.
+@app.get("/entregas/perfil/estado", response_model=EstadoDeEntrega)
+def estado_de_mis_entregas(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor"))):
+    perfil = entregas.perfil_de(db, usuario.get("sub"))
+    return EstadoDeEntrega(entrega=bool(perfil and perfil.entrega), pausada=bool(perfil and perfil.pausada_en))
+
+
+class Ubicacion(BaseModel):
+    latitud: float = Field(ge=-90, le=90)
+    longitud: float = Field(ge=-180, le=180)
+
+
+class DistanciaAlPuntoDeEntrega(BaseModel):
+    distancia_km: float | None
+
+
+# Productores, con el token del agricultor, al registrar «Ya coseché»: puede tener la cosecha guardada donde entrega. Se le
+# dice a cuánto está de ahí, nunca dónde es. POST y no GET para que la ubicación no quede escrita en los registros.
+@app.post("/entregas/perfil/distancia", response_model=DistanciaAlPuntoDeEntrega)
+def distancia_a_mi_punto_de_entrega(lugar: Ubicacion, db: Session = Depends(get_db),
+                                    usuario: dict = Depends(requiere_rol("productor"))):
+    perfil = entregas.perfil_de(db, usuario.get("sub"))
+    return DistanciaAlPuntoDeEntrega(distancia_km=entregas.distancia_al_punto(perfil, lugar.latitud, lugar.longitud))
+
+
+class DestinoDeEntrega(BaseModel):
+    destino_latitud: float
+    destino_longitud: float
+
+
+class AgricultorQueLlega(BaseModel):
+    productor_id: uuid.UUID
+    costo_envio: float
+
+
+class AgricultoresQueLlegan(BaseModel):
+    agricultores: list[AgricultorQueLlega]
+    destinos_que_quedan_hoy: int
+
+
+# Para el comprador, en el catálogo: qué agricultores le entregan en su dirección y cuánto cobra cada uno por el envío (el
+# recargo por peso depende del carrito: ese lo da /pedidos/cotizar). El precio, nunca la distancia ni por qué falta alguno.
+# POST para que su dirección no quede escrita en los registros.
+@app.post("/entregas/cotizar", response_model=AgricultoresQueLlegan)
+def agricultores_que_llegan(datos: DestinoDeEntrega, db: Session = Depends(get_db),
+                            usuario: dict = Depends(requiere_rol("comprador"))):
+    entregas.exigir_abierta()
+    validar_destino_en_region(datos.destino_latitud, datos.destino_longitud)
+    latitud, longitud, quedan = entregas.destino_de_hoy(db, usuario.get("sub"), datos.destino_latitud, datos.destino_longitud)
+    return {"agricultores": entregas.quienes_llegan(db, latitud, longitud), "destinos_que_quedan_hoy": quedan}
+
+
+PEDIDOS_POR_ENTREGAR_MAXIMO = 100
+
+
+class LineaPorEntregar(BaseModel):
+    producto_id: uuid.UUID
+    producto_nombre: str | None
+    cantidad: int
+    unidad: str | None
+    precio_unitario: float
+
+
+class PedidoPorEntregar(BaseModel):
+    id: uuid.UUID
+    estado: str
+    fecha_creacion: datetime
+    items: list[LineaPorEntregar]
+    costo_envio: float
+    peso_total_kg: float | None
+    # A quién y dónde: solo mientras hay que entregarlo o si ya lo entregó. De uno cancelado, no.
+    comprador_nombre: str | None = None
+    comprador_telefono: str | None = None
+    destino_latitud: float | None = None
+    destino_longitud: float | None = None
+    motivo_cancelacion: str | None = None
+
+
+def _pedido_por_entregar(pedido) -> PedidoPorEntregar:
+    contacto = {}
+    if pedido.estado in ventas.ESTADOS_VENDIDOS:
+        contacto = {"comprador_nombre": pedido.comprador_nombre, "comprador_telefono": pedido.comprador_telefono,
+                    "destino_latitud": pedido.destino_latitud, "destino_longitud": pedido.destino_longitud}
+    return PedidoPorEntregar(
+        id=pedido.id, estado=pedido.estado, fecha_creacion=pedido.fecha_creacion, costo_envio=pedido.costo_envio,
+        peso_total_kg=pedido.peso_total_kg, motivo_cancelacion=pedido.motivo_cancelacion, **contacto,
+        items=[LineaPorEntregar(producto_id=i.producto_id, producto_nombre=i.producto_nombre, cantidad=i.cantidad,
+                                unidad=i.unidad, precio_unitario=i.precio_unitario) for i in pedido.items])
+
+
+# Los pedidos que le toca entregar al agricultor (y los que ya entregó o se le cancelaron), del más nuevo al más viejo. Solo
+# los que se pagaron: antes no ve ni el pedido ni quién lo hizo.
+@app.get("/entregas/pedidos", response_model=list[PedidoPorEntregar])
+def pedidos_que_entrego(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor"))):
+    perfil = entregas.perfil_de(db, usuario.get("sub"))
+    if perfil is None:
+        return []
+    pagados = or_(models.Pedido.estado.in_(ventas.ESTADOS_VENDIDOS),
+                  (models.Pedido.estado == "cancelado") & models.Pedido.motivo_cancelacion.isnot(None))
+    pedidos = (db.query(models.Pedido).filter(models.Pedido.productor_id == perfil.productor_id, pagados)
+               .order_by(models.Pedido.fecha_creacion.desc()).limit(PEDIDOS_POR_ENTREGAR_MAXIMO).all())
+    return [_pedido_por_entregar(p) for p in pedidos]
+
+
+class AgricultorQueEntrega(BaseModel):
+    productor_id: uuid.UUID
+    productor_nombre: str | None
+    entrega: bool
+    precio_10km: float | None
+    precio_25km: float | None
+    precio_region: float | None
+    pausada_en: datetime | None
+    reactivada_en: datetime | None
+    vencidos: int
+
+
+def _agricultor_para_el_admin(db: Session, perfil) -> AgricultorQueEntrega:
+    campos = [c for c in AgricultorQueEntrega.model_fields if c != "vencidos"]
+    return AgricultorQueEntrega(**{c: getattr(perfil, c) for c in campos}, vencidos=entregas.vencidos_de(db, perfil))
+
+
+@app.get("/entregas/admin/agricultores", response_model=list[AgricultorQueEntrega])
+def agricultores_que_entregan(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("admin"))):
+    """Para el admin: los agricultores que entregan ellos mismos, primero los que están en pausa. Sin su punto de entrega."""
+    Perfil = models.PerfilDeEntrega
+    perfiles = (db.query(Perfil).filter(or_(Perfil.entrega.is_(True), Perfil.pausada_en.isnot(None)))
+                .order_by(Perfil.pausada_en.desc().nulls_last(), Perfil.productor_nombre).all())
+    return [_agricultor_para_el_admin(db, p) for p in perfiles]
+
+
+@app.post("/entregas/admin/agricultores/{productor_id}/reactivar", response_model=AgricultorQueEntrega)
+def reactivar_entregas(productor_id: uuid.UUID, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("admin"))):
+    return _agricultor_para_el_admin(db, entregas.reactivar(db, productor_id, usuario.get("sub")))
+
+
+# ============ Ventas para los paneles (ver ventas.py) ============
+def _productor_autenticado(token: str) -> str:
+    """El id de productor del agricultor con sesión."""
+    return str(_perfil_de_productor(token, "ver tus ventas")["id"])
 
 
 def _lineas_vendidas(db: Session, desde: datetime, productor_id: str | None = None) -> list[dict]:

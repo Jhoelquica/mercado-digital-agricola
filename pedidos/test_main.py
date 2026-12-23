@@ -1423,7 +1423,8 @@ def test_si_el_pedido_no_se_puede_guardar_se_devuelve_el_stock_descontado():
     urls = [llamada.args[0] for llamada in mock_client.post.call_args_list]
     assert urls[0].endswith("/productos/interno/descontar-stock-lote")
     assert urls[1].endswith("/productos/interno/reponer-stock-lote")
-    assert mock_client.post.call_args_list[1].kwargs["json"] == {"lineas": [{"producto_id": payload["items"][0]["producto_id"], "cantidad": 2}]}
+    assert mock_client.post.call_args_list[1].kwargs["json"] == {
+        "origen": "almacen", "lineas": [{"producto_id": payload["items"][0]["producto_id"], "cantidad": 2}]}
     mock_publicar.assert_not_called()
 
 
@@ -1890,7 +1891,7 @@ def test_la_entrega_de_un_pedido_que_el_admin_cancelo_con_devolucion_no_lo_cambi
     with caplog.at_level("ERROR", logger="pedidos.rabbitmq_consumer"):
         _evento_de_envio(pedido_id, "entregado")
     assert _estado(pedido_id) == "cancelado"
-    assert "canceló con devolución" in caplog.text and "conciliación" in caplog.text
+    assert "cancelado con devolución" in caplog.text and "conciliación" in caplog.text
 
 
 def test_la_misma_entrega_dos_veces_se_procesa_una():

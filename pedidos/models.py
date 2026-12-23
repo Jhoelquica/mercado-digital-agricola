@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Integer, Numeric, DateTime, ForeignKey, Float, Boolean, Text, Index, and_, text
+from sqlalchemy import Column, String, Integer, Numeric, Date, DateTime, ForeignKey, Float, Boolean, Text, Index, and_, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from comun.database import Base
@@ -11,12 +11,19 @@ from comun.database import Base
 # 409 con sus datos (ver crear_pedido en main.py). El turno del comprador evita la carrera entre dos pestañas; este índice
 # es la garantía final. En una base de antes lo crea migraciones.py (create_all no agrega índices a una tabla que ya existe).
 INDICE_UN_PENDIENTE_POR_COMPRADOR = "uq_pedidos_pendiente_por_comprador"
+# Los pedidos que entrega cada agricultor (son pocos entre todos los pedidos). También lo crea migraciones.py.
+INDICE_DE_PEDIDOS_DIRECTOS = "ix_pedidos_productor_directo"
+
+# De dónde sale un pedido (Pedido.origen): del almacén, y lo lleva un repartidor, o de la oferta directa del agricultor («En
+# ChakraShop, lo entrego yo»), que lo entrega él mismo. NULL en los pedidos de antes: son del almacén.
+ORIGEN_ALMACEN, ORIGEN_DIRECTO = "almacen", "directo"
 
 
 class Pedido(Base):
     __tablename__ = "pedidos"
     __table_args__ = (
         Index(INDICE_UN_PENDIENTE_POR_COMPRADOR, "usuario_id", unique=True, postgresql_where=text("estado = 'pendiente'")),
+        Index(INDICE_DE_PEDIDOS_DIRECTOS, "productor_id", postgresql_where=text("productor_id IS NOT NULL")),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -72,6 +79,17 @@ class Pedido(Base):
     # cancelar_pedido_sin_pagar en main.py), también si lo cancela después de un rechazo o de un vencimiento. El
     # rechazo o el vencimiento en sí (pago_rechazado) no la anotan: ese pedido es un "cancelado sin motivo".
     fecha_cancelacion = Column(DateTime, nullable=True)
+    # ---- «En ChakraShop, lo entrego yo» (decisiones del usuario, 2026-12-21; ver entregas.py) ----
+    # De dónde sale (ORIGEN_ALMACEN u ORIGEN_DIRECTO) y, si es directo, el agricultor que lo vende y lo entrega: uno solo.
+    origen = Column(String, nullable=True, default=ORIGEN_ALMACEN)
+    productor_id = Column(UUID(as_uuid=True), nullable=True)
+    # El plazo que se le venció al agricultor ("confirmacion", 12 h, o "entrega", 48 h): el pedido se canceló y se le
+    # devolvió el dinero al comprador. Lo dice Pagos (pago_reembolsado) y cuenta para la pausa de sus entregas.
+    plazo_vencido = Column(String, nullable=True)
+
+    @property
+    def es_directo(self) -> bool:
+        return self.origen == ORIGEN_DIRECTO
 
 
 def cancelado_sin_motivo():
@@ -110,6 +128,44 @@ class PedidoItem(Base):
     # ve sus ventas por mes y por producto (ver ventas.py). Los pedidos de antes se rellenaron desde Productos.
     productor_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     producto_nombre = Column(String, nullable=True)
+
+
+class PerfilDeEntrega(Base):
+    """Cómo entrega un agricultor lo que vende en «En ChakraShop, lo entrego yo» (ver entregas.py). Una fila por agricultor.
+
+    Su punto de entrega suele ser su casa: solo lo ve él, en su perfil (GET y PUT /entregas/perfil). Nunca en otra
+    respuesta, en un evento ni en un log."""
+    __tablename__ = "perfiles_entrega"
+
+    productor_id = Column(UUID(as_uuid=True), primary_key=True)
+    usuario_id = Column(UUID(as_uuid=True), nullable=False, index=True)  # su cuenta: para encontrarlo y para avisarle
+    productor_nombre = Column(String, nullable=True)  # copia de Productores, para la lista del admin
+    entrega = Column(Boolean, nullable=False, default=False)  # apagado, nadie puede comprarle directo
+    punto_latitud = Column(Float, nullable=True)
+    punto_longitud = Column(Float, nullable=True)
+    # Cuánto cobra por el envío en cada tramo, desde su punto de entrega. NULL = «No llego».
+    precio_10km = Column(Numeric(10, 2), nullable=True)
+    precio_25km = Column(Numeric(10, 2), nullable=True)
+    precio_region = Column(Numeric(10, 2), nullable=True)
+    # En pausa por dejar vencer dos pedidos en 30 días: no recibe nuevos hasta que un admin lo reactive.
+    pausada_en = Column(DateTime, nullable=True)
+    reactivada_en = Column(DateTime, nullable=True)  # desde aquí se vuelven a contar los vencidos
+    reactivada_por = Column(UUID(as_uuid=True), nullable=True)
+    fecha_creacion = Column(DateTime, nullable=False, default=datetime.utcnow)
+    fecha_actualizacion = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class DestinoConsultado(Base):
+    """Los lugares para los que un comprador consultó hoy cuánto cobra un agricultor por entregarle: son hasta 3 al día (ver
+    entregas.destino_de_hoy). Los de días anteriores se borran."""
+    __tablename__ = "destinos_consultados"
+    __table_args__ = (Index("ix_destinos_consultados_dia_usuario", "dia", "usuario_id"),)
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    usuario_id = Column(UUID(as_uuid=True), nullable=False)
+    dia = Column(Date, nullable=False)  # de Perú
+    latitud = Column(Float, nullable=False)
+    longitud = Column(Float, nullable=False)
 
 
 class ConfiguracionSistema(Base):

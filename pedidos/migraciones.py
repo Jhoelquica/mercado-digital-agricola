@@ -1,5 +1,7 @@
-"""Migraciones propias de Pedidos: asegurar_un_pendiente_por_comprador, el índice único parcial que deja un solo pedido
-sin pagar por comprador (create_all no agrega índices a una tabla que ya existe).
+"""Migraciones propias de Pedidos: los índices que se agregaron después a la tabla de pedidos (create_all no agrega índices a
+una tabla que ya existe).
+- asegurar_un_pendiente_por_comprador: el índice único parcial que deja un solo pedido sin pagar por comprador.
+- asegurar_indice_de_pedidos_directos: el de los pedidos que entrega cada agricultor. Va después de agregar las columnas.
 
 La de las columnas nuevas de una tabla que ya existe es común: agregar_columnas_faltantes, en comun/migraciones.py.
 """
@@ -7,7 +9,7 @@ import logging
 
 from sqlalchemy import text
 
-from models import INDICE_UN_PENDIENTE_POR_COMPRADOR
+from models import INDICE_DE_PEDIDOS_DIRECTOS, INDICE_UN_PENDIENTE_POR_COMPRADOR
 
 logger = logging.getLogger("pedidos.migraciones")
 
@@ -44,4 +46,16 @@ def asegurar_un_pendiente_por_comprador(engine) -> bool:
                          "del mismo comprador.", INDICE_UN_PENDIENTE_POR_COMPRADOR)
         return False
     logger.info("Índice %s listo: un solo pedido pendiente por comprador", INDICE_UN_PENDIENTE_POR_COMPRADOR)
+    return True
+
+
+def asegurar_indice_de_pedidos_directos(engine) -> bool:
+    """Idempotente; nunca lanza: sin él, buscar los pedidos de un agricultor solo es más lento. Devuelve si quedó."""
+    try:
+        with engine.begin() as conexion:
+            conexion.execute(text(f"CREATE INDEX IF NOT EXISTS {INDICE_DE_PEDIDOS_DIRECTOS} ON pedidos (productor_id) "
+                                  "WHERE productor_id IS NOT NULL"))
+    except Exception:
+        logger.exception("No se pudo crear el índice %s", INDICE_DE_PEDIDOS_DIRECTOS)
+        return False
     return True
