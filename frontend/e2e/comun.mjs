@@ -130,6 +130,16 @@ export function vigilarErrores(pagina) {
   return errores;
 }
 
+// Las peticiones que siguen sin respuesta hace más de 3 s. Si una prueba se queda esperando, dicen dónde: en la API, en
+// Culqi o en el puerto.
+export function vigilarPendientes(pagina) {
+  const abiertas = new Map();
+  pagina.on('request', (r) => abiertas.set(r, Date.now()));
+  for (const fin of ['requestfinished', 'requestfailed']) pagina.on(fin, (r) => abiertas.delete(r));
+  return () => [...abiertas].map(([r, desde]) => [r, (Date.now() - desde) / 1000]).filter(([, segundos]) => segundos > 3)
+    .map(([r, segundos]) => `${r.method()} ${r.url().split('?')[0]} (${Math.round(segundos)} s)`);
+}
+
 // Una foto JPEG de prueba dibujada en el navegador (sin usar fotos de nadie): un fondo de color con círculos.
 export async function fotoDePrueba(pagina, nombre, color) {
   const base64 = await pagina.evaluate((c) => {
@@ -153,6 +163,7 @@ export async function pagarConCulqi(pagina, medio, env) {
   await pagina.locator('.metodo-pago-card', { hasText: medio === 'yape' ? 'Yape' : 'Tarjeta' }).click();
   await pagina.locator('#btn-checkout-pagar').click();
   const culqi = pagina.frameLocator('iframe[src*="checkoutview.culqi.com"]');
+  const pagar = medio === 'tarjeta' ? culqi.locator('button', { hasText: /^Pagar/ }) : culqi.locator('button', { hasText: /Pagar|Yapear|Confirmar/i }).last();
   if (medio === 'tarjeta') {
     const [numero, vence, cvv] = String(env.QA_CULQI_TARJETA || '').split('|');
     if (!cvv) throw new Error('Falta QA_CULQI_TARJETA en .env.qa');
@@ -161,14 +172,27 @@ export async function pagarConCulqi(pagina, medio, env) {
     await culqi.locator('#cardDate').pressSequentially(vence, { delay: 20 });
     await culqi.locator('#cardCvv').pressSequentially(cvv, { delay: 20 });
     await culqi.locator('#cardEmail').fill(env.QA_EMAIL);
-    await culqi.locator('button', { hasText: /^Pagar/ }).click();
   } else {
     await culqi.locator('button', { hasText: 'Continuar' }).click({ timeout: 30000 });
     await pagina.waitForTimeout(1500);
     const campos = culqi.locator('input');
     await campos.nth(0).pressSequentially('900000001', { delay: 20 });
     if ((await campos.count()) >= 7) { for (let i = 1; i <= 6; i++) await campos.nth(i).fill(String(i)); } else await campos.nth(1).pressSequentially('123456', { delay: 20 });
-    await culqi.locator('button', { hasText: /Pagar|Yapear|Confirmar/i }).last().click();
   }
-  await pagina.waitForSelector('#checkout-panel-3.active #checkout-confirmacion h3', { timeout: 90000 });
+  await pagar.click();
+  // El servicio de prueba de Culqi a veces falla antes de dar el token («Ups! Algo salió mal», CCKT-408). No cobró nada y
+  // su ventana sigue abierta: se acepta y se toca Pagar otra vez, como haría el comprador.
+  const listo = pagina.locator('#checkout-panel-3.active #checkout-confirmacion h3');
+  const fallo = culqi.getByText('Algo salió mal').first();
+  for (let fallos = 0, fin = Date.now() + 90000; !(await listo.isVisible()); await pagina.waitForTimeout(400)) {
+    if (Date.now() > fin) throw new Error('El pago en la ventana de Culqi no terminó en 90 s');
+    if (await fallo.isVisible()) {
+      fallos += 1;
+      if (fallos > 3) throw new Error('El servicio de prueba de Culqi falló cuatro veces seguidas (no es la aplicación)');
+      console.log('   Culqi falló de su lado («Ups! Algo salió mal»): se reintenta en su misma ventana');
+      await culqi.getByRole('button', { name: 'Aceptar' }).click();
+      await fallo.waitFor({ state: 'hidden', timeout: 10000 });
+      await pagar.click();
+    }
+  }
 }

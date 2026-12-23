@@ -10,7 +10,7 @@
 //   npm run e2e:compras        (PRODUCTO=<id> compra otro; CAPTURAS=<carpeta> guarda capturas a 1280 y a 390)
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
-import { API, BASE, contiene, fotoDePrueba, iniciarSesionApi, leerEnvQa, marcador, pagarConCulqi, sesionDelFrontend, sqlEnLaBase, texto, vigilarErrores } from './comun.mjs';
+import { API, BASE, contiene, fotoDePrueba, iniciarSesionApi, leerEnvQa, marcador, pagarConCulqi, sesionDelFrontend, sqlEnLaBase, texto, vigilarErrores, vigilarPendientes } from './comun.mjs';
 
 const KILOS = 10;
 const UBICACION = { latitude: -13.1588, longitude: -74.2232 };
@@ -51,6 +51,7 @@ const pedidos = [];
 
 const b = await chromium.launch({ channel: 'msedge', headless: true });
 const errores = [];
+const sinRespuesta = [];
 async function conSesion(sesion, nombre, email, { recordar = null, ...opciones } = {}) {
   const c = await b.newContext({ viewport: { width: 1280, height: 900 }, locale: 'es-PE', timezoneId: 'America/Lima', geolocation: UBICACION, permissions: ['geolocation'], ...opciones });
   await c.addInitScript(([s, id, pedido]) => {
@@ -61,6 +62,7 @@ async function conSesion(sesion, nombre, email, { recordar = null, ...opciones }
   }, [sesionDelFrontend(sesion, { nombre, email }), sesion.usuarioId, recordar]);
   const p = await c.newPage();
   errores.push(vigilarErrores(p));
+  sinRespuesta.push(vigilarPendientes(p));
   return p;
 }
 const toast = (p, t) => p.locator('.toast', { hasText: t }).first().waitFor({ timeout: 40000 });
@@ -292,7 +294,9 @@ function limpiar() {
 try {
   await todo();
 } catch (error) {
+  const pendientes = sinRespuesta.flatMap((leer) => leer());
   ok('la prueba llegó hasta el final', false, String(error.stack || error).slice(0, 380));
+  console.log(`   Sin respuesta: ${pendientes.join(' · ') || 'ninguna petición'}`);
   if (process.env.CAPTURAS) for (const [i, p] of b.contexts().flatMap((c) => c.pages()).entries()) await p.screenshot({ path: `${process.env.CAPTURAS}/fallo_${i}.png` }).catch(() => {});
 } finally {
   await b.close();
