@@ -60,7 +60,9 @@ function GananciaReal() {
   const vendidos = useQuery({ queryKey: ['productor', 'ventas', MESES_GANANCIA_REAL], queryFn: () => ventas.mias(MESES_GANANCIA_REAL) });
   const condiciones = useQuery({ queryKey: ['condiciones-pago'], queryFn: pagos.condiciones, staleTime: Infinity, retry: false });
   if (misProductos.isLoading || registros.isLoading || recojos.isLoading || vendidos.isLoading || condiciones.isLoading) return <SkeletonFilas cantidad={2} />;
-  if (vendidos.isError || misProductos.isError) return <p className="muted">No se pudo calcular: {((vendidos.error ?? misProductos.error) as Error)?.message || 'inténtalo de nuevo más tarde'}.</p>;
+  // Sin los registros o los recojos faltarían costos, y saldría una ganancia mayor que la real.
+  const fallo = [vendidos, misProductos, registros, recojos].find((c) => c.isError);
+  if (fallo) return <p className="muted">No se pudo calcular: {(fallo.error as Error)?.message || 'inténtalo de nuevo más tarde'}.</p>;
   const comision = (condiciones.data?.comision_plataforma_porcentaje ?? 10) / 100;
   const filas = filasDeGanancia(misProductos.data ?? [], registros.data ?? [], vendidos.data?.productos ?? [], recojos.data ?? [], comision);
   if (!filas.length) return <p className="muted">Cuando completes una cosecha, aquí verás cuánto ganaste con ella: en ChakraShop y por tu cuenta.</p>;
@@ -68,7 +70,7 @@ function GananciaReal() {
   const signo = (v: number) => (v >= 0 ? 'ganancia-positiva' : 'ganancia-negativa');
   return (
     <>
-      <div className="tabla-wrap">
+      <div className="tabla-wrap ganancia-real-caja">
         <table className="tabla-simple tabla-numerica tabla-ganancia-real">
           <caption className="sr-only">Ganancia real de cada cosecha, en soles</caption>
           <thead><tr><th scope="col">Cosecha</th><th scope="col" className="num">En ChakraShop</th><th scope="col" className="num">Por mi cuenta</th><th scope="col" className="num">Costos</th><th scope="col" className="num">Ganancia real</th></tr></thead>
@@ -83,17 +85,17 @@ function GananciaReal() {
                     <span className="celda-titulo">{f.p.nombre}</span>
                     <span className="celda-sub">{f.p.cantidad_cosechada != null ? `${palabrasDelProducto(f.p, registros.data).resumenCuanto} ${cantidadCon(Number(f.p.cantidad_cosechada), unidad)} · ` : ''}{NOMBRE_ESTADO_PRODUCTO[f.p.estado] ?? f.p.estado}</span>
                   </th>
-                  <td className="num">{formatearMoneda(f.neto)}<span className="celda-sub">{f.bruto > 0 ? `de ${formatearMoneda(f.bruto)} vendidos` : f.p.estado === 'cerrado' ? 'no se publicó' : 'aún sin ventas'}</span></td>
-                  <td className="num">{vendidoFuera > 0 ? formatearMoneda(f.fuera) : '—'}<span className="celda-sub">{vendidoFuera > 0 ? `${cantidadCon(vendidoFuera, unidad)}${sinPrecio > 0 ? ` (${cantidadCon(sinPrecio, unidad)} sin precio)` : ''}` : 'nada anotado'}</span></td>
-                  <td className="num">{formatearMoneda(f.costo)}{f.recojo > 0 && <span className="celda-sub">{f.sinGastos ? 'solo el recojo' : `con ${formatearMoneda(f.recojo)} de recojo`}</span>}{f.sinGastos && <span className="celda-sub">no anotaste tus gastos</span>}</td>
-                  <td className="num"><strong className={signo(f.ganancia)}>{formatearMoneda(f.ganancia)}</strong>{f.sinGastos && <span className="celda-sub">sin restar tus gastos</span>}</td>
+                  <td className="num" data-titulo="En ChakraShop">{formatearMoneda(f.neto)}<span className="celda-sub">{f.bruto > 0 ? `de ${formatearMoneda(f.bruto)} vendidos` : f.p.estado === 'cerrado' ? 'no se publicó' : 'aún sin ventas'}</span></td>
+                  <td className="num" data-titulo="Por mi cuenta">{vendidoFuera > 0 ? formatearMoneda(f.fuera) : '—'}<span className="celda-sub">{vendidoFuera > 0 ? `${cantidadCon(vendidoFuera, unidad)}${sinPrecio > 0 ? ` (${cantidadCon(sinPrecio, unidad)} sin precio)` : ''}` : 'nada anotado'}</span></td>
+                  <td className="num" data-titulo="Costos">{formatearMoneda(f.costo)}{f.recojo > 0 && <span className="celda-sub">{f.sinGastos ? 'solo el recojo' : `con ${formatearMoneda(f.recojo)} de recojo`}</span>}{f.sinGastos && <span className="celda-sub">no anotaste tus gastos</span>}</td>
+                  <td className="num" data-titulo="Ganancia real"><strong className={signo(f.ganancia)}>{formatearMoneda(f.ganancia)}</strong>{f.sinGastos && <span className="celda-sub">sin restar tus gastos</span>}</td>
                 </tr>
               );
             })}
           </tbody>
           {filas.length > 1 && (
             <tfoot>
-              <tr><th scope="row">Total</th><td className="num">{formatearMoneda(suma('neto'))}</td><td className="num">{formatearMoneda(suma('fuera'))}</td><td className="num">{formatearMoneda(suma('costo'))}</td><td className="num"><strong className={signo(suma('ganancia'))}>{formatearMoneda(suma('ganancia'))}</strong></td></tr>
+              <tr><th scope="row">Total</th><td className="num" data-titulo="En ChakraShop">{formatearMoneda(suma('neto'))}</td><td className="num" data-titulo="Por mi cuenta">{formatearMoneda(suma('fuera'))}</td><td className="num" data-titulo="Costos">{formatearMoneda(suma('costo'))}</td><td className="num" data-titulo="Ganancia real"><strong className={signo(suma('ganancia'))}>{formatearMoneda(suma('ganancia'))}</strong></td></tr>
             </tfoot>
           )}
         </table>

@@ -174,6 +174,11 @@ async function recorrer() {
   await esperarToast('Listo: vendiste todo por tu cuenta.');
   await tarjeta.waitFor({ state: 'detached', timeout: 15000 });
   ok('salió de sus borradores', true);
+  await p.goto(`${BASE}/productor/economia`, { waitUntil: 'domcontentloaded' });
+  const fila = p.locator('.tabla-ganancia-real tbody tr', { hasText: 'Vendido todo por mi cuenta' }).first(); // la más nueva va primero
+  await fila.waitFor({ timeout: 20000 });
+  ok('en Economía: no se publicó, lo que cobró y que no resta los gastos que no anotó', (await contiene(fila, 'no se publicó')) && (await contiene(fila, 'S/ 1400.00')) && await contiene(fila, 'sin restar tus gastos'), await texto(fila));
+  ok('y su ganancia se ve sin deslizar la tabla', await p.locator('.ganancia-real-caja').evaluate((c) => c.scrollWidth <= c.clientWidth + 1));
   await p.goto(`${BASE}/productor/productos`, { waitUntil: 'domcontentloaded' });
   const cerrada = p.locator(`.productor-card-cerrada[data-producto-id="${producto.id}"]`);
   await cerrada.waitFor({ timeout: 20000 });
