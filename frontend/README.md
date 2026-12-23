@@ -57,7 +57,7 @@ ancho de un celular. Necesita internet (teselas de Esri) y deja capturas en `e2e
 contorno, donde la cadena sella la frase de los km de siempre, y con un contorno temporal en CH-01, donde sella la frase
 de la geocerca por polígono y no la de los km. Al terminar, también si falla, quita el contorno temporal y borra los
 borradores que creó; deja una siembra cosechada por cada caso. `CONSERVAR_BORRADORES=1` deja los borradores, que es lo
-que necesita `e2e:borrador` para tener uno que publicar. `ANCHO=390` lo corre con el ancho de un celular.
+que necesita `e2e:borrador` para tener uno que publicar (toma uno de la última hora; otro, solo con `BORRADOR=<id>`). `ANCHO=390` lo corre con el ancho de un celular.
 
 `e2e:ya-coseche` registra con «Ya coseché» una cosecha sin su siembra (foto obligatoria; fecha de hasta un año atrás y
 nunca futura) y, en su borrador, la reparte entre las tres opciones de «¿Cómo vendes tu cosecha?»: anota ventas por su
