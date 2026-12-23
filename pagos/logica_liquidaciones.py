@@ -7,20 +7,30 @@ reintento_liquidaciones.py.
 """
 import os
 import json
+import logging
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 import httpx
-from sqlalchemy import exists
+from sqlalchemy import and_, exists, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import models
 
+logger = logging.getLogger("pagos.logica_liquidaciones")
+
 PRODUCTOS_URL = os.getenv("PRODUCTOS_URL", "http://localhost:8002")
 # 10% para la plataforma, 90% neto para el beneficiario — ver Liquidacion en models.py. Mismo
 # porcentaje para cualquier tipo de beneficiario (productor o repartidor).
 COMISION_PLATAFORMA_PORCENTAJE = Decimal("0.10")
+CONCEPTO_ENVIO = "envio"  # el envío que cobra el agricultor cuando entrega él mismo (ver Liquidacion.concepto)
+
+
+def es_la_venta_del_agricultor():
+    """La condición SQL de la liquidación de una venta: la del agricultor sin concepto (con "envio" es lo que cobra por
+    llevarla él mismo)."""
+    return and_(models.Liquidacion.beneficiario_tipo == "productor", models.Liquidacion.concepto.is_(None))
 
 
 def calcular_comision_y_neto(monto_bruto: Decimal):
@@ -50,7 +60,13 @@ def crear_liquidaciones(db: Session, pago: models.Pago):
     reintenta cada INTERVALO_SEGUNDOS, sin límite de reintentos: Productos eventualmente va a
     estar arriba de nuevo), no uno que amerite ocultar el cobro. No hace su propio commit: quien
     llama decide cuándo.
+
+    Un pedido que entrega el propio agricultor no se liquida al pagarse sino al entregarse
+    (_liquidar_venta_directa): se decide aquí, que es por donde pasan todos los que la llaman.
     """
+    if pago.es_directo:
+        _liquidar_venta_directa(db, pago)
+        return
     items = json.loads(pago.items) if pago.items else []
     if not items:
         return
@@ -92,6 +108,54 @@ def crear_liquidaciones(db: Session, pago: models.Pago):
         ))
 
 
+def _liquidar_venta_directa(db: Session, pago: models.Pago) -> None:
+    """Un pedido que entrega el propio agricultor («En ChakraShop, lo entrego yo»): la venta y el envío que pagó el
+    comprador son los dos para él, cada uno con su comisión. Recién cuando lo entrega (decisión del usuario 2026-12-21):
+    hasta entonces un plazo vencido le devuelve todo al comprador, así que antes de la entrega no hace nada, la llame
+    quien la llame (el cobro, la conciliación, el admin o el reintento).
+
+    Con la fila del pago bloqueada, la misma que cambia una devolución: un pedido se liquida o se devuelve, nunca las dos
+    cosas, y si dos réplicas lo intentan a la vez, la segunda ya ve lo que hizo la primera. Lo que debe por recojos se
+    descuenta de la venta, en el mismo commit; del envío no, porque se le dice que sale de lo que gane al vender."""
+    pago = db.query(models.Pago).filter(models.Pago.id == pago.id).with_for_update().populate_existing().one()
+    entregado = db.query(models.EntregaPedido.pedido_id).filter(models.EntregaPedido.pedido_id == pago.pedido_id).first()
+    if entregado is None:
+        return
+    if pago.estado != "aprobado":
+        logger.error("Pedido %s: el agricultor lo entregó con el pago en '%s': no se le liquida. Revisar a mano",
+                     pago.pedido_id, pago.estado)
+        return
+    if db.query(models.Liquidacion.id).filter(models.Liquidacion.pedido_id == pago.pedido_id,
+                                              es_la_venta_del_agricultor()).first():
+        return
+    ahora = datetime.utcnow()
+
+    def liquidar(monto, concepto=None):
+        monto_bruto, comision, monto_neto = calcular_comision_y_neto(monto)
+        descuento = Decimal("0") if concepto else _cobrar_recojos_pendientes(db, pago.productor_id, monto_neto)
+        db.add(models.Liquidacion(
+            pedido_id=pago.pedido_id, beneficiario_tipo="productor", beneficiario_id=pago.productor_id,
+            monto_bruto=monto_bruto, comision_plataforma=comision, monto_neto=monto_neto - descuento,
+            descuento_recojo=descuento or None, concepto=concepto, estado="pendiente",
+            fecha_creacion=ahora, fecha_limite=ahora + timedelta(hours=24),
+        ))
+
+    liquidar(sum((Decimal(str(item["precio_unitario"])) * item["cantidad"] for item in json.loads(pago.items or "[]")),
+                 Decimal("0")))
+    if pago.costo_envio:
+        liquidar(Decimal(str(pago.costo_envio)), CONCEPTO_ENVIO)
+
+
+def liquidar_al_entregar(db: Session, pedido_id) -> None:
+    """Al llegar la entrega de un pedido (rabbitmq_consumer.py): si lo llevó el propio agricultor, su venta y su envío se
+    liquidan ahora. Las de un pedido del almacén ya existen desde que se pagó. Si falla, lo retoma el reintento."""
+    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id,
+                                        models.Pago.origen == models.ORIGEN_DIRECTO).first()
+    if pago is not None:
+        crear_liquidaciones(db, pago)
+        db.commit()
+
+
 def _cobrar_recojos_pendientes(db: Session, productor_id, disponible: Decimal) -> Decimal:
     """Descuenta de esta venta lo que el productor debe por recojos de sus cosechas (los más antiguos primero), sin
     dejar la liquidación en negativo; lo que no alcanza se cobra de la siguiente. Bloquea las deudas (FOR UPDATE) para que
@@ -119,7 +183,7 @@ def _cobrar_recojos_pendientes(db: Session, productor_id, disponible: Decimal) -
 def crear_liquidacion_recojo(db: Session, recojo_id, repartidor_id, productor_id, producto_id, costo) -> None:
     """El recojo de una cosecha ya pesada en el almacén: el repartidor cobra como en un envío (el costo menos la comisión
     de la plataforma) y el productor queda debiendo el costo, que se le descuenta de sus siguientes ventas. Idempotente
-    por recojo_id (UniqueConstraint de la liquidación y unique del descuento): un reintento no cobra dos veces.
+    por recojo_id (la clave única de la liquidación y la del descuento): un reintento no cobra dos veces.
 
     Sin repartidor (H8: transporte contratado por el admin, al que se le paga por fuera) solo se anota lo que debe el
     productor: el flete acordado."""
@@ -161,8 +225,8 @@ def crear_liquidacion_repartidor(db: Session, pedido_id: str, repartidor_id: str
     ubicación del almacén al crear el pedido originalmente (ver calcular_costo_envio en
     pedidos/main.py).
 
-    Idempotente por construcción: el mismo UniqueConstraint(pedido_id, beneficiario_tipo,
-    beneficiario_id) de Liquidacion que ya usa crear_liquidaciones es quien de verdad evita un
+    Idempotente por construcción: la misma clave única (pedido_id, beneficiario_tipo,
+    beneficiario_id, concepto) de Liquidacion que ya usa crear_liquidaciones es quien de verdad evita un
     duplicado si Transporte reintenta tras un fallo de red que sí había llegado a completarse acá
     — se traduce ese choque en un no-op silencioso, no en un error: un reintento
     exitoso-pero-tarde no es una falla del lado de Transporte, mismo criterio que
@@ -188,13 +252,19 @@ def crear_liquidacion_repartidor(db: Session, pedido_id: str, repartidor_id: str
 
 
 def pagos_sin_liquidaciones(db: Session):
-    """Pago "aprobado" que todavía no tiene ninguna Liquidacion asociada — la usan tanto el job
+    """Pago "aprobado" al que le falta liquidar la venta — la usan tanto el job
     de reintento (reintento_liquidaciones.py) como GET /pagos/sin-liquidaciones (main.py), para
-    no duplicar el mismo query en dos lugares."""
-    ya_tiene_liquidacion = exists().where(models.Liquidacion.pedido_id == models.Pago.pedido_id)
+    no duplicar el mismo query en dos lugares.
+
+    Se mira la venta del agricultor y no cualquier liquidación: si la suya había fallado y el
+    repartidor ya entregó, la del repartidor hacía creer que el pedido estaba liquidado. Un pedido que
+    entrega el propio agricultor no falta mientras no lo entregue: se liquida recién ahí."""
+    ya_liquidada = exists().where(models.Liquidacion.pedido_id == models.Pago.pedido_id, es_la_venta_del_agricultor())
+    entregado = exists().where(models.EntregaPedido.pedido_id == models.Pago.pedido_id)
+    del_almacen = or_(models.Pago.origen.is_(None), models.Pago.origen != models.ORIGEN_DIRECTO)
     return (
         db.query(models.Pago)
-        .filter(models.Pago.estado == "aprobado", ~ya_tiene_liquidacion)
+        .filter(models.Pago.estado == "aprobado", ~ya_liquidada, or_(del_almacen, entregado))
         .order_by(models.Pago.fecha_creacion.asc())
         .all()
     )

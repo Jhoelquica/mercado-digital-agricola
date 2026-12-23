@@ -5,7 +5,8 @@ hasta el domingo se paga el lunes, por Yape (hasta S/ 500 por operación) o por 
 - repartidor: su liquidación nace cuando entrega (o deja el pedido en la agencia) o cuando el recojo llega al almacén, así
   que se puede cobrar desde que existe;
 - agricultor: su liquidación nace cuando el comprador paga, pero se cobra recién cuando el pedido se entrega (o queda en
-  la agencia de la ciudad del comprador): antes, el pedido todavía se puede cancelar y devolver (ver EntregaPedido).
+  la agencia de la ciudad del comprador): antes, el pedido todavía se puede cancelar y devolver (ver EntregaPedido). Si lo
+  entrega él mismo, su venta y su envío nacen con la entrega y se cobran desde ese momento.
 Este módulo solo decide qué se puede cobrar y cuándo se paga; las rutas están en main.py.
 """
 from datetime import date, datetime, timedelta
@@ -53,9 +54,9 @@ def estado_de_cobro(liquidacion, entregas: dict) -> str:
 
 
 def concepto_de(liquidacion) -> str:
-    """venta (agricultor) | envio | recojo (repartidor)"""
+    """venta (agricultor) | envio (repartidor, o el agricultor que entrega él mismo) | recojo (repartidor)"""
     if liquidacion.beneficiario_tipo == "productor":
-        return "venta"
+        return liquidacion.concepto or "venta"
     return "recojo" if liquidacion.concepto == "recojo" else "envio"
 
 

@@ -438,12 +438,14 @@ def comprobar_conciliacion(consultar, donde, contexto):
 
 # Garantías en la base: los índices únicos y las reglas (CHECK) que las migraciones de cada servicio crean al arrancar
 # (<servicio>/migraciones.py). Si una migración no pudo (datos que ya la violan), el servicio arranca igual y la base deja de
-# impedir lo que garantiza el índice: un segundo pedido sin pagar del mismo comprador, dos pagos de un pedido o un cargo de
-# Culqi asignado a dos pagos. Por eso es FALLA.
+# impedir lo que garantiza el índice: un segundo pedido sin pagar del mismo comprador, dos pagos de un pedido, un cargo de
+# Culqi asignado a dos pagos o la misma ganancia liquidada dos veces. Por eso es FALLA.
 INDICES_DE_GARANTIA = {
     "pedidos": ("uq_pedidos_pendiente_por_comprador",),
+    # La última, desde el 2026-12-22 con el concepto: el agricultor que entrega él mismo cobra la venta y el envío del mismo
+    # pedido, cada uno una sola vez.
     "pagos": ("uq_pagos_pedido_id", "uq_pagos_culqi_charge_id", "uq_pagos_culqi_charge_id_saldo",
-              "uq_intentos_pago_cargo_cobro"),
+              "uq_intentos_pago_cargo_cobro", "uq_liquidacion_pedido_beneficiario_concepto"),
     # Un retiro pendiente por producto (etapa 1) y, en la cadena, un bloque por índice y un sello por retiro (etapa 2).
     # Etapa 2 («En ChakraShop, lo entrego yo»): una oferta directa por producto y un solo envío en camino al almacén por
     # producto.
@@ -469,8 +471,8 @@ def comprobar_indices(consultar, donde):
         return registrar("FALLA", f"{donde}: índices y reglas de las garantías", f"no se pudieron leer: {error}")
     total = sum(len(indices) for indices in INDICES_DE_GARANTIA.values())
     comprobar(f"{donde}: índices y reglas de las garantías (un pendiente por comprador, un pago por pedido, un cargo por "
-              "pago, un retiro pendiente por producto, una oferta directa y un envío en camino por producto, un sello por "
-              "referencia en la cadena, las siembras separadas de las cosechas sin siembra)",
+              "pago, una liquidación por concepto, un retiro pendiente por producto, una oferta directa y un envío en camino "
+              "por producto, un sello por referencia en la cadena, las siembras separadas de las cosechas sin siembra)",
               not faltan, f"{total} de {total}", "faltan: " + ", ".join(faltan))
 
 

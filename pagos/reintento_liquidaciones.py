@@ -9,12 +9,18 @@ pero sin liquidaciones — este job los va reintentando hasta que Productos vuel
 límite de reintentos ni backoff: es un caso borde poco probable (Productos normalmente está
 arriba) y esa infraestructura sería sobre-ingeniería acá.
 
+Un pedido que entrega el propio agricultor se liquida al entregarse: hasta entonces no le falta nada y este job no lo
+toca (pagos_sin_liquidaciones no lo trae y crear_liquidaciones tampoco lo liquidaría). Si la liquidación falló justo al
+entregar, la retoma como a los demás.
+
 Reutiliza EXACTAMENTE crear_liquidaciones/pagos_sin_liquidaciones de logica_liquidaciones.py — no
 hay lógica de cálculo ni de query duplicada acá, solo el bucle que decide CUÁNDO reintentar.
 """
 import time
 import threading
 import logging
+
+from sqlalchemy.exc import IntegrityError
 
 from comun.database import SessionLocal
 from logica_liquidaciones import crear_liquidaciones, pagos_sin_liquidaciones
@@ -25,7 +31,7 @@ logger = logging.getLogger("pagos.reintento_liquidaciones")
 
 
 def reintentar_liquidaciones_pendientes(db):
-    """Un ciclo completo: busca los pagos "aprobado" sin Liquidacion y reintenta
+    """Un ciclo completo: busca los pagos "aprobado" con la venta sin liquidar y reintenta
     crear_liquidaciones() para cada uno — si uno sigue fallando, no interrumpe el procesamiento
     de los demás (cada intento tiene su propio try/except y su propio commit/rollback)."""
     pendientes = pagos_sin_liquidaciones(db)
@@ -39,6 +45,9 @@ def reintentar_liquidaciones_pendientes(db):
         try:
             crear_liquidaciones(db, pago)
             db.commit()
+            resueltos += 1
+        except IntegrityError:  # otra réplica la creó a la vez: la clave única dejó pasar solo una
+            db.rollback()
             resueltos += 1
         except Exception:
             db.rollback()

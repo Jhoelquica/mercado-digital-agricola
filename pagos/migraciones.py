@@ -1,5 +1,6 @@
-"""Migraciones propias de Pagos: asegurar_indice_unico_de_pagos, el índice único de pagos.pedido_id, y
-asegurar_indices_de_cargos, los del id del cargo de Culqi (create_all no agrega índices a una tabla que ya existe).
+"""Migraciones propias de Pagos: asegurar_indice_unico_de_pagos, el índice único de pagos.pedido_id;
+asegurar_indices_de_cargos, los del id del cargo de Culqi, y asegurar_clave_de_liquidaciones, la clave de las
+liquidaciones con el concepto (create_all no agrega índices a una tabla que ya existe).
 
 La de las columnas nuevas de una tabla que ya existe es común: agregar_columnas_faltantes, en comun/migraciones.py.
 """
@@ -49,3 +50,42 @@ def asegurar_indices_de_cargos(engine) -> list:
                              "resolverlo a mano; mientras tanto la base no lo impide.", nombre)
             faltan.append(nombre)
     return faltan
+
+
+CLAVE_DE_LIQUIDACIONES = "uq_liquidacion_pedido_beneficiario_concepto"
+CLAVE_ANTERIOR_DE_LIQUIDACIONES = "uq_liquidacion_pedido_beneficiario"
+
+
+def asegurar_clave_de_liquidaciones(engine) -> bool:
+    """2026-12-22: la clave única de una liquidación suma el concepto, para que el agricultor que entrega él mismo cobre la
+    venta y el envío del mismo pedido (la de antes era pedido + beneficiario y solo dejaba una). Se crea la nueva y se
+    quita la anterior en la misma transacción: la tabla nunca queda sin garantía. Una réplica de antes sigue bien con la
+    nueva: las liquidaciones sin concepto siguen siendo una por pedido y beneficiario.
+
+    Idempotente, y con varias réplicas arrancando a la vez pasa una por vez. Nunca lanza. Devuelve si la clave nueva
+    quedó puesta."""
+    try:
+        with engine.begin() as conexion:
+            conexion.execute(text("SELECT pg_advisory_xact_lock(hashtext(:clave))"), {"clave": CLAVE_DE_LIQUIDACIONES})
+            falta_la_nueva = conexion.execute(text("SELECT to_regclass(:nueva) IS NULL"),
+                                              {"nueva": CLAVE_DE_LIQUIDACIONES}).scalar()
+            sigue_la_anterior = conexion.execute(text(
+                "SELECT count(*) > 0 FROM pg_constraint WHERE conname = :anterior AND conrelid = to_regclass('liquidaciones')"),
+                {"anterior": CLAVE_ANTERIOR_DE_LIQUIDACIONES}).scalar()
+            if falta_la_nueva or sigue_la_anterior:  # un arranque normal no bloquea nada
+                # De una vez el bloqueo que pide quitar la anterior: tomarlo después de crear el índice podría cruzarse
+                # con una liquidación que otra réplica está guardando.
+                conexion.execute(text("LOCK TABLE liquidaciones IN ACCESS EXCLUSIVE MODE"))
+                conexion.execute(text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {CLAVE_DE_LIQUIDACIONES} ON liquidaciones "
+                    "(pedido_id, beneficiario_tipo, beneficiario_id, coalesce(concepto, ''))"))
+                conexion.execute(text(
+                    f"ALTER TABLE liquidaciones DROP CONSTRAINT IF EXISTS {CLAVE_ANTERIOR_DE_LIQUIDACIONES}"))
+    except Exception:
+        logger.exception("No se pudo poner la clave única %s en liquidaciones: mientras tanto sigue la anterior, y un "
+                         "agricultor que entrega él mismo no puede cobrar la venta y el envío del mismo pedido.",
+                         CLAVE_DE_LIQUIDACIONES)
+        return False
+    if sigue_la_anterior:
+        logger.warning("Migración: la clave única de liquidaciones ahora incluye el concepto (%s)", CLAVE_DE_LIQUIDACIONES)
+    return True

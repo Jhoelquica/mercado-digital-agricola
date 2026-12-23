@@ -41,7 +41,7 @@ from logica_liquidaciones import COMISION_PLATAFORMA_PORCENTAJE
 import logica_cobros
 from reintento_liquidaciones import lanzar_reintento_liquidaciones_en_hilo
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import asegurar_indice_unico_de_pagos, asegurar_indices_de_cargos
+from migraciones import asegurar_clave_de_liquidaciones, asegurar_indice_unico_de_pagos, asegurar_indices_de_cargos
 from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MUY_GRANDE
 from minio_client import subir_constancia, leer_constancia
 from fastapi.responses import JSONResponse
@@ -80,6 +80,7 @@ Base.metadata.create_all(bind=engine)
 agregar_columnas_faltantes(engine, Base)
 asegurar_indice_unico_de_pagos(engine)
 asegurar_indices_de_cargos(engine)  # un cargo de Culqi nunca se asigna a dos pagos
+asegurar_clave_de_liquidaciones(engine)  # el agricultor que entrega él mismo cobra la venta y el envío del mismo pedido
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 app = FastAPI()
@@ -129,8 +130,9 @@ def _cantidades_base_por_producto(items_json) -> dict:
 HTTP_REINTENTABLES = {502, 503, 504}
 
 
-def _reponer_en_productos(client, producto_id, cantidad: int) -> tuple[str, str | None]:
-    """Le pide a Productos sumar `cantidad` al stock. Devuelve (estado, error):
+def _reponer_en_productos(client, producto_id, cantidad: int, origen: str | None) -> tuple[str, str | None]:
+    """Le pide a Productos sumar `cantidad` al stock de donde salió: el del almacén o el de la oferta directa del
+    agricultor (ver Pago.origen; sin origen es del almacén). Devuelve (estado, error):
     - "devuelta": Productos la sumó.
     - "pendiente": seguro NO llegó (no se pudo conectar, o 502/503/504): se puede reintentar.
     - "dudosa": pudo haber llegado (se cortó esperando la respuesta, u otra respuesta): no se reintenta, porque
@@ -138,7 +140,7 @@ def _reponer_en_productos(client, producto_id, cantidad: int) -> tuple[str, str 
     try:
         resp = client.post(
             f"{PRODUCTOS_URL}/productos/{producto_id}/stock/reponer",
-            json={"cantidad": cantidad},
+            json={"cantidad": cantidad, "origen": origen or models.ORIGEN_ALMACEN},
             headers={"X-Servicio-Secreto": PAGOS_A_PRODUCTOS_SECRETO},
             timeout=5,
         )
@@ -151,10 +153,13 @@ def _reponer_en_productos(client, producto_id, cantidad: int) -> tuple[str, str 
     return ("pendiente" if resp.status_code in HTTP_REINTENTABLES else "dudosa"), f"HTTP {resp.status_code}"
 
 
-def compensar_stock(items_json: str, pedido_id=None) -> dict:
+def compensar_stock(items_json: str, pedido_id=None, *, origen: str | None) -> dict:
     """Devuelve a Productos el stock reservado por un pedido, en la MISMA unidad y con el mismo redondeo con que
     se descontó (suma por producto, redondeada hacia arriba). Antes se devolvía la cantidad en la unidad que
     eligió el comprador: 3 sacos de 10 kg descontaban 30 kg y devolvían 3.
+
+    `origen` es el del pago (ver Pago.origen) y no tiene valor por defecto a propósito: lo que era del agricultor no puede
+    terminar en el stock del almacén porque alguien olvidó decirlo.
 
     Lo que no entra a la primera queda anotado en devoluciones_stock (ver models.DevolucionStock) y el ciclo de
     vencimientos lo reintenta: antes solo quedaba un print y el stock se perdía (pedido de maíz del 2026-10-17).
@@ -168,7 +173,7 @@ def compensar_stock(items_json: str, pedido_id=None) -> dict:
     with httpx.Client() as client:
         for producto_id, cantidad in cantidades.items():
             reponer = math.ceil(cantidad)
-            estado, error = _reponer_en_productos(client, producto_id, reponer)
+            estado, error = _reponer_en_productos(client, producto_id, reponer, origen)
             resultado[producto_id] = estado
             if estado == "devuelta":
                 print(f"[Pagos] Stock repuesto: {reponer} de {producto_id}")
@@ -176,7 +181,7 @@ def compensar_stock(items_json: str, pedido_id=None) -> dict:
             logger.error("No se pudo devolver %s de %s a Productos (%s): queda %s%s", reponer, producto_id, error, estado,
                          ", se reintenta" if estado == "pendiente" else "; revisar a mano")
             por_anotar.append(models.DevolucionStock(pedido_id=pedido_id, producto_id=str(producto_id), cantidad=reponer,
-                                                     estado=estado, intentos=1, ultimo_error=error))
+                                                     origen=origen, estado=estado, intentos=1, ultimo_error=error))
     if por_anotar:
         db = SessionLocal()
         try:
@@ -207,7 +212,7 @@ def reintentar_devoluciones_pendientes(db: Session) -> int:
             if fila is None:
                 db.rollback()
                 continue
-            estado, error = _reponer_en_productos(client, fila.producto_id, fila.cantidad)
+            estado, error = _reponer_en_productos(client, fila.producto_id, fila.cantidad, fila.origen)
             fila.estado, fila.ultimo_error, fila.intentos = estado, error, (fila.intentos or 0) + 1
             if estado == "devuelta":
                 fila.fecha_devuelta = datetime.utcnow()
@@ -220,10 +225,11 @@ def reintentar_devoluciones_pendientes(db: Session) -> int:
     return devueltas
 
 
-def reservar_stock(items_json: str):
+def reservar_stock(items_json: str, *, origen: str | None):
     """Vuelve a descontar el stock de un pedido cuyo pago se rechazó (al rechazarse se devolvió) justo antes de
     reintentar el cobro: sin esto, un reintento que sale bien cobra un pedido cuyo stock ya se devolvió y quizá se
-    vendió a otro. Todo o nada, en una sola llamada a Productos (que exige que los productos sigan disponibles)."""
+    vendió a otro. Todo o nada, en una sola llamada a Productos (que exige que los productos sigan disponibles) y del
+    mismo lugar de donde salió (`origen`, como en compensar_stock)."""
     cantidades = _cantidades_base_por_producto(items_json)
     if not cantidades:
         raise HTTPException(
@@ -234,7 +240,8 @@ def reservar_stock(items_json: str):
         with httpx.Client() as client:
             resp = client.post(
                 f"{PRODUCTOS_URL}/productos/interno/descontar-stock-lote",
-                json={"lineas": [{"producto_id": producto_id, "cantidad": cantidad} for producto_id, cantidad in cantidades.items()]},
+                json={"lineas": [{"producto_id": producto_id, "cantidad": cantidad} for producto_id, cantidad in cantidades.items()],
+                      "origen": origen or models.ORIGEN_ALMACEN},
                 headers={"X-Servicio-Secreto": PAGOS_A_PRODUCTOS_SECRETO},
                 timeout=5,
             )
@@ -298,7 +305,7 @@ def condiciones_de_pago():
 
 @app.get("/pagos/sin-liquidaciones")
 def listar_pagos_sin_liquidaciones(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("admin"))):
-    """Pagos "aprobado" que todavía no tienen ninguna Liquidacion — normalmente el job de fondo
+    """Pagos "aprobado" con la venta del agricultor sin liquidar — normalmente el job de fondo
     (reintento_liquidaciones.py) los resuelve solo cada INTERVALO_SEGUNDOS, pero el Admin puede
     querer verlo en cualquier momento (ej. si Productos lleva caído más que ese intervalo). Sin
     endpoint de reintento manual: el hilo ya lo cubre, no hace falta uno aparte.
@@ -378,9 +385,15 @@ def liquidar_repartidor(
     reintento si la primera llamada falló) — mismo espíritu que crear_liquidaciones, pero para el
     repartidor: acá el monto ya viene resuelto (costo_envio), no hace falta ninguna llamada
     cruzada para calcularlo. Ver el docstring de crear_liquidacion_repartidor sobre por qué esto
-    responde 200 incluso ante un duplicado (idempotente vía UniqueConstraint, no un 409)."""
+    responde 200 incluso ante un duplicado (idempotente por la clave única, no un 409).
+
+    Un pedido que entrega el propio agricultor responde 409: su envío se le liquida a él al entregarlo
+    (logica_liquidaciones), y un mismo envío no se paga dos veces."""
     if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PAGOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
+    if db.query(models.Pago.id).filter(models.Pago.pedido_id == datos.pedido_id,
+                                       models.Pago.origen == models.ORIGEN_DIRECTO).first():
+        raise HTTPException(status_code=409, detail="Este pedido lo entrega el agricultor: el envío es suyo, no de un repartidor.")
 
     crear_liquidacion_repartidor(db, datos.pedido_id, datos.repartidor_id, datos.costo_envio)
     return {"mensaje": "Liquidación de repartidor registrada"}
@@ -446,7 +459,7 @@ def vencer_pagos_sin_pagar(db: Session, ahora=None) -> int:
     db.commit()
     sin_devolver = 0
     for pago in vencidos:
-        resultado = compensar_stock(pago.items, pedido_id=pago.pedido_id) or {}
+        resultado = compensar_stock(pago.items, pedido_id=pago.pedido_id, origen=pago.origen) or {}
         sin_devolver += sum(1 for estado in resultado.values() if estado != "devuelta")
     if vencidos and sin_devolver:
         logger.warning("Vencieron %d pedido(s) sin pagar: %d devolución(es) de stock quedaron anotadas para reintentar",
@@ -479,8 +492,11 @@ def _aplicar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=N
     - total: aprobado y pago_confirmado (Pedidos lo confirma y Transporte crea el envío);
     - adelanto: el pedido se confirma y sube al camión (pago_confirmado con adelanto=True); las liquidaciones esperan al
       saldo, porque el pedido todavía no está pagado entero;
-    - saldo: aprobado y saldo_pagado (el chofer ya puede descargar)."""
+    - saldo: aprobado y saldo_pagado (el chofer ya puede descargar).
+    pago_confirmado dice de dónde sale el pedido: uno que entrega el propio agricultor no se le propone a un repartidor,
+    aunque en ese momento Pedidos no le conteste a Transporte."""
     ahora = datetime.utcnow()
+    origen = pago.origen or models.ORIGEN_ALMACEN
     pago.parte_en_revision = None
     if parte == "adelanto":
         pago.estado = "adelanto_pagado"
@@ -489,7 +505,7 @@ def _aplicar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=N
         pago.culqi_charge_id = cargo_id or pago.culqi_charge_id
         registrar_evento(db, "pago_confirmado", {"pedido_id": str(pago.pedido_id), "adelanto": True,
                                                  "monto": _dinero(monto_de(pago, "adelanto")),
-                                                 "saldo": _dinero(monto_de(pago, "saldo"))})
+                                                 "saldo": _dinero(monto_de(pago, "saldo")), "origen": origen})
     elif parte == "saldo":
         pago.estado = "aprobado"
         pago.metodo_saldo = metodo
@@ -500,12 +516,14 @@ def _aplicar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=N
         pago.estado = "aprobado"
         pago.metodo = metodo
         pago.culqi_charge_id = cargo_id or pago.culqi_charge_id
-        registrar_evento(db, "pago_confirmado", {"pedido_id": str(pago.pedido_id), "monto": _dinero(pago.monto)})
+        registrar_evento(db, "pago_confirmado", {"pedido_id": str(pago.pedido_id), "monto": _dinero(pago.monto),
+                                                 "origen": origen})
 
 
 def _registrar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=None) -> None:
     """Una parte cobrada sin Culqi de por medio (la transferencia que aprobó un admin): se guarda con su aviso y, si con
-    eso el pedido quedó pagado entero, se crean sus liquidaciones."""
+    eso el pedido quedó pagado entero, se crean sus liquidaciones (las de uno que entrega el propio agricultor, recién
+    cuando lo entregue: ver logica_liquidaciones)."""
     _aplicar_parte_pagada(db, pago, parte, metodo, cargo_id)
     db.commit()
     if parte != "adelanto":
@@ -591,7 +609,7 @@ def _empezar_cobro(db: Session, pago, parte: str, monto: Decimal, metodo: str) -
     """Fase 1: devuelve lo necesario para seguir sin tocar la base, o None si el pago ya no estaba en un estado desde el
     que se cobra esa parte (otro intento lo tomó, o cambió)."""
     referencia, ahora = uuid.uuid4(), datetime.utcnow()
-    pago_id, pedido_id, items = pago.id, pago.pedido_id, pago.items
+    pago_id, pedido_id, items, origen = pago.id, pago.pedido_id, pago.items, pago.origen
     cambiados = (db.query(models.Pago)
                  .filter(models.Pago.id == pago_id, models.Pago.estado.in_(DESDE_DONDE_SE_COBRA[parte]))
                  .update({models.Pago.estado_antes_de_procesar: models.Pago.estado, models.Pago.estado: "procesando",
@@ -609,7 +627,7 @@ def _empezar_cobro(db: Session, pago, parte: str, monto: Decimal, metodo: str) -
         db.rollback()
         return None
     return {"referencia": str(referencia), "pago_id": pago_id, "pedido_id": pedido_id, "parte": parte, "monto": monto,
-            "metodo": metodo, "estado_anterior": anterior, "items": items}
+            "metodo": metodo, "estado_anterior": anterior, "items": items, "origen": origen}
 
 
 def _anotar_resolucion(intento, resolucion: dict | None) -> None:
@@ -662,7 +680,7 @@ def _despues_del_cobro(db: Session, cerrado, aprobado: bool) -> None:
     if aprobado and parte != "adelanto":
         _crear_liquidaciones_sin_romper(db, pago)
     elif not aprobado and parte != "saldo":
-        compensar_stock(items, pedido_id=pago.pedido_id)
+        compensar_stock(items, pedido_id=pago.pedido_id, origen=pago.origen)
 
 
 def _anular_intento(db: Session, referencia, mensaje: str) -> None:
@@ -712,7 +730,7 @@ def procesar_pago(
     # no alcanza, 409 y no se cobra nada. Si el reintento vuelve a fallar, se libera solo lo reservado para este intento.
     if intento["estado_anterior"] == "rechazado":
         try:
-            reservar_stock(intento["items"])
+            reservar_stock(intento["items"], origen=intento["origen"])
         except HTTPException:
             _anular_intento(db, referencia, "No se pudo volver a reservar el stock: no se cobró")
             raise
@@ -861,11 +879,11 @@ def cancelar_pedido_sin_pagar(
         pago.estado = "cancelado"
         pago.cancelado_en = datetime.utcnow()
         registrar_evento(db, "pedido_cancelado_sin_pagar", {"pedido_id": str(pago.pedido_id)})
-    items = pago.items
+    items, origen = pago.items, pago.origen
     db.commit()
     stock = "ya_devuelto"
     if devolver_stock:
-        resultado = compensar_stock(items, pedido_id=pedido_id) or {}
+        resultado = compensar_stock(items, pedido_id=pedido_id, origen=origen) or {}
         stock = "devuelto" if all(estado == "devuelta" for estado in resultado.values()) else "por_devolver"
     en_pedidos = _cancelar_en_pedidos(pedido_id)
     logger.info("Pedido %s: el comprador lo canceló antes de pagar (stock %s)", pedido_id, stock)
@@ -1060,12 +1078,12 @@ def enviar_constancia_de_transferencia(
     # Un pago rechazado ya devolvió su stock: se vuelve a reservar antes (mismo criterio que reintentar con tarjeta).
     es_reintento = pago.estado == "rechazado"
     if es_reintento:
-        reservar_stock(pago.items)
+        reservar_stock(pago.items, origen=pago.origen)
     try:
         objeto = subir_constancia(datos, tipo)
     except Exception:
         if es_reintento:
-            compensar_stock(pago.items, pedido_id=pago.pedido_id)
+            compensar_stock(pago.items, pedido_id=pago.pedido_id, origen=pago.origen)
         logger.error("No se pudo guardar la constancia del pedido %s", pedido_id, exc_info=True)
         raise HTTPException(status_code=502, detail="No se pudo guardar la constancia. Intenta de nuevo en unos momentos.")
 
@@ -1437,7 +1455,7 @@ def rechazar_transferencia(
     pago.estado = "rechazado"
     registrar_evento(db, "pago_rechazado", {"pedido_id": str(pago.pedido_id), "motivo": datos.motivo})
     db.commit()
-    compensar_stock(pago.items, pedido_id=pago.pedido_id)
+    compensar_stock(pago.items, pedido_id=pago.pedido_id, origen=pago.origen)
     return _transferencia_resumen(pago, parte)
 
 
@@ -1623,9 +1641,9 @@ def _terminar_devolucion_si_corresponde(db: Session, pago_id) -> bool:
     registrar_evento(db, "pago_reembolsado", {"pedido_id": str(pago.pedido_id), "motivo": pago.motivo_reembolso,
                                               "monto": _dinero(pago.monto_reembolsado),
                                               "manual": _dinero(manual) if manual else None})
-    items, pedido_id = pago.items, pago.pedido_id
+    items, pedido_id, origen = pago.items, pago.pedido_id, pago.origen
     db.commit()
-    compensar_stock(items, pedido_id=pedido_id)
+    compensar_stock(items, pedido_id=pedido_id, origen=origen)
     return True
 
 

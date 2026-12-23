@@ -5,9 +5,10 @@ from datetime import datetime
 from sqlalchemy.exc import IntegrityError
 
 from comun import rabbitmq
-from comun.database import SessionLocal
+from comun.database import SessionLocal, en_su_sesion_sin_lanzar
 import models
 from logica_cobros import ESTADOS_CUMPLIDOS
+from logica_liquidaciones import liquidar_al_entregar
 import plazos
 # Cuánto tiempo se guarda el stock de un pedido sin pagar (main.vencer_pagos_sin_pagar lo devuelve al vencer): ver plazos.py.
 from plazos import PLAZO_PARA_PAGAR_MINUTOS  # noqa: F401 - lo importan main y las pruebas desde aquí
@@ -18,6 +19,20 @@ logger = logging.getLogger("pagos.rabbitmq_consumer")
 def _calcular_monto(items: list, costo_envio: float = 0) -> float:
     subtotal = sum(item.get("cantidad", 1) * item.get("precio_unitario", 0) for item in items)
     return subtotal + costo_envio
+
+
+def _de_donde_sale(datos: dict) -> dict:
+    """El origen del pedido y, si lo entrega el propio agricultor, quién es: se le liquida a él, al entregar. Sin origen es
+    del almacén. Un origen que no se conoce, o un pedido directo sin su agricultor, no se adivina: lanza (el evento va a
+    fallidos), porque el stock y el dinero terminarían en el lugar equivocado."""
+    origen = datos.get("origen") or models.ORIGEN_ALMACEN
+    if origen not in (models.ORIGEN_ALMACEN, models.ORIGEN_DIRECTO):
+        raise ValueError(f"Pedido {datos.get('pedido_id')}: origen desconocido ({origen!r})")
+    if origen == models.ORIGEN_ALMACEN:
+        return {"origen": origen, "productor_id": None}
+    if not datos.get("productor_id"):
+        raise ValueError(f"Pedido {datos.get('pedido_id')}: lo entrega el agricultor, pero no dice cuál")
+    return {"origen": origen, "productor_id": datos["productor_id"]}
 
 
 def crear_pago_si_falta(datos: dict) -> bool:
@@ -33,6 +48,7 @@ def crear_pago_si_falta(datos: dict) -> bool:
         # costo_envio viaja en el evento desde Pedidos (calculado ahí contra la ubicación del almacén, ver
         # calcular_costo_envio en pedidos/main.py); el 0 por defecto es solo para un evento viejo sin esa clave.
         monto = _calcular_monto(datos.get("items", []), datos.get("costo_envio", 0))
+        origen = _de_donde_sale(datos)
         creacion = datetime.utcnow()
         db.add(models.Pago(
             pedido_id=datos["pedido_id"],
@@ -41,6 +57,8 @@ def crear_pago_si_falta(datos: dict) -> bool:
             monto=monto,
             estado="pendiente",
             items=json.dumps(datos.get("items", [])),
+            costo_envio=datos.get("costo_envio", 0),
+            **origen,
             # Pedido en camión: primero se cobra el adelanto, el resto al llegar (ver Pago.monto_adelanto).
             monto_adelanto=datos.get("monto_adelanto") if datos.get("modalidad_envio") == "camion" else None,
             # El plazo queda guardado (y desde la misma hora que fecha_creacion): sus extensiones parten de ahí.
@@ -80,6 +98,10 @@ def _procesar_mensaje(ch, method, properties, body):
             db.rollback()
         finally:
             db.close()
+        # Lo que entrega el propio agricultor se le liquida recién ahora. Aparte de la entrega, que ya quedó anotada: si
+        # esto falla no se pierde, lo retoma el reintento de liquidaciones.
+        en_su_sesion_sin_lanzar(lambda sesion: liquidar_al_entregar(sesion, datos["pedido_id"]),
+                                f"La liquidación del pedido {datos['pedido_id']} al entregarse", logger)
 
     ch.basic_ack(delivery_tag=method.delivery_tag)
 

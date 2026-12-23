@@ -679,7 +679,7 @@ def test_reintentar_un_pago_rechazado_reserva_el_stock_antes_de_cobrar_y_al_apro
     producto, productor = str(uuid.uuid4()), str(uuid.uuid4())
     pago = _crear_pago_con_estado("rechazado", [{"producto_id": producto, "cantidad": 3, "unidad": "saco", "cantidad_base": 30, "precio_unitario": 20.0}])
     orden = []
-    monkeypatch.setattr(main, "reservar_stock", lambda items: orden.append(("reservar", items)))
+    monkeypatch.setattr(main, "reservar_stock", lambda items, *, origen: orden.append(("reservar", items)))
     compensar = MagicMock()
     monkeypatch.setattr(main, "compensar_stock", compensar)
     monkeypatch.setattr(main, "crear_cargo", lambda **kw: (orden.append(("cobrar", None)) or {"status_code": 201, "data": {"id": _cargo_nuevo()}}))
@@ -737,7 +737,7 @@ def test_si_la_pasarela_no_responde_el_pago_queda_procesando_sin_tocar_el_stock(
     resp = _procesar(reintento)
     assert resp.status_code == 502, resp.text
     assert _estado_del_pago(reintento) == "procesando"
-    reservar.assert_called_once_with(reintento.items)
+    reservar.assert_called_once_with(reintento.items, origen=None)
     compensar.assert_not_called()
 
 
@@ -854,7 +854,7 @@ def test_compensar_stock_repone_en_unidad_base_suma_las_lineas_y_redondea_hacia_
     a, b, c, items = _items_de_prueba()
     llamadas = _mockear_stock(monkeypatch)
 
-    main.compensar_stock(json.dumps(items))
+    main.compensar_stock(json.dumps(items), origen=None)
 
     repuesto = {url.split("/")[-3]: kwargs["json"]["cantidad"] for url, kwargs in llamadas}
     assert repuesto == {a: 40, b: 12, c: 4}  # 30+10 / 11,5 hacia arriba / sin cantidad_base: la cantidad tal cual
@@ -863,8 +863,8 @@ def test_compensar_stock_repone_en_unidad_base_suma_las_lineas_y_redondea_hacia_
 
 def test_compensar_stock_sin_items_no_llama_a_nadie(monkeypatch):
     llamadas = _mockear_stock(monkeypatch)
-    main.compensar_stock(None)
-    main.compensar_stock("")
+    main.compensar_stock(None, origen=None)
+    main.compensar_stock("", origen=None)
     assert llamadas == []
 
 
@@ -872,7 +872,7 @@ def test_reservar_stock_descuenta_en_lote_lo_mismo_que_compensar_stock_repone(mo
     a, b, c, items = _items_de_prueba()
     llamadas = _mockear_stock(monkeypatch)
 
-    main.reservar_stock(json.dumps(items))
+    main.reservar_stock(json.dumps(items), origen=None)
 
     assert len(llamadas) == 1
     url, kwargs = llamadas[0]
@@ -894,14 +894,14 @@ def test_reservar_stock_traduce_los_rechazos_de_productos():
         with pytest.MonkeyPatch.context() as mp:
             _mockear_stock(mp, **kwargs)
             with pytest.raises(HTTPException) as error:
-                main.reservar_stock(json.dumps(items))
+                main.reservar_stock(json.dumps(items), origen=None)
         assert error.value.status_code == esperado, kwargs
         assert texto in error.value.detail, (kwargs, error.value.detail)
         if esperado == 409:
             assert "Crea un nuevo pedido" in error.value.detail
 
     with pytest.raises(HTTPException) as error:
-        main.reservar_stock(None)  # un pago viejo sin detalle de productos: no se puede reservar
+        main.reservar_stock(None, origen=None)  # un pago viejo sin detalle de productos: no se puede reservar
     assert error.value.status_code == 409
 
 
@@ -1049,7 +1049,7 @@ def test_la_transferencia_va_a_revision_y_el_admin_la_aprueba_como_un_pago_de_cu
     assert constancia.headers["content-type"] == "image/jpeg" and constancia.headers["cache-control"] == "no-store"
     assert aprobada.status_code == 200, aprobada.text
     assert _fila_pago(pago).estado == "aprobado" and _fila_pago(pago).revisado_por is not None
-    assert transferencia["eventos"][1:] == [{"evento": "pago_confirmado", "pedido_id": str(pago.pedido_id), "monto": "800.00"}]
+    assert transferencia["eventos"][1:] == [{"evento": "pago_confirmado", "pedido_id": str(pago.pedido_id), "monto": "800.00", "origen": "almacen"}]
     assert len(_liquidaciones_de(pago.pedido_id)) == 1
     assert otra_vez.status_code == 409  # dos admins a la vez: el segundo ve que ya no está en revisión
     transferencia["compensar"].assert_not_called()
@@ -1071,7 +1071,7 @@ def test_rechazada_devuelve_el_stock_deja_el_motivo_y_el_comprador_puede_volver_
     assert rechazada.status_code == 200, rechazada.text
     fila = _fila_pago(pago)
     assert (fila.estado, fila.motivo_rechazo) == ("rechazado", "El monto transferido no coincide con el total")
-    transferencia["compensar"].assert_called_once_with(fila.items, pedido_id=pago.pedido_id)
+    transferencia["compensar"].assert_called_once_with(fila.items, pedido_id=pago.pedido_id, origen=None)
     assert transferencia["eventos"] == [{"evento": "transferencia_enviada", "pedido_id": str(pago.pedido_id), "parte": "total"},
                                         {"evento": "pago_rechazado", "pedido_id": str(pago.pedido_id),
                                          "motivo": "El monto transferido no coincide con el total"}]
@@ -1079,7 +1079,7 @@ def test_rechazada_devuelve_el_stock_deja_el_motivo_y_el_comprador_puede_volver_
     # el comprador corrige y vuelve a enviar: se reserva otra vez el stock y vuelve a revisión, sin el motivo viejo
     otra = _enviar_constancia(pago, numero="OP999000", datos=JPEG_CONSTANCIA + b"nueva")
     assert otra.status_code == 200, otra.text
-    transferencia["reservar"].assert_called_once_with(fila.items)
+    transferencia["reservar"].assert_called_once_with(fila.items, origen=None)
     fila = _fila_pago(pago)
     assert (fila.estado, fila.numero_operacion, fila.motivo_rechazo) == ("en_revision", "OP999000", None)
 
@@ -1189,7 +1189,7 @@ def test_el_primer_cobro_es_el_adelanto_y_el_segundo_el_saldo(monkeypatch):
     assert cobros[0]["monto_soles"] == 700.0 and "(adelanto)" in cobros[0]["descripcion"]
     assert _estado_del_pago(pago) == "adelanto_pagado"
     assert eventos == [{"evento": "pago_confirmado", "pedido_id": str(pago.pedido_id), "adelanto": True,
-                        "monto": "700.00", "saldo": "300.00"}]
+                        "monto": "700.00", "saldo": "300.00", "origen": "almacen"}]
     assert _liquidaciones_de(pago.pedido_id) == []  # todavía no está pagado entero
 
     _como(str(uuid.uuid4()), "admin")
@@ -1249,7 +1249,7 @@ def test_adelanto_y_saldo_tambien_por_transferencia(transferencia, monkeypatch):
     assert _estado_del_pago(pago) == "adelanto_pagado"
     assert transferencia["eventos"] == [{"evento": "transferencia_enviada", "pedido_id": str(pago.pedido_id), "parte": "adelanto"},
                                         {"evento": "pago_confirmado", "pedido_id": str(pago.pedido_id), "adelanto": True,
-                                         "monto": "700.00", "saldo": "300.00"}]
+                                         "monto": "700.00", "saldo": "300.00", "origen": "almacen"}]
 
     assert _enviar_constancia(pago, numero="OP-SALDO-1").json()["parte"] == "saldo"
     _sesion_con_rol("admin")
@@ -1745,9 +1745,9 @@ def test_un_503_se_reintenta_y_una_respuesta_cortada_queda_dudosa_sin_reintentar
     pedido_503, pedido_cortado = uuid.uuid4(), uuid.uuid4()
     llamadas = []
     _productos_reponer(monkeypatch, 503, llamadas)
-    assert main.compensar_stock(json.dumps([{"producto_id": "p-503", "cantidad": 2}]), pedido_id=pedido_503) == {"p-503": "pendiente"}
+    assert main.compensar_stock(json.dumps([{"producto_id": "p-503", "cantidad": 2}]), pedido_id=pedido_503, origen=None) == {"p-503": "pendiente"}
     _productos_reponer(monkeypatch, "lento", llamadas)
-    assert main.compensar_stock(json.dumps([{"producto_id": "p-lento", "cantidad": 3}]), pedido_id=pedido_cortado) == {"p-lento": "dudosa"}
+    assert main.compensar_stock(json.dumps([{"producto_id": "p-lento", "cantidad": 3}]), pedido_id=pedido_cortado, origen=None) == {"p-lento": "dudosa"}
     [cortada] = _devoluciones_de(pedido_cortado)
     assert cortada.estado == "dudosa" and "ReadTimeout" in cortada.ultimo_error
 
@@ -1768,7 +1768,7 @@ def test_un_503_se_reintenta_y_una_respuesta_cortada_queda_dudosa_sin_reintentar
 def test_si_productos_responde_no_se_anota_ninguna_devolucion(monkeypatch):
     pedido = uuid.uuid4()
     _productos_reponer(monkeypatch, 200, [])
-    assert main.compensar_stock(json.dumps([{"producto_id": "p-ok", "cantidad": 1}]), pedido_id=pedido) == {"p-ok": "devuelta"}
+    assert main.compensar_stock(json.dumps([{"producto_id": "p-ok", "cantidad": 1}]), pedido_id=pedido, origen=None) == {"p-ok": "devuelta"}
     assert _devoluciones_de(pedido) == []
 
 
@@ -2068,7 +2068,7 @@ def test_el_vencimiento_y_la_reposicion_de_stock_no_tocan_un_pago_en_proceso(mon
         db.commit()
         repuestos = []
         monkeypatch.setattr(main, "_reponer_en_productos",
-                            lambda cliente, pid, cantidad: repuestos.append(str(pid)) or ("devuelta", None))
+                            lambda cliente, pid, cantidad, origen: repuestos.append(str(pid)) or ("devuelta", None))
         monkeypatch.setattr(main, "compensar_stock", MagicMock())
         main.vencer_pagos_sin_pagar(db)
         main.reintentar_devoluciones_pendientes(db)
@@ -2474,7 +2474,7 @@ def test_el_admin_resuelve_un_cobro_como_no_cobrado_libera_el_stock_y_se_puede_v
 
     # El comprador puede volver a pagar: el reintento vuelve a reservar el stock antes de cobrar.
     reservas = []
-    monkeypatch.setattr(main, "reservar_stock", lambda items: reservas.append(items))
+    monkeypatch.setattr(main, "reservar_stock", lambda items, *, origen: reservas.append(items))
     monkeypatch.setattr(main, "crear_cargo", lambda **kw: {"status_code": 201, "data": {"id": _cargo_nuevo()}})
     _mockear_productos(monkeypatch, {producto: str(uuid.uuid4())})
     assert _procesar(pago).status_code == 200 and _estado_del_pago(pago) == "aprobado" and len(reservas) == 1

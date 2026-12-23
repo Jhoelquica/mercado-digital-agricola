@@ -4,6 +4,11 @@ from sqlalchemy import Boolean, Column, String, Numeric, DateTime, Integer, Uniq
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
 
+# De dónde sale un pedido (Pago.origen): del almacén, y lo lleva un repartidor, o de la oferta directa del agricultor («En
+# ChakraShop, lo entrego yo»), que lo entrega él mismo. NULL en los pagos de antes: son del almacén.
+ORIGEN_ALMACEN, ORIGEN_DIRECTO = "almacen", "directo"
+
+
 class Pago(Base):
     __tablename__ = "pagos"
     # Un pago por pedido: los intentos fallidos (tarjeta rechazada, plazo vencido) reusan esta misma fila, que vuelve a
@@ -35,6 +40,11 @@ class Pago(Base):
     # que compró el comprador (3 sacos) y cantidad_base lo que se descontó del stock (30 kg); los pagos creados
     # antes de que el evento trajera cantidad_base solo tienen cantidad.
     items = Column(String, nullable=True)
+    # De dónde sale el pedido (ORIGEN_ALMACEN u ORIGEN_DIRECTO). Si es directo, quién lo vende y lo entrega: cobra la venta
+    # y el envío, recién al entregar (ver logica_liquidaciones). Los trae pedido_creado.
+    origen = Column(String, nullable=True)
+    productor_id = Column(UUID(as_uuid=True), nullable=True)
+    costo_envio = Column(Numeric(10, 2), nullable=True)  # la parte de `monto` que es el envío
     # Transferencia bancaria (la alternativa a Culqi para montos que Yape no permite): el comprador sube la constancia
     # y el número de operación, el pago queda "en_revision" y un admin lo aprueba o lo rechaza. Columnas opcionales:
     # en una base ya creada las agrega migraciones.py.
@@ -76,6 +86,10 @@ class Pago(Base):
     parte_en_proceso = Column(String, nullable=True)
     estado_antes_de_procesar = Column(String, nullable=True)
     procesando_desde = Column(DateTime, nullable=True)
+
+    @property
+    def es_directo(self) -> bool:
+        return self.origen == ORIGEN_DIRECTO
 
 
 class IntentoPago(Base):
@@ -127,13 +141,16 @@ class Liquidacion(Base):
     no una por pedido (ver crear_liquidaciones en main.py: un pedido con items de 2 productores
     genera 2 filas). Se crea en el mismo momento y la misma transacción en que Pagos confirma el
     cargo; el pago efectivo hacia el beneficiario (y quién lo dispara) es la sub-entrega
-    siguiente — acá solo queda el registro en "pendiente"."""
+    siguiente — acá solo queda el registro en "pendiente". Las de un pedido que entrega el propio
+    agricultor nacen recién cuando lo entrega: su venta y el envío (ver logica_liquidaciones)."""
     __tablename__ = "liquidaciones"
     __table_args__ = (
-        # Un mismo pedido no liquida dos veces al mismo beneficiario — mismo criterio que
-        # uq_producto_registro_produccion en Productos: constraint de base de datos, no solo
-        # lógica de aplicación (fácil de saltarse en un reintento del webhook/cliente).
-        UniqueConstraint("pedido_id", "beneficiario_tipo", "beneficiario_id", name="uq_liquidacion_pedido_beneficiario"),
+        # Un mismo pedido no liquida dos veces lo mismo al mismo beneficiario — mismo criterio que
+        # uq_producto_registro_produccion en Productos: lo impide la base, no solo la lógica de aplicación (fácil de
+        # saltarse en un reintento del webhook/cliente). Con el concepto, el agricultor que entrega cobra la venta y el
+        # envío del mismo pedido. En una base de antes la crea migraciones.asegurar_clave_de_liquidaciones.
+        Index("uq_liquidacion_pedido_beneficiario_concepto", "pedido_id", "beneficiario_tipo", "beneficiario_id",
+              text("coalesce(concepto, '')"), unique=True),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -147,7 +164,8 @@ class Liquidacion(Base):
     monto_neto = Column(Numeric(10, 2), nullable=False)
     estado = Column(String, nullable=False, default="pendiente")  # pendiente | pagado (sub-entrega siguiente)
     # "recojo": lo que gana el repartidor por recoger una cosecha en la chacra (pedido_id lleva entonces el id del recojo).
-    # NULL en las de siempre (la venta de un pedido o su envío).
+    # "envio": el envío que cobra el agricultor cuando entrega él mismo. NULL en las de siempre (la venta del agricultor o
+    # el envío del repartidor).
     concepto = Column(String, nullable=True)
     # Lo que se le cobró al productor de esta venta por recojos de sus cosechas (ver DescuentoProductor): monto_neto ya
     # viene con el descuento hecho.
@@ -243,6 +261,7 @@ class DevolucionStock(Base):
     pedido_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     producto_id = Column(String, nullable=False)
     cantidad = Column(Integer, nullable=False)  # en la unidad base del producto, ya redondeada como al descontar
+    origen = Column(String, nullable=True)  # a dónde vuelve: el almacén (o NULL) o la oferta directa (ver Pago.origen)
     estado = Column(String, nullable=False, default="pendiente", index=True)  # pendiente | dudosa | devuelta
     intentos = Column(Integer, nullable=False, default=0)
     ultimo_error = Column(String, nullable=True)
