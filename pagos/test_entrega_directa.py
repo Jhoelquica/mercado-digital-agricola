@@ -568,7 +568,9 @@ def test_un_plazo_vencido_le_devuelve_al_comprador_el_producto_y_el_envio(bandej
     assert _por_plazo(pedido_id, plazo).status_code == 200  # Transporte puede repetirlo: no devuelve dos veces
     assert devolver == {"culqi": [(cargo, 108.0)], "stock": [(pedido_id, "directo")]}
     avisos = [m for m in bandeja() if m.get("pedido_id") == pedido_id and m["evento"] != "pago_confirmado"]
-    assert [(m["evento"], m["motivo"], m["monto"], m["manual"]) for m in avisos] == [("pago_reembolsado", motivo, "108.00", None)]
+    # Con el plazo como dato (no hay que deducirlo del motivo): Pedidos lo cuenta para pausar sus entregas.
+    assert [(m["evento"], m["motivo"], m["plazo"], m["monto"], m["manual"]) for m in avisos] == [
+        ("pago_reembolsado", motivo, plazo, "108.00", None)]
     assert _pago_de(pedido_id).motivo_reembolso == motivo and _liquidaciones(pedido_id) == {}
 
 
@@ -635,7 +637,7 @@ def test_si_culqi_no_devuelve_a_la_primera_queda_a_medias_y_se_termina_sola(monk
     assert _pago_de(pedido_id).estado == "reembolsado"
     assert [vuelta for vuelta in devolver["stock"] if vuelta[0] == pedido_id] == [(pedido_id, "directo")]
     [aviso] = [m for m in bandeja("pago_reembolsado") if m["pedido_id"] == pedido_id]
-    assert aviso["motivo"] == "El agricultor no entregó el pedido a tiempo"
+    assert (aviso["motivo"], aviso["plazo"]) == ("El agricultor no entregó el pedido a tiempo", "entrega")
 
 
 def test_si_la_entrega_se_esta_anotando_la_devolucion_la_espera_y_no_devuelve(devolver):

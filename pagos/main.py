@@ -1654,6 +1654,7 @@ def _terminar_devolucion_si_corresponde(db: Session, pago_id) -> bool:
         _devolver_descuentos_cobrados(db, liquidacion)
         liquidacion.estado = "anulada"
     registrar_evento(db, "pago_reembolsado", {"pedido_id": str(pago.pedido_id), "motivo": pago.motivo_reembolso,
+                                              "plazo": pago.plazo_vencido,
                                               "monto": _dinero(pago.monto_reembolsado),
                                               "manual": _dinero(manual) if manual else None})
     if manual:
@@ -1720,30 +1721,30 @@ def _marcar_devolucion_para_revision(db: Session, pago_id, cargo: str) -> None:
     db.commit()
 
 
-def _devolver_pedido(db: Session, pedido_id, motivo: str, por_plazo: bool = False):
+def _devolver_pedido(db: Session, pedido_id, motivo: str, plazo: str | None = None):
     """Devuelve en Culqi cada cobro (tarjeta o Yape), en dos fases; lo pagado por transferencia queda anotado para
     devolverlo a mano, con su aviso a los admins. Al terminar anula las ganancias que todavía no se pagaron, avisa al
     comprador (pago_reembolsado) y devuelve el stock a donde estaba. Idempotente: repetirlo retoma lo que falte sin
     devolver dos veces. Responde 200 si quedó todo devuelto y 202 si quedó a medias (se reintenta sola y, al tope, queda
     para revisión manual).
 
-    Se decide y se marca con la fila del pago bloqueada, en un commit corto. por_plazo: solo un pedido que entrega el
-    agricultor y que todavía no entregó; el consumidor bloquea la misma fila al anotar una entrega, así que o se entregó
-    o se devuelve, nunca las dos cosas."""
+    Se decide y se marca con la fila del pago bloqueada, en un commit corto. plazo: el que se le venció al agricultor; solo
+    vale para un pedido que entrega él y que todavía no entregó. El consumidor bloquea la misma fila al anotar una entrega,
+    así que o se entregó o se devuelve, nunca las dos cosas."""
     pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).with_for_update().populate_existing().first()
     if not pago:
         raise HTTPException(status_code=404, detail="No hay registro de pago para ese pedido")
-    if por_plazo and not pago.es_directo:
+    if plazo and not pago.es_directo:
         raise HTTPException(status_code=409, detail="Este pedido no lo entrega el agricultor: no tiene un plazo que venza.")
     if pago.estado == "reembolsado":
         return _resumen_devolucion(pago)
     if pago.estado != "reembolso_procesando":
-        if por_plazo and db.query(models.EntregaPedido.pedido_id).filter(models.EntregaPedido.pedido_id == pedido_id).first():
+        if plazo and db.query(models.EntregaPedido.pedido_id).filter(models.EntregaPedido.pedido_id == pedido_id).first():
             raise HTTPException(status_code=409, detail="El agricultor ya entregó este pedido: no se devuelve.")
         if pago.estado not in ("aprobado", "adelanto_pagado"):
             raise HTTPException(status_code=409, detail=SIN_PAGO_QUE_DEVOLVER)
         pago.estado_antes_de_procesar, pago.estado = pago.estado, "reembolso_procesando"
-        pago.procesando_desde, pago.motivo_reembolso = datetime.utcnow(), motivo
+        pago.procesando_desde, pago.motivo_reembolso, pago.plazo_vencido = datetime.utcnow(), motivo, plazo
     pago_id = pago.id
     db.commit()  # nada bloqueado mientras se llama a Culqi
     faltan = _devolver_lo_que_falta(db, pago_id)
@@ -1773,7 +1774,7 @@ def devolver_por_plazo(pedido_id: uuid.UUID, datos: DevolucionPorPlazo, db: Sess
     pedido sale del almacén o si ya se entregó. Ver _devolver_pedido."""
     if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PAGOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
-    return _devolver_pedido(db, pedido_id, MOTIVO_DEL_PLAZO_VENCIDO[datos.plazo], por_plazo=True)
+    return _devolver_pedido(db, pedido_id, MOTIVO_DEL_PLAZO_VENCIDO[datos.plazo], plazo=datos.plazo)
 
 
 # ============ Devoluciones a mano: lo que se pagó por transferencia (decisión del usuario del 2026-12-23) ============

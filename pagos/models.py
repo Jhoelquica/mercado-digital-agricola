@@ -78,6 +78,9 @@ class Pago(Base):
     reembolso_manual = Column(Numeric(10, 2), nullable=True)
     reembolso_ids = Column(String, nullable=True)
     motivo_reembolso = Column(String, nullable=True)
+    # Si se devolvió porque al agricultor que entrega él mismo se le venció un plazo: "confirmacion" o "entrega". Viaja en
+    # pago_reembolsado: con dos en 30 días, Pedidos pausa sus entregas.
+    plazo_vencido = Column(String, nullable=True)
     fecha_reembolso = Column(DateTime, nullable=True)
     # La devolución a mano (reembolso_manual) ya hecha: el día y la operación de la transferencia, y qué admin lo anotó y
     # cuándo. Con devolucion_fecha en NULL, todavía falta devolverla.

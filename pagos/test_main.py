@@ -1467,7 +1467,7 @@ def test_devolver_un_pago_con_tarjeta_anula_las_ganancias_y_devuelve_el_stock(mo
     compensar.assert_called_once()
     assert [l.estado for l in _liquidaciones_de(pago.pedido_id)] == ["anulada"]
     assert eventos == [{"evento": "pago_reembolsado", "pedido_id": str(pago.pedido_id), "motivo": "El repartidor no pudo llevarlo",
-                        "monto": "40.00", "manual": None}]
+                        "plazo": None, "monto": "40.00", "manual": None}]
     # repetir no devuelve dos veces, y ya no se puede volver a pagar
     assert _devolver(pago.pedido_id).json()["estado"] == "reembolsado" and len(devoluciones) == 1
     assert _procesar(pago).status_code == 409
