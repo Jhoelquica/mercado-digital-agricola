@@ -44,7 +44,7 @@ test('cancelado y pagado por transferencia: se dice cómo vuelve el dinero, no q
   // La API manda los montos como número o como texto, según el servicio.
   for (const reembolso_manual of [108, '108.00']) {
     const aMano = devuelto('transferencia', { monto_reembolsado: 0, reembolso_manual });
-    expect(estadoGeneralPedido(aMano).etiqueta).toBe('Cancelado · devolución por transferencia');
+    expect(estadoGeneralPedido(aMano).etiqueta).toBe('Cancelado · devolución');
     expect([pasoDelPago(aMano).detalle, textoEstadoPago(aMano.pago)]).toEqual(['Devolución', 'Devolución por transferencia']);
   }
 });

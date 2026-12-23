@@ -3944,7 +3944,8 @@ table.tabla-simple tr:hover td { background: color-mix(in srgb, var(--color-bord
   #view-mis-pedidos .resumen-panel { padding: 22px 20px; }
   /* Apilada: fotos arriba y título + chips a todo el ancho (en dos columnas el chip de la fecha se cortaba). */
   .mp-cabecera { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 22px 20px 16px 26px; }
-  .mp-chip { white-space: normal; }
+  /* Una etiqueta larga baja de línea: con nowrap se salía de la tarjeta en un celular angosto. */
+  .mp-chip, .mp-total .pill { white-space: normal; }
   .mp-thumb { width: 60px; height: 60px; border-radius: 16px; margin-left: -18px; font-size: 1.7rem; }
   .mp-total { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; text-align: left; padding-top: 14px; border-top: 1px dashed var(--borde); }
   .mp-col-items, .mp-col-lateral { padding: 22px 20px 24px 26px; }

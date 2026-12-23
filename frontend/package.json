@@ -14,6 +14,7 @@
     "e2e:borrador": "node e2e/productor-borrador.mjs",
     "e2e:ya-coseche": "node e2e/ya-coseche.mjs",
     "e2e:entrega": "node e2e/repartidor-entrega.mjs",
+    "e2e:compras": "node e2e/compras-almacen.mjs",
     "e2e:recojo": "node e2e/repartidor-recojo.mjs",
     "e2e:viajes": "node e2e/repartidor-viajes.mjs",
     "e2e:admin": "node e2e/admin-pantallas.mjs",

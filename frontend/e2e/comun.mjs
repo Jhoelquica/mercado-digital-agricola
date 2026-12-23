@@ -83,6 +83,13 @@ export function borrarEnElPod(servicio, puerto, ruta, contexto = process.env.CON
   }
 }
 
+// SQL en la base de un servicio, dentro del clúster local (kubectl exec): para mirar lo que ninguna API muestra y para borrar
+// lo que creó la prueba. Devuelve las filas, con los campos separados por |.
+export function sqlEnLaBase(servicio, consulta, contexto = process.env.CONTEXTO || 'docker-desktop') {
+  return execFileSync('kubectl', ['--context', contexto, 'exec', '-i', `deploy/db-${servicio}`, '--', 'sh', '-c',
+    'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAf -'], { input: consulta, encoding: 'utf8' }).split(/\r?\n/).filter(Boolean);
+}
+
 // ---- sesión y API
 export async function iniciarSesionApi(email, password) {
   const r = await fetch(`${API}/usuarios/usuarios/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });

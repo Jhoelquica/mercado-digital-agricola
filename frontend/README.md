@@ -47,6 +47,10 @@ simulada). **Escriben datos reales en el clúster local:** `e2e:siembra`, `e2e:y
 (Yape, o `MEDIO=tarjeta`), `e2e:transferencia-viaje`, `e2e:camion-saldo` y `e2e:reclamo-pagos`; cada una dice al
 empezar qué crea. La tarjeta de prueba de Culqi se lee de `QA_CULQI_TARJETA` en `.env.qa`.
 
+`e2e:compras` compra del almacén con Yape, con tarjeta y con transferencia (Culqi en modo de prueba): la de Yape se
+entrega, y las otras dos las cancela el admin, una con devolución de Culqi y la otra a mano. Revisa las ganancias, el
+descuento de los recojos, el stock y los avisos. Al terminar, también si falla, borra lo que creó (necesita `kubectl`).
+
 `e2e:contorno` dibuja el contorno de la chacra CH-01 del agricultor QA en el editor satelital, lo guarda, lo comprueba en
 la tarjeta y en Mi perfil y al final lo quita (no deja datos). Con el contorno guardado abre, como visitante sin sesión,
 el detalle de un producto de esa chacra: debe decir su nombre, sus hectáreas y "Contorno registrado", con el mapa en la

@@ -77,7 +77,7 @@ export function estadoGeneralPedido(d: DatosDeEstado): EstadoGeneral {
       : { clave: 'pago_rechazado', etiqueta: 'Pago rechazado', icono: 'alert-triangle', pill: 'rechazado' };
   }
   if (d.pago?.estado === 'reembolsado') {
-    return { clave: 'pago_rechazado', etiqueta: `Cancelado · ${devolucionPorTransferencia(d.pago) ? 'devolución por transferencia' : 'dinero devuelto'}`, icono: 'receipt-refund', pill: 'cancelado' };
+    return { clave: 'pago_rechazado', etiqueta: `Cancelado · ${devolucionPorTransferencia(d.pago) ? 'devolución' : 'dinero devuelto'}`, icono: 'receipt-refund', pill: 'cancelado' };
   }
   // Lo canceló el comprador antes de pagar (Pedidos puede ir un instante detrás de Pagos).
   if (pedido.estado === 'cancelado' || d.pago?.estado === 'cancelado') return { clave: 'pago_rechazado', etiqueta: 'Cancelado', icono: 'circle-x', pill: 'cancelado' };
