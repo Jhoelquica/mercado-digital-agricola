@@ -815,7 +815,7 @@ breaker_crear_producto = pybreaker.CircuitBreaker(fail_max=3, reset_timeout=30)
 
 
 def _pedir_precio_referencia(cultivo: str):
-    return httpx.get(f"{PRODUCTOS_URL}/productos/precio-referencia/{cultivo}", timeout=5)
+    return httpx.get(f"{PRODUCTOS_URL}/productos/precio-referencia", params={"nombre": cultivo}, timeout=5)
 
 
 def _pedir_crear_producto_desde_cosecha(payload: dict):

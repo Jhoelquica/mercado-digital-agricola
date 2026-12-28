@@ -2122,6 +2122,21 @@ def test_consultar_precio_referencia_trae_la_muestra_que_conto_productos(monkeyp
         None, "Sin precio de referencia suficiente", {"productos": 4, "productores": 1})
 
 
+def test_el_precio_de_referencia_se_pide_como_lo_ofrece_productos(monkeypatch):
+    """El nombre va en la consulta (?nombre=), que es como lo lee GET /productos/precio-referencia. Cuando esa ruta cambió
+    (2026-12-23), aquí se siguió pidiendo con el nombre dentro de la ruta: daba 404 y ninguna cosecha tenía su ganancia."""
+    main.breaker_productos.close()
+    pedidos = []
+
+    def responder(url, params=None, **_):
+        pedidos.append((url, params))
+        return _RespuestaFalsaProductos(200, {"precio_promedio": 2.43, "productos_usados": 3, "productores_usados": 2})
+
+    monkeypatch.setattr(main.httpx, "get", responder)
+    assert _consultar_precio_referencia_real("Papa amarilla/huayro") == (2.43, None, {"productos": 3, "productores": 2})
+    assert pedidos == [(f"{main.PRODUCTOS_URL}/productos/precio-referencia", {"nombre": "Papa amarilla/huayro"})]
+
+
 def test_el_costo_de_otros_agricultores_pide_tres_cosechas_de_dos_productores():
     def cosecha(cultivo, productor, costo=100.0, kg=50.0):
         return SimpleNamespace(plantilla=None, cultivo=cultivo, cantidad_cosechada=kg, unidad_medida="kg", equivalencia_kg=None,
