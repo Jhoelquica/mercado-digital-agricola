@@ -283,15 +283,19 @@ python scripts/verificar_despliegue.py --directo --compose
 bash scripts/correr_pruebas.sh                  # los 8 servicios y las reglas del frontend (Vitest)
 bash scripts/correr_pruebas.sh pedidos pagos    # solo algunos
 bash scripts/correr_pruebas.sh --cobertura      # con cobertura (pytest-cov)
+bash scripts/probar_venta_directa.sh            # un pedido directo entre los servicios de verdad, fuera del clúster (1 minuto)
 python scripts/probar_contorno_chacra.py        # contorno, geocerca y cadenas contra el clúster local (crea y borra QA-CTN)
 python scripts/probar_despliegue_sin_cortes.py frontend   # reinicia un servicio del clúster local y cuenta visitas sin respuesta
 ```
 
 - **Cómo corren:** cada suite usa `pytest` dentro de la imagen de su servicio, contra un PostgreSQL desechable
   (`chakrashop-pg-pruebas`). Nunca toca las bases del clúster. Antes de empezar comprueba que las copias de `comun/`
-  coincidan con la fuente: si no, no prueba nada.
+  coincidan con la fuente y que cada llamada de un servicio a otro vaya a una ruta que existe: si no, no prueba nada.
 - **Qué son:** la mayoría son pruebas de integración por servicio: la API real con una base real, y los demás servicios,
   RabbitMQ, Culqi y MinIO simulados.
+- **Los pedidos directos** no se pueden probar en el clúster mientras la venta directa esté apagada. Para eso está
+  `probar_venta_directa.sh`: levanta aparte los cinco servicios que intervienen, con la venta directa encendida solo ahí,
+  hace el recorrido completo (cotizar, pedir, pagar por transferencia, entregar, cobrar, plazos vencidos) y lo borra todo.
 - **Dónde están:** en `<servicio>/test_*.py`, y las del código común en `comun/test_*.py` (corren en cada servicio, con
   su copia).
 - **Tokens:** cada contenedor de pruebas genera su propio par de claves RS256 de prueba. `token_de_prueba()`, en
