@@ -211,6 +211,7 @@ class GeocercaMomento(BaseModel):
     distancia_borde_m: float | None = None
     precision_m: float | None = None
     distancia_km: float | None = None      # al punto registrado de la chacra, como siempre
+    distancia_entrega_km: float | None = None  # «Ya coseché»: a su punto de entrega (nunca dónde es)
     contorno_sha256: str | None = None
 
 
@@ -443,6 +444,7 @@ def _geocerca_del_momento(registro, momento: str) -> "GeocercaMomento":
         distancia_borde_m=getattr(registro, f"{momento}_distancia_borde_m"),
         precision_m=getattr(registro, f"{momento}_precision_m"),
         distancia_km=getattr(registro, f"{momento}_distancia_km"),
+        distancia_entrega_km=getattr(registro, f"{momento}_distancia_entrega_km", None),  # de la siembra no hay
         contorno_sha256=getattr(registro, f"{momento}_contorno_hash"),
     )
 
@@ -1063,6 +1065,7 @@ def _serializar_registro(registro: models.RegistroProduccion, cache_precios: dic
         # lejos de su chacra; las coordenadas no se devuelven.
         "siembra_distancia_km": registro.siembra_distancia_km,
         "cosecha_distancia_km": registro.cosecha_distancia_km,
+        "cosecha_distancia_entrega_km": registro.cosecha_distancia_entrega_km,
         "radio_chacra_km": RADIO_CHACRA_KM,
         # Geocerca de cada momento (método, resultado, metros al borde, precisión del GPS y huella del contorno):
         # nulos en los registros de antes. Tampoco llevan coordenadas.
@@ -1423,6 +1426,24 @@ def _leer_ya_coseche(crudo: str) -> YaCosecheDatos:
         raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in error.errors(include_url=False)])
 
 
+def _distancia_al_punto_de_entrega(token: str, latitud, longitud) -> float | None:
+    """A cuántos km de su punto de entrega está el agricultor (con 10 m de detalle): puede guardar ahí la cosecha. Se lo dice
+    Pedidos, con su propio token, y nunca dónde es. Es un dato de más: si no lo ha marcado, si no hay GPS o si Pedidos no
+    contesta, se registra sin él. Se llama sin la base tomada."""
+    if latitud is None or longitud is None:
+        return None
+    try:
+        resp = httpx.post(f"{PEDIDOS_URL}/entregas/perfil/distancia", json={"latitud": latitud, "longitud": longitud},
+                          headers={"Authorization": f"Bearer {token}"}, timeout=3)
+        resp.raise_for_status()
+        km = resp.json()["distancia_km"]
+        return None if km is None else round(km, 2)
+    except Exception as error:
+        # Solo qué falló: la ubicación del agricultor no se escribe en el log.
+        logger.warning("Ya coseché: no se supo a qué distancia está de su punto de entrega (%s)", type(error).__name__)
+        return None
+
+
 def _validar_ya_coseche(datos: YaCosecheDatos, plantilla: dict) -> None:
     _validar_unidad_de_la_cosecha(datos)
     _validar_unidad_de_la_plantilla(plantilla, datos.unidad_medida)
@@ -1467,6 +1488,7 @@ def registrar_cosecha_sin_siembra(
     archivo: UploadFile | None = File(None),
     db: Session = Depends(get_db),
     usuario: dict = Depends(requiere_rol("productor")),
+    credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
     """«Ya coseché»: el agricultor cosechó sin haber registrado la siembra en ChakraShop. Queda «cosechado» de una vez,
     sin datos de siembra (no se inventan), con su foto obligatoria, y crea su borrador como cualquier cosecha. En la
@@ -1488,6 +1510,8 @@ def registrar_cosecha_sin_siembra(
         raise HTTPException(status_code=422, detail="Falta la foto: tómala donde tienes la cosecha.")
     _exigir_tipo_de_foto(archivo)
     datos_foto, tipo_foto = leer_imagen_validada(archivo)
+    db.rollback()  # no se espera a Pedidos con la base tomada (todavía no se escribió nada)
+    distancia_entrega = _distancia_al_punto_de_entrega(credenciales.credentials, cosecha.latitud, cosecha.longitud)
 
     registro = models.RegistroProduccion(
         id=cosecha.id, productor_id=productor.id, chacra_id=chacra.id, cultivo=cosecha.cultivo,
@@ -1497,6 +1521,7 @@ def registrar_cosecha_sin_siembra(
         solo_cosecha=True, estado="cosechado",
         cosecha_latitud=cosecha.latitud, cosecha_longitud=cosecha.longitud,
         cosecha_distancia_km=_distancia_a_la_chacra(chacra, cosecha.latitud, cosecha.longitud),
+        cosecha_distancia_entrega_km=distancia_entrega,
     )
     _poner_geocerca(registro, "cosecha", _geocerca_de(chacra, cosecha, db))
     db.add(registro)

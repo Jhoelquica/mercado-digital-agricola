@@ -477,8 +477,11 @@ def test_la_evidencia_llega_a_la_cadena_de_certificacion(monkeypatch):
 
 def _capturar_post_a_certificacion(monkeypatch, status_code=200):
     capturado = {}
+    a_los_demas = main.httpx.post  # p. ej. el Pedidos simulado de test_ya_coseche.py
 
     def _post_falso(url, json=None, headers=None, timeout=None):
+        if not url.startswith(main.CERTIFICACION_URL):
+            return a_los_demas(url, json=json, headers=headers, timeout=timeout)
         capturado.update(url=url, json=json, headers=headers)
         # Como contesta Certificación: con el tipo de bloque que quedó en la cadena.
         respuesta = {"creados": 1, "total_bloques": 1, "evento": json["evento"]}
@@ -2036,7 +2039,7 @@ def test_la_geocerca_del_registro_la_ve_el_admin_y_no_trae_coordenadas():
     assert cuerpo["estado"] == "cosechado" and cuerpo["chacra_codigo"] == chacra["codigo"]
     assert (cuerpo["radio_km"], cuerpo["tolerancia_borde_m"], cuerpo["precision_maxima_m"]) == (1.5, 50, 100)
     assert cuerpo["cosecha"] == {"metodo": "poligono", "resultado": "dentro", "distancia_borde_m": 0, "precision_m": 9,
-                                 "distancia_km": 0, "contorno_sha256": huella}
+                                 "distancia_km": 0, "distancia_entrega_km": None, "contorno_sha256": huella}
     assert cuerpo["siembra"]["resultado"] == "fuera" and 197 <= cuerpo["siembra"]["distancia_borde_m"] <= 203
     assert _claves(cuerpo).isdisjoint(COORDENADAS_QUE_NUNCA_SALEN)
     assert "coordinates" not in resp.text and str(chacra["ubicacion_latitud"]) not in resp.text

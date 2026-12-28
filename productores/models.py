@@ -158,6 +158,10 @@ class RegistroProduccion(Base):
     cosecha_precision_m = Column(Float, nullable=True)
     cosecha_contorno_version_id = Column(UUID(as_uuid=True), nullable=True)
     cosecha_contorno_hash = Column(String(64), nullable=True)
+    # «Ya coseché»: a cuántos km de su punto de entrega estaba el agricultor, porque puede guardar ahí la cosecha. El punto lo
+    # tiene Pedidos, que contesta solo la distancia: aquí nunca llega dónde es. Nula si no lo ha marcado, si no hubo GPS o si
+    # Pedidos no contestó. La ven el agricultor y el admin; ni la cadena ni nada público la nombran.
+    cosecha_distancia_entrega_km = Column(Float, nullable=True)
     # Cómo se obtiene este alimento y sus etapas (ver plantillas_produccion.py): la clave del alimento ("papa",
     # "huevo", "generica_temporada"...) y su tipo (temporada | frutal | crianza | elaboracion). None en los registros
     # de antes (decisión del usuario 2026-10-07: esos se quedan con sus 3 costos). Con plantilla, costo_semillas,

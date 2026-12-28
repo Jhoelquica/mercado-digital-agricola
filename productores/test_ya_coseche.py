@@ -6,11 +6,13 @@
 - La fecha es de hoy a 366 días atrás, por el día de Perú, y nunca futura.
 - En la cadena sella su propio tipo de evento (cosecha_sin_siembra), con la fecha declarada y la foto, sin evidencia de
   siembra; estar lejos de la chacra no es una advertencia (puede guardar la cosecha en su casa). Nunca coordenadas.
+- La ubicación también se compara con su punto de entrega, si lo marcó: Pedidos dice solo la distancia, y si no contesta se
+  registra igual. La ven el agricultor y el admin; la cadena y lo público no la nombran.
 - El id lo crea el teléfono: el mismo formulario enviado dos veces (también a la vez) es una sola cosecha.
 - No cuenta en «¿qué me conviene sembrar?», y sin gastos anotados no se calcula una ganancia que sería todo lo vendido.
 - La migración: los datos de siembra aceptan nulo, solo en estos registros, aunque arranquen tres copias a la vez.
 
-Mismo andamiaje que test_main.py: Postgres real; Productos, Certificación y MinIO simulados.
+Mismo andamiaje que test_main.py: Postgres real; Productos, Pedidos, Certificación y MinIO simulados.
 """
 import hashlib
 import json
@@ -20,6 +22,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +39,31 @@ from test_main import (  # noqa: F401 - las dos primeras son fixtures autouse: a
 )
 
 DATOS_DE_SIEMBRA = ("numero_parcelas", "fecha_siembra", "fecha_cosecha_estimada")
+AUTH = {"Authorization": "Bearer token"}
+
+
+class _PedidosSimulado:
+    """Pedidos: a cuántos km de su punto de entrega está el agricultor (None = no lo ha marcado). `falla` es lo que lanza o
+    contesta en vez de eso. Anota cada pregunta y cuántas conexiones a la base seguían tomadas mientras contestaba."""
+
+    def __init__(self):
+        self.distancia_km, self.falla = None, None
+        self.preguntas, self.conexiones_tomadas = [], []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.preguntas.append((url, json, headers))
+        self.conexiones_tomadas.append(main.engine.pool.checkedout())
+        if isinstance(self.falla, Exception):
+            raise self.falla
+        estado, cuerpo = self.falla or (200, {"distancia_km": self.distancia_km})
+        return httpx.Response(estado, json=cuerpo, request=httpx.Request("POST", url))
+
+
+@pytest.fixture(autouse=True)
+def pedidos(monkeypatch):
+    simulado = _PedidosSimulado()
+    monkeypatch.setattr(main.httpx, "post", simulado.post)
+    return simulado
 
 
 def _hoy_en_peru() -> date:
@@ -50,7 +78,7 @@ def _datos(chacra, **cambios):
 def _enviar(datos, foto=JPEG_FALSO, tipo="image/jpeg"):
     archivos = {"archivo": ("cosecha.jpg", foto, tipo)} if foto is not None else None
     # Sin archivo, data= va como formulario simple: FastAPI lo lee igual y el endpoint contesta que falta la foto.
-    return client.post("/productores/produccion/ya-coseche", data={"datos": json.dumps(datos)}, files=archivos)
+    return client.post("/productores/produccion/ya-coseche", data={"datos": json.dumps(datos)}, files=archivos, headers=AUTH)
 
 
 def _cuantos_registros():
@@ -151,7 +179,8 @@ def test_las_mismas_reglas_de_siempre_para_la_chacra_la_cantidad_y_la_unidad():
     assert sin_cultivo.status_code == 422 and sin_cultivo.json()["detail"][0]["loc"] == ["body", "cultivo"]
     a_medias = _enviar(_datos(chacra, latitud=-13.1))
     assert a_medias.status_code == 422 and "latitud y longitud" in a_medias.text
-    no_es_json = client.post("/productores/produccion/ya-coseche", data={"datos": "{"}, files={"archivo": ("f.jpg", JPEG_FALSO, "image/jpeg")})
+    no_es_json = client.post("/productores/produccion/ya-coseche", data={"datos": "{"}, headers=AUTH,
+                             files={"archivo": ("f.jpg", JPEG_FALSO, "image/jpeg")})
     assert no_es_json.status_code == 422
     assert _cuantos_registros() == 0
 
@@ -255,6 +284,58 @@ def test_el_origen_publico_dice_el_dia_y_el_admin_ve_que_es_solo_cosecha():
     assert geocerca["cosecha"]["resultado"] == "radio" and 4 < geocerca["cosecha"]["distancia_km"] < 5
 
 
+# ---------------------------------------------------------------- la foto, comparada también con su punto de entrega
+
+def test_la_ubicacion_tambien_se_compara_con_su_punto_de_entrega(pedidos):
+    chacra = _chacra_nueva()
+    datos = _datos(chacra, **LEJOS)
+    pedidos.distancia_km = 0.0312  # guarda la cosecha donde la entrega
+    r = _enviar(datos).json()
+    assert r["cosecha_distancia_entrega_km"] == 0.03 and 4.4 < r["cosecha_distancia_km"] < 4.5
+    # Con el token del propio agricultor, sin otra clave, y sin tener la base tomada mientras Pedidos contesta.
+    assert pedidos.preguntas == [(f"{main.PEDIDOS_URL}/entregas/perfil/distancia", LEJOS, AUTH)]
+    assert pedidos.conexiones_tomadas == [0]
+    assert _mi_registro(datos["id"])["cosecha_distancia_entrega_km"] == 0.03
+
+    pedidos.distancia_km = 9.0
+    assert _enviar(datos).json()["cosecha_distancia_entrega_km"] == 0.03  # el mismo formulario otra vez: no se mide de nuevo
+    assert len(pedidos.preguntas) == 1
+
+    # El admin ve las dos distancias; lo público, ninguna. Coordenadas, nadie.
+    _auth(str(uuid.uuid4()), "admin")
+    geocerca = client.get(f"/productores/produccion/{datos['id']}/geocerca").json()
+    assert geocerca["cosecha"]["distancia_entrega_km"] == 0.03 and 4.4 < geocerca["cosecha"]["distancia_km"] < 4.5
+    assert _claves(geocerca).isdisjoint(COORDENADAS_QUE_NUNCA_SALEN)
+    _sin_sesion()
+    assert "entrega" not in client.get(f"/productores/produccion/{datos['id']}/origen").text
+
+
+@pytest.mark.parametrize("falla", [
+    None,  # contesta, pero no ha marcado su punto
+    httpx.ConnectTimeout("Pedidos no responde"), (500, {"detail": "error"}), (404, {"detail": "Not Found"}), (200, {}), (200, []),
+])
+def test_sin_ese_dato_se_registra_igual(pedidos, caplog, falla):
+    chacra = _chacra_nueva()
+    pedidos.falla = falla
+    with caplog.at_level("INFO"):
+        resp = _enviar(_datos(chacra, **LEJOS))
+    assert resp.status_code == 200 and resp.json()["producto_id"], resp.text
+    assert resp.json()["cosecha_distancia_entrega_km"] is None and 4.4 < resp.json()["cosecha_distancia_km"] < 4.5
+    assert ("no se supo a qué distancia está de su punto de entrega" in caplog.text) == (falla is not None)
+    for coordenada in LEJOS.values():
+        assert str(coordenada) not in caplog.text
+
+
+def test_sin_gps_o_con_siembra_no_se_pregunta(pedidos):
+    chacra = _chacra_nueva()
+    pedidos.distancia_km = 1.5
+    assert _enviar(_datos(chacra)).json()["cosecha_distancia_entrega_km"] is None
+    siembra = _sembrar(chacra, **LEJOS)
+    assert _subir_foto(siembra["id"]).status_code == 200
+    assert _completar_cosecha(siembra["id"], **LEJOS).json()["cosecha_distancia_entrega_km"] is None
+    assert pedidos.preguntas == []
+
+
 # ---------------------------------------------------------------- el bloque de la cadena
 
 def _sellado(monkeypatch, datos):
@@ -284,6 +365,13 @@ def test_el_bloque_es_de_su_propio_tipo_con_la_fecha_declarada_y_sin_evidencia_d
     )
     for coordenada in (*LEJOS.values(), chacra["ubicacion_latitud"], chacra["ubicacion_longitud"]):
         assert str(coordenada) not in json.dumps(enviado)
+
+
+def test_la_cadena_no_nombra_su_punto_de_entrega_aunque_este_ahi(monkeypatch, pedidos):
+    pedidos.distancia_km = 0.01
+    texto = _sellado(monkeypatch, _datos(_chacra_nueva(), **LEJOS))["datos_cosecha"]
+    assert len(pedidos.preguntas) == 1
+    assert "Al registrar la cosecha: a 4,45 km de la chacra." in texto and "entrega" not in texto and "0,01" not in texto
 
 
 def test_una_cosecha_con_siembra_sigue_sellando_el_tipo_de_siempre(monkeypatch):
