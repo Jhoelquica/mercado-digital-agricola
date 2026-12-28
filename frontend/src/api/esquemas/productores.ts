@@ -186,6 +186,8 @@ export interface components {
             precision_m?: number | null;
             /** Distancia Km */
             distancia_km?: number | null;
+            /** Distancia Entrega Km */
+            distancia_entrega_km?: number | null;
             /** Contorno Sha256 */
             contorno_sha256?: string | null;
         };

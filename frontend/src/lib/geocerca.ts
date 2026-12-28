@@ -118,7 +118,7 @@ export function textoDeGeocerca(resultado: string | null | undefined, datos: { d
 // «Ya coseché»: dónde estaba el agricultor al registrar. Puede tener la cosecha guardada en su casa o donde entrega sus
 // pedidos, así que estar lejos no es una advertencia: se dice a qué distancia está de lo más cercano, su chacra o su punto
 // de entrega (si lo marcó), y nada más. El servidor manda solo distancias, nunca dónde es. En la cadena se sella siempre la
-// de la chacra (_ubicacion_sin_siembra en productores/main.py). `de`: "tu" para el agricultor; para el admin, "la" y "su".
+// de la chacra (_ubicacion_sin_siembra en productores/main.py). `para`: quién lo lee.
 export function dondeSeRegistro(
   { resultado, distanciaKm, precisionM, distanciaEntregaKm }: { resultado?: string | null; distanciaKm?: number | null; precisionM?: number | null; distanciaEntregaKm?: number | null },
   para: 'agricultor' | 'admin',

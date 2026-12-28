@@ -14,6 +14,47 @@ export interface components {
             /** Longitud */
             longitud: number;
         };
+        /** AgricultorQueEntrega */
+        AgricultorQueEntrega: {
+            /**
+             * Productor Id
+             * Format: uuid
+             */
+            productor_id: string;
+            /** Productor Nombre */
+            productor_nombre: string | null;
+            /** Entrega */
+            entrega: boolean;
+            /** Precio 10Km */
+            precio_10km: number | null;
+            /** Precio 25Km */
+            precio_25km: number | null;
+            /** Precio Region */
+            precio_region: number | null;
+            /** Pausada En */
+            pausada_en: string | null;
+            /** Reactivada En */
+            reactivada_en: string | null;
+            /** Vencidos */
+            vencidos: number;
+        };
+        /** AgricultorQueLlega */
+        AgricultorQueLlega: {
+            /**
+             * Productor Id
+             * Format: uuid
+             */
+            productor_id: string;
+            /** Costo Envio */
+            costo_envio: number;
+        };
+        /** AgricultoresQueLlegan */
+        AgricultoresQueLlegan: {
+            /** Agricultores */
+            agricultores: components["schemas"]["AgricultorQueLlega"][];
+            /** Destinos Que Quedan Hoy */
+            destinos_que_quedan_hoy: number;
+        };
         /** AlmacenActualizar */
         AlmacenActualizar: {
             /** Latitud */
@@ -34,6 +75,19 @@ export interface components {
             destino_longitud: number;
             /** Items */
             items: components["schemas"]["ItemPedido"][];
+            /**
+             * Origen
+             * @default almacen
+             * @enum {string}
+             */
+            origen?: "almacen" | "directo";
+        };
+        /** DestinoDeEntrega */
+        DestinoDeEntrega: {
+            /** Destino Latitud */
+            destino_latitud: number;
+            /** Destino Longitud */
+            destino_longitud: number;
         };
         /** DestinoLejanoDatos */
         DestinoLejanoDatos: {
@@ -95,6 +149,18 @@ export interface components {
             /** Nota */
             nota?: string | null;
         };
+        /** DistanciaAlPuntoDeEntrega */
+        DistanciaAlPuntoDeEntrega: {
+            /** Distancia Km */
+            distancia_km: number | null;
+        };
+        /** EstadoDeEntrega */
+        EstadoDeEntrega: {
+            /** Entrega */
+            entrega: boolean;
+            /** Pausada */
+            pausada: boolean;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -111,6 +177,22 @@ export interface components {
             cantidad: number;
             /** Unidad */
             unidad?: string | null;
+        };
+        /** LineaPorEntregar */
+        LineaPorEntregar: {
+            /**
+             * Producto Id
+             * Format: uuid
+             */
+            producto_id: string;
+            /** Producto Nombre */
+            producto_nombre: string | null;
+            /** Cantidad */
+            cantidad: number;
+            /** Unidad */
+            unidad: string | null;
+            /** Precio Unitario */
+            precio_unitario: number;
         };
         /** PedidoCrear */
         PedidoCrear: {
@@ -132,6 +214,99 @@ export interface components {
             modalidad_envio?: "local" | "agencia" | "camion";
             /** Receptor Dni */
             receptor_dni?: string | null;
+            /**
+             * Origen
+             * @default almacen
+             * @enum {string}
+             */
+            origen?: "almacen" | "directo";
+        };
+        /** PedidoPorEntregar */
+        PedidoPorEntregar: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Estado */
+            estado: string;
+            /**
+             * Fecha Creacion
+             * Format: date-time
+             */
+            fecha_creacion: string;
+            /** Items */
+            items: components["schemas"]["LineaPorEntregar"][];
+            /** Costo Envio */
+            costo_envio: number;
+            /** Peso Total Kg */
+            peso_total_kg: number | null;
+            /** Comprador Nombre */
+            comprador_nombre?: string | null;
+            /** Comprador Telefono */
+            comprador_telefono?: string | null;
+            /** Destino Latitud */
+            destino_latitud?: number | null;
+            /** Destino Longitud */
+            destino_longitud?: number | null;
+            /** Motivo Cancelacion */
+            motivo_cancelacion?: string | null;
+        };
+        /**
+         * PerfilDeEntregaDatos
+         * @description Lo que guarda el agricultor: siempre completo, lo que no manda queda vacío. Un precio vacío es «No llego».
+         */
+        PerfilDeEntregaDatos: {
+            /** Entrega */
+            entrega: boolean;
+            /** Punto Latitud */
+            punto_latitud?: number | null;
+            /** Punto Longitud */
+            punto_longitud?: number | null;
+            /** Precio 10Km */
+            precio_10km?: number | string | null;
+            /** Precio 25Km */
+            precio_25km?: number | string | null;
+            /** Precio Region */
+            precio_region?: number | string | null;
+        };
+        /** PerfilDeEntregaSalida */
+        PerfilDeEntregaSalida: {
+            /** Configurado */
+            configurado: boolean;
+            /** Entrega */
+            entrega: boolean;
+            /** Punto Latitud */
+            punto_latitud: number | null;
+            /** Punto Longitud */
+            punto_longitud: number | null;
+            /** Precio 10Km */
+            precio_10km: number | null;
+            /** Precio 25Km */
+            precio_25km: number | null;
+            /** Precio Region */
+            precio_region: number | null;
+            /** Pausada */
+            pausada: boolean;
+            /** Vencidos */
+            vencidos: number;
+            /**
+             * Vencidos Para Pausar
+             * @default 2
+             */
+            vencidos_para_pausar?: number;
+            /**
+             * Dias De Los Vencidos
+             * @default 30
+             */
+            dias_de_los_vencidos?: number;
+        };
+        /** Ubicacion */
+        Ubicacion: {
+            /** Latitud */
+            latitud: number;
+            /** Longitud */
+            longitud: number;
         };
         /** UmbralActualizar */
         UmbralActualizar: {
