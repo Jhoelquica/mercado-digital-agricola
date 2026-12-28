@@ -1,18 +1,22 @@
 // «Ya coseché» y «¿Cómo vendes tu cosecha?» con el agricultor de prueba (agricultor01, QA_PRODUCTOR_* de .env.qa), por
 // las pantallas de React y contra el clúster local:
-//   1. Registra una cosecha sin su siembra: sin foto no avanza, la fecha nunca es futura ni de hace más de un año.
+//   1. Registra una cosecha sin su siembra: sin foto no avanza, la fecha nunca es futura ni de hace más de un año. La
+//      tiene guardada a 2,2 km de su chacra, donde entrega sus pedidos (su punto de entrega, que solo sabe Pedidos).
 //   2. Su borrador ofrece las tres opciones. Reparte la cosecha, anota una venta por su cuenta (baja lo del almacén), la
 //      vende entera (el borrador se cierra sin publicarse) y anula esa venta (vuelve a sus borradores).
 //   3. Mira «En ChakraShop, lo entrego yo» con la venta directa encendida, simulada SOLO en este navegador: el interruptor
 //      del clúster no se toca, y el servidor sigue rechazando lo que se intente poner ahí.
 //   4. Lo publica y mira, en otro navegador sin sesión, lo que ve quien compra: el día de la cosecha y «Solo cosecha» en
-//      la página del producto y en el QR, sin la ubicación exacta de la chacra ni la del agricultor.
-// Al terminar, también si algo falla, borra el producto y el registro (el DELETE de limpieza QA, dentro de los pods).
+//      la página del producto y en el QR, sin la ubicación exacta de la chacra, la del agricultor ni su punto de entrega.
+//   5. El admin, al recibirla en el almacén, ve que se registró en el punto de entrega, sin ver dónde queda.
+// Al terminar, también si algo falla, deja el perfil de entrega como estaba y borra el producto y el registro (el DELETE
+// de limpieza QA, dentro de los pods).
 // Quedan las dos fotos en MinIO (la de la cosecha y la del producto) y el bloque de la cosecha en Certificación.
 //   npm run e2e:ya-coseche        ANCHO=390 lo corre con el ancho de un celular.
 import { chromium } from 'playwright';
 import {
-  API, BASE, borrarEnElPod, contiene, entrarPorPantalla, esIgual, incluye, iniciarSesionApi, leerEnvQa, marcador, rutaDelRepo, texto, textos, vigilarErrores,
+  API, BASE, borrarEnElPod, contiene, entrarPorPantalla, esIgual, incluye, iniciarSesionApi, leerEnvQa, marcador, rutaDelRepo, sesionDelFrontend, sqlEnLaBase, texto, textos,
+  vigilarErrores,
 } from './comun.mjs';
 
 const ANCHO = Number(process.env.ANCHO) || 1280;
@@ -21,7 +25,8 @@ const FOTO = rutaDelRepo('frontend/public/static/hero-valle-andino-1600.jpg');
 const env = leerEnvQa();
 const { ok, cerrar } = marcador();
 
-const { api } = await iniciarSesionApi(env.QA_PRODUCTOR_EMAIL, env.QA_PRODUCTOR_PASSWORD);
+const { api, usuarioId } = await iniciarSesionApi(env.QA_PRODUCTOR_EMAIL, env.QA_PRODUCTOR_PASSWORD);
+const admin = await iniciarSesionApi(env.QA_ADMIN_EMAIL, env.QA_ADMIN_PASSWORD);
 const misProductos = () => api('/productos/productos/mios');
 const misRegistros = () => api('/productores/productores/produccion/me');
 const ch01 = (await api('/productores/chacras/me')).find((c) => c.codigo === 'CH-01');
@@ -33,7 +38,12 @@ let fotoDelProducto = null;
 const dia = (menos) => new Date(Date.now() - 5 * 3600_000 - menos * 86400_000).toISOString().slice(0, 10);
 
 const b = await chromium.launch({ channel: process.env.CANAL || 'msedge', headless: true });
-const PUNTO = { latitude: Number(ch01.ubicacion_latitud) + 0.0003, longitude: Number(ch01.ubicacion_longitud), accuracy: 12 };
+// Donde guarda la cosecha: a 2,2 km de CH-01 y a unos 11 m de su punto de entrega.
+const PUNTO = { latitude: Number(ch01.ubicacion_latitud) + 0.02, longitude: Number(ch01.ubicacion_longitud), accuracy: 12 };
+const PUNTO_DE_ENTREGA = { punto_latitud: PUNTO.latitude + 0.0001, punto_longitud: PUNTO.longitude };
+const perfilDeAntes = await api('/pedidos/entregas/perfil');
+const ponerPerfil = (perfil) => api('/pedidos/entregas/perfil', { method: 'PUT', conEstado: true, body: JSON.stringify(
+  Object.fromEntries(['entrega', 'punto_latitud', 'punto_longitud', 'precio_10km', 'precio_25km', 'precio_region'].map((c) => [c, perfil[c]]))) });
 const ctx = await b.newContext({
   viewport: { width: ANCHO, height: 900 }, locale: 'es-PE', timezoneId: 'America/Lima',
   permissions: ['geolocation'], geolocation: PUNTO,
@@ -51,6 +61,9 @@ const error = p.locator('.asistente-error');
 const sinDesborde = () => p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 
 async function recorrer() {
+  // Marca dónde entrega (todavía sin pantalla: va por la API). No cambia si ya entregaba o no.
+  const guardado = await ponerPerfil({ ...perfilDeAntes, ...PUNTO_DE_ENTREGA });
+  ok('guarda su punto de entrega', guardado.estado === 200 && guardado.datos.punto_latitud === PUNTO_DE_ENTREGA.punto_latitud, guardado);
   await entrarPorPantalla(p, env.QA_PRODUCTOR_EMAIL, env.QA_PRODUCTOR_PASSWORD, '/productor');
 
   // ---------------------------------------------------------------- 1. «Ya coseché»
@@ -80,7 +93,7 @@ async function recorrer() {
     await p.click('.btn-gps-tomar');
     await esperarGps();
   }
-  ok('toma la ubicación', ['tomada', 'dentro'].includes(await gps.getAttribute('data-estado')), await texto(p.locator('.evidencia-gps-texto')));
+  ok('toma la ubicación y dice a cuánto está de su chacra', (await gps.getAttribute('data-estado')) === 'tomada' && await contiene(p.locator('.evidencia-gps-texto'), 'Estás a 2,2 km de tu chacra'), await texto(p.locator('.evidencia-gps-texto')));
   ok('la ubicación nunca es una advertencia', !/advertencia/i.test(await p.locator('.asistente').textContent()), await texto(p.locator('.evidencia-gps-texto')));
   await siguiente();
   await esperarPregunta('Toma una foto de tu cosecha');
@@ -115,11 +128,19 @@ async function recorrer() {
 
   const registro = (await misRegistros()).find((r) => r.id === creado?.id);
   ok('el registro nace cosechado, «solo cosecha» y sin fecha de siembra', registro?.estado === 'cosechado' && registro.solo_cosecha === true && registro.fecha_siembra === null, registro);
+  ok('guarda a cuánto estaba de su chacra y de su punto de entrega', registro?.cosecha_distancia_km > 2.1 && registro.cosecha_distancia_km < 2.3 && registro.cosecha_distancia_entrega_km === 0.01, registro);
   const producto = (await misProductos()).find((x) => x.id === creado?.producto_id);
   ok('nació su borrador con toda la cosecha', producto?.estado === 'borrador' && Number(producto.cantidad_cosechada) === 1000 && Number(producto.stock) === 1000, producto);
   const historial = await (await fetch(`${API}/certificacion/certificacion/${producto.id}/historial`)).json();
   ok('la cadena tiene un bloque propio, sin evidencia de siembra', historial.length === 1 && historial[0].evento === 'cosecha_sin_siembra'
     && incluye(historial[0].datos, 'Cosecha registrada después de cosechar, sin siembra en ChakraShop') && !/Al registrar la siembra|Geocerca siembra/i.test(historial[0].datos), historial);
+  ok('la cadena dice la distancia a su chacra y nada de su punto de entrega', /a 2,\d\d km de la chacra/.test(historial[0].datos) && !/entrega/i.test(historial[0].datos), historial[0].datos);
+  await p.goto(`${BASE}/productor/siembras`, { waitUntil: 'domcontentloaded' });
+  const enMisSiembras = p.locator('.produccion-card', { has: p.locator(`.evidencia-resumen-foto[href*="${creado.foto_cosecha_url.split('/').pop()}"]`) }).locator('.evidencia-resumen-lista li');
+  await enMisSiembras.waitFor({ timeout: 20000 });
+  ok('en Mis siembras: la registró en su punto de entrega, lo más cercano', await esIgual(enMisSiembras, 'Al registrarla: en tu punto de entrega'), await texto(enMisSiembras));
+  if (process.env.CAPTURAS) await enMisSiembras.locator('xpath=ancestor::div[contains(@class, "produccion-card")][1]').screenshot({ path: `${process.env.CAPTURAS}/ya-coseche-mis-siembras-${ANCHO}.png` });
+  await p.goto(`${BASE}/productor/borradores`, { waitUntil: 'domcontentloaded' });
 
   // ---------------------------------------------------------------- 2. las tres opciones
   const tarjeta = p.locator(`.borrador-card[data-producto-id="${producto.id}"]`);
@@ -248,10 +269,28 @@ async function recorrer() {
   await visita.goto(`${BASE}/verificar?producto_id=${producto.id}`, { waitUntil: 'domcontentloaded' });
   await visita.locator('.seguimiento').waitFor({ timeout: 20000 });
   ok('el QR dice lo mismo, con la cadena íntegra', (await visita.locator('.seguimiento').getAttribute('data-seguimiento')) === 'solo-cosecha' && await contiene(visita.locator('body'), 'Cadena íntegra, sin alteraciones'));
-  // Ni el punto de la chacra ni el del agricultor al registrar (el mapa usa una zona aproximada).
-  const exactas = [ch01.ubicacion_latitud, ch01.ubicacion_longitud, PUNTO.latitude].map((x) => Number(x).toFixed(4));
+  // Ni el punto de la chacra, ni el del agricultor al registrar, ni donde entrega (el mapa usa una zona aproximada).
+  const exactas = [ch01.ubicacion_latitud, ch01.ubicacion_longitud, PUNTO.latitude, PUNTO_DE_ENTREGA.punto_latitud].map((x) => Number(x).toFixed(4));
+  ok('lo público no dice nada de su punto de entrega', !respuestas.some((r) => /distancia_entrega|punto_latitud/.test(r)));
   ok('ninguna respuesta trae la ubicación exacta', respuestas.length > 0 && !respuestas.some((r) => exactas.some((x) => r.includes(x))), respuestas.filter((r) => exactas.some((x) => r.includes(x))).map((r) => r.slice(0, 200)));
   ok('sin errores en la consola de quien compra', erroresVisita.length === 0, erroresVisita);
+
+  // ---------------------------------------------------------------- 5. lo que ve el admin al recibirla
+  const ca = await b.newContext({ viewport: { width: ANCHO, height: 900 }, locale: 'es-PE', timezoneId: 'America/Lima' });
+  await ca.addInitScript((s) => localStorage.setItem('agro_sesion', s), sesionDelFrontend(admin, { nombre: 'Admin', email: env.QA_ADMIN_EMAIL }));
+  const pa = await ca.newPage();
+  const erroresAdmin = vigilarErrores(pa);
+  const geocerca = pa.waitForResponse((r) => r.url().endsWith(`/produccion/${creado.id}/geocerca`), { timeout: 30000 }).then((r) => r.text());
+  await pa.goto(`${BASE}/admin/transito`, { waitUntil: 'domcontentloaded' });
+  const enTransito = pa.locator(`.pedido-card[data-producto-id="${producto.id}"]`);
+  const etiqueta = enTransito.locator('.alm-admin-geocerca');
+  await etiqueta.waitFor({ timeout: 30000 });
+  ok('el admin ve que la registró en su punto de entrega', await esIgual(etiqueta, 'Solo cosecha, sin siembra registrada. Se registró en su punto de entrega'), await texto(etiqueta));
+  const loDelAdmin = await geocerca;
+  ok('y le llega la distancia, no el lugar', JSON.parse(loDelAdmin).cosecha.distancia_entrega_km === 0.01 && !exactas.some((x) => loDelAdmin.includes(x)) && !/latitud|longitud/.test(loDelAdmin), loDelAdmin);
+  ok('sin desborde a lo ancho en la página del admin', await pa.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  if (process.env.CAPTURAS) await enTransito.screenshot({ path: `${process.env.CAPTURAS}/ya-coseche-admin-${ANCHO}.png` });
+  ok('sin errores en la consola del admin', erroresAdmin.length === 0, erroresAdmin);
 }
 
 try {
@@ -265,6 +304,9 @@ try {
   console.log('   se quedó en:', p.url(), '|', await p.locator('.asistente, .borrador-card').first().textContent({ timeout: 2000 }).catch(() => '(sin asistente ni borrador)'), '|', errores.join(' | '));
 } finally {
   await b.close();
+  // Su perfil de entrega, como estaba: si no lo tenía, se borra la fila que creó esta prueba.
+  if (perfilDeAntes.configurado) ok('su perfil de entrega quedó como estaba', (await ponerPerfil(perfilDeAntes)).estado === 200);
+  else ok('borrado su perfil de entrega de prueba', sqlEnLaBase('pedidos', `delete from perfiles_entrega where usuario_id = '${usuarioId}' returning 1;`).length === 1);
   if (creado) {
     ok('borrado el producto de prueba', borrarEnElPod('productos', 8002, `/productos/${creado.producto_id}`), creado.producto_id);
     ok('borrado el registro de prueba', borrarEnElPod('productores', 8001, `/productores/produccion/${creado.id}`), creado.id);
