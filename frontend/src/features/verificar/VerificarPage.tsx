@@ -19,7 +19,7 @@ const EVENTOS_LABEL: Record<string, { icono: string; texto: string }> = {
   // Parte del producto volvió a su agricultor desde el almacén (el texto del bloque dice cuánto y cuándo).
   retiro_almacen: { icono: 'ti-package-export', texto: 'Retiro del almacén' },
   // Salió a la venta sin pasar por el almacén: lo entrega el agricultor.
-  venta_directa: { icono: 'ti-tractor', texto: 'A la venta directo del agricultor' },
+  venta_directa: { icono: 'ti-tractor', texto: 'En venta directa del agricultor' },
   verificado_punto_venta: { icono: 'ti-building-store', texto: 'Verificado en punto de venta' },
 };
 

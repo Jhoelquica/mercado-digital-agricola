@@ -12,7 +12,7 @@ lote (decisiones del usuario del 2026-12-21).
 - POST /productos/{id}/envios-almacen («Mandar al almacén»): solo de lo que le queda y uno en camino a la vez. Su llegada
   suma al stock y sella su propio bloque, con la merma si llegó menos; nunca se recibe más de lo mandado.
 - Reservas de lo que viaja solo con el almacén en 0; el aviso de llegada, solo a las que esperan.
-- El sello «En venta directo del agricultor» en la cadena: una vez por oferta, solo cuando de verdad sale a la venta.
+- El sello «En venta directa del agricultor» en la cadena: una vez por oferta, solo cuando de verdad sale a la venta.
 
 Mismo andamiaje que test_fuera.py: Postgres real (comun/database.py), verificar_token reemplazado, Productores y
 Certificación simulados.
@@ -624,8 +624,8 @@ def test_publicar_con_cero_al_almacen(monkeypatch):
     [(url, cuerpo)] = cadena.de("venta_directa")
     assert url.endswith(f"/certificacion/{borrador.id}/eventos-productos")
     assert cuerpo["referencia"] == str(_oferta(borrador.id).id)
-    assert "en venta directo del agricultor Productor QA desde el" in cuerpo["datos"]
-    assert "no pasa por el almacén" in cuerpo["datos"]
+    assert "en venta directa del agricultor Productor QA desde el" in cuerpo["datos"]
+    assert cuerpo["datos"].endswith("lo entrega el agricultor, sin pasar por el almacén.")
     assert _oferta(borrador.id).sellado_en is not None
     resumen = _resumen(borrador.id)
     assert (resumen["quedo_fuera"], resumen["disponible"]) == (100, 60)

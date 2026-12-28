@@ -243,7 +243,7 @@ class OfertaDirecta(Base):
     asignada = Column(Integer, nullable=False, default=0)
     fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
     fecha_actualizacion = Column(DateTime, default=datetime.utcnow, nullable=False)
-    # Cuándo quedó sellado su bloque «En venta directo del agricultor» en la cadena (nulo: falta, y se reintenta). Se
+    # Cuándo quedó sellado su bloque «En venta directa del agricultor» en la cadena (nulo: falta, y se reintenta). Se
     # sella una vez, cuando la oferta sale a la venta de verdad: producto publicado, con stock y la venta directa abierta.
     sellado_en = Column(DateTime, nullable=True)
 

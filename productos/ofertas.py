@@ -43,8 +43,8 @@ def a_la_venta(oferta, producto) -> bool:
 
 def texto_para_la_cadena(oferta, producto) -> str:
     dia = (datetime.utcnow() + HORAS_PERU).date()
-    return (f"{producto.nombre} en venta directo del agricultor {producto.productor_nombre} desde el {dia:%d/%m/%Y}: "
-            f"lo que se compre así no pasa por el almacén, lo entrega él mismo.")
+    return (f"{producto.nombre} en venta directa del agricultor {producto.productor_nombre} desde el {dia:%d/%m/%Y}: "
+            f"lo que se compre así lo entrega el agricultor, sin pasar por el almacén.")
 
 
 def _llamar_a_certificacion(producto_id, referencia: str, texto: str) -> bool:
