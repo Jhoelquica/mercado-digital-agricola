@@ -185,11 +185,12 @@ export function pasoUbicacion<E extends ConUbicacion>(momento: string, tipoAviso
   };
 }
 
-// ---- «Ya coseché»: la cosecha puede estar en la chacra o guardada en su casa (ver dondeSeRegistro).
+// ---- «Ya coseché»: la cosecha puede estar en la chacra o guardada en su casa (ver dondeSeRegistro). Aquí solo se sabe a
+// cuánto está de su chacra; a cuánto está de su punto de entrega lo dice el servidor al registrarla.
 const dondeLaTiene = (ubicacion: PuntoGps, chacra: Lugar) => dondeSeRegistro({
   resultado: evaluarGeocerca(chacra.contorno, ubicacion).resultado, precisionM: ubicacion.precision,
   distanciaKm: distanciaKm(ubicacion.lat, ubicacion.lng, chacra.ubicacion_latitud, chacra.ubicacion_longitud),
-}, 'tu chacra');
+}, 'agricultor');
 
 function evaluarDondeLaTiene(ubicacion: PuntoGps, chacra: Lugar | null): [EstadoGps, string] {
   if (!chacra) return ['tomada', 'Ubicación tomada.'];

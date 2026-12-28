@@ -115,29 +115,36 @@ export function textoDeGeocerca(resultado: string | null | undefined, datos: { d
   }
 }
 
-// «Ya coseché»: dónde estaba el agricultor al registrar. Puede tener la cosecha guardada en su casa, así que estar lejos no
-// es una advertencia: se dice a qué distancia y nada más, igual que lo sellado (_ubicacion_sin_siembra en
-// productores/main.py). `chacra`: "la chacra" para el admin, "tu chacra" para el agricultor.
+// «Ya coseché»: dónde estaba el agricultor al registrar. Puede tener la cosecha guardada en su casa o donde entrega sus
+// pedidos, así que estar lejos no es una advertencia: se dice a qué distancia está de lo más cercano, su chacra o su punto
+// de entrega (si lo marcó), y nada más. El servidor manda solo distancias, nunca dónde es. En la cadena se sella siempre la
+// de la chacra (_ubicacion_sin_siembra en productores/main.py). `de`: "tu" para el agricultor; para el admin, "la" y "su".
 export function dondeSeRegistro(
-  { resultado, distanciaKm, precisionM }: { resultado?: string | null; distanciaKm?: number | null; precisionM?: number | null },
-  chacra: string,
-): { caso: 'chacra' | 'distancia' | 'imprecisa' | 'sin_gps'; texto: string; icono: string } {
+  { resultado, distanciaKm, precisionM, distanciaEntregaKm }: { resultado?: string | null; distanciaKm?: number | null; precisionM?: number | null; distanciaEntregaKm?: number | null },
+  para: 'agricultor' | 'admin',
+): { caso: 'chacra' | 'entrega' | 'distancia' | 'imprecisa' | 'sin_gps'; texto: string; icono: string } {
+  const [chacra, entrega] = para === 'agricultor' ? ['tu chacra', 'tu punto de entrega'] : ['la chacra', 'su punto de entrega'];
   if (RESULTADOS_CONFIRMADOS.includes(resultado || '')) return { caso: 'chacra', texto: `en ${chacra}`, icono: 'map-pin-check' };
-  if (distanciaKm == null) return { caso: 'sin_gps', texto: 'sin ubicación', icono: 'map-pin-off' };
-  if ((precisionM ?? 0) > PRECISION_MAXIMA_M) return { caso: 'imprecisa', texto: `a unos ${kilometros(distanciaKm)} de ${chacra} (ubicación poco precisa)`, icono: 'map-pin' };
-  return { caso: 'distancia', texto: `a ${kilometros(distanciaKm)} de ${chacra}`, icono: 'map-pin' };
+  const enEntrega = distanciaEntregaKm != null && (distanciaKm == null || distanciaEntregaKm < distanciaKm);
+  const km = enEntrega ? distanciaEntregaKm : distanciaKm;
+  if (km == null) return { caso: 'sin_gps', texto: 'sin ubicación', icono: 'map-pin-off' };
+  const lugar = enEntrega ? entrega : chacra;
+  if ((precisionM ?? 0) > PRECISION_MAXIMA_M) return { caso: 'imprecisa', texto: `a unos ${kilometros(km)} de ${lugar} (ubicación poco precisa)`, icono: 'map-pin' };
+  // La misma tolerancia que el borde de la chacra: lo que el GPS del teléfono puede fallar.
+  if (enEntrega && km * 1000 <= TOLERANCIA_BORDE_M) return { caso: 'entrega', texto: `en ${lugar}`, icono: 'map-pin-check' };
+  return { caso: 'distancia', texto: `a ${kilometros(km)} de ${lugar}`, icono: 'map-pin' };
 }
 
 // Para el admin, al recibir la cosecha en el almacén: una sola etiqueta con el resultado de la geocerca de la cosecha.
 // null si no hay nada que decir (un registro de antes y sin distancia).
 export function etiquetaDeGeocercaDelAlmacen(
-  cosecha: { resultado?: string | null; distancia_borde_m?: number | null; precision_m?: number | null; distancia_km?: number | null },
+  cosecha: { resultado?: string | null; distancia_borde_m?: number | null; precision_m?: number | null; distancia_km?: number | null; distancia_entrega_km?: number | null },
   radioKm: number,
   soloCosecha = false,
 ): (TextoGeocerca & { resultado: string }) | null {
   const resultado = cosecha.resultado || 'radio';
   if (soloCosecha) {
-    const donde = dondeSeRegistro({ resultado, distanciaKm: cosecha.distancia_km, precisionM: cosecha.precision_m }, 'la chacra');
+    const donde = dondeSeRegistro({ resultado, distanciaKm: cosecha.distancia_km, precisionM: cosecha.precision_m, distanciaEntregaKm: cosecha.distancia_entrega_km }, 'admin');
     return { resultado, texto: `Solo cosecha, sin siembra registrada. Se registró ${donde.texto}`, icono: donde.icono, advertencia: false };
   }
   switch (resultado) {

@@ -140,6 +140,8 @@ export interface RegistroProduccion {
   fecha_registro: string | null;
   siembra_distancia_km: number | null;
   cosecha_distancia_km: number | null;
+  // «Ya coseché»: a su punto de entrega. Nula si no lo ha marcado o no se supo.
+  cosecha_distancia_entrega_km: number | null;
   radio_chacra_km: number;
   // Geocerca de cada momento: "poligono" (contra el contorno de la chacra) o "radio"; el resultado es dentro | cerca |
   // fuera | precision_baja | sin_gps | radio. Nulos en los registros de antes.

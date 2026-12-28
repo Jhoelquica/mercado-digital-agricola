@@ -42,7 +42,9 @@ function EvidenciaRegistro({ r }: { r: RegistroProduccion }) {
         <span><strong>{momento}:</strong> {d.texto}{d.advertencia ? ' — quedó como advertencia' : ''}</span></li>
     );
   };
-  const alRegistrar = dondeSeRegistro({ resultado: r.cosecha_resultado_geocerca, distanciaKm: r.cosecha_distancia_km, precisionM: r.cosecha_precision_m }, 'tu chacra');
+  const alRegistrar = dondeSeRegistro({
+    resultado: r.cosecha_resultado_geocerca, distanciaKm: r.cosecha_distancia_km, precisionM: r.cosecha_precision_m, distanciaEntregaKm: r.cosecha_distancia_entrega_km,
+  }, 'agricultor');
   return (
     <div className="evidencia-resumen">
       {foto && <a className="evidencia-resumen-foto" href={foto} target="_blank" rel="noopener"><img src={foto} alt={`Foto de la cosecha de ${r.cultivo}`} loading="lazy" /></a>}
