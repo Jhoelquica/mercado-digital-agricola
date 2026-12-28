@@ -472,6 +472,11 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
 
 /* Admin: retiros del almacén. */
 .retiros-almacen { margin-top: 28px; }
+/* En un celular los cuatro filtros no caben en una fila: van de a dos, sin esconder ninguno. */
+@media (max-width: 480px) {
+  .retiros-almacen .ventas-periodo { display: grid; grid-template-columns: 1fr 1fr; width: 100%; border-radius: 24px; }
+  .retiros-almacen .ventas-periodo-btn { min-height: 44px; }
+}
 .retiro-cantidad { margin: 2px 0 10px; font-size: 0.95rem; color: var(--texto); }
 .retiro-cantidad strong { font-size: 1.15rem; color: var(--color-primario); }
 .retiro-nota { display: flex; gap: 6px; align-items: flex-start; margin: 10px 0 0; padding: 8px 12px; border-radius: 10px; background: var(--color-superficie); font-size: 0.86rem; line-height: 1.4; }
