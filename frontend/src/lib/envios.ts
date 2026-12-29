@@ -6,6 +6,8 @@ export const ETIQUETAS_ESTADO_ENVIO: Record<string, string> = {
   en_camino: 'En camino', esperando_camion: 'Esperando que se llene el camión', en_destino: 'El camión llegó a tu ciudad',
   en_agencia: 'En la agencia de tu ciudad', recogido: 'Recogida en la chacra', en_almacen: 'En el almacén', completado: 'Pesada y a la venta',
   entregado: 'Entregado', cancelado: 'Cancelado',
+  // Los que lleva el propio agricultor
+  pendiente_entrega_directa: 'Lo lleva el agricultor', por_confirmar: 'Por confirmar', confirmado: 'Confirmado',
 };
 
 // "hace 5 min", "ayer", "hace 3 días" o la fecha corta si pasó una semana.

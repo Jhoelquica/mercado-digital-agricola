@@ -11,7 +11,7 @@ import uuid
 import logging
 
 import httpx
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials
@@ -35,8 +35,10 @@ from minio_client import subir_foto_entrega, subir_documento_transportista, leer
 from comun.documentos import leer_documento_validado, limite_del_cuerpo
 from fastapi import Response
 import re
+import entrega_agricultor
 import logica_viajes
 import logica_recojos
+import trabajos
 from logica_repartidores import proponer_envio_a_repartidor, intentar_resolver_envio_huerfano, PLAZO_RESPUESTA_MINUTOS, tiene_otro_trabajo
 from logica_repartidores import reofrecer_entregas_directas
 from logica_liquidacion_repartidor import notificar_liquidacion_repartidor
@@ -96,6 +98,7 @@ def iniciar():
     lanzar_reintento_huerfanos_en_hilo()
     lanzar_reintento_liquidacion_repartidor_en_hilo()
     lanzar_reintento_certificacion_en_hilo()
+    trabajos.lanzar_en_hilo()  # lo que entrega el propio agricultor
 
 def calcular_distancia_km(lat1, lon1, lat2, lon2):
     lat1, lon1, lat2, lon2 = map(float, [lat1, lon1, lat2, lon2])
@@ -138,11 +141,11 @@ class UbicacionActualizar(BaseModel):
 #endpoint
 
 
-# Un envío SIN el PIN: es lo que reciben el repartidor, el productor (entrega directa) y el admin en los
-# listados y en cada respuesta que devuelve un envío. El PIN (pin_entrega) es el código que el comprador
-# le dicta al repartidor en la puerta como prueba de que de verdad recibió el pedido: si el repartidor
-# pudiera leerlo, podría marcar la entrega sin ver al comprador y cobrar la liquidación. Solo lo ven el
-# comprador dueño del pedido y el admin (EnvioConPin, en GET /envios/{pedido_id}).
+# Un envío SIN el PIN: es lo que reciben el repartidor, el agricultor que entrega él mismo y el admin en los
+# listados y en cada respuesta que devuelve un envío. El PIN (pin_entrega) es el código que el comprador le
+# dicta en la puerta a quien se lo lleva, como prueba de que de verdad recibió el pedido: si quien lo lleva
+# pudiera leerlo, podría marcar la entrega sin ver al comprador y cobrar. Solo lo ven el comprador dueño del
+# pedido y el admin (EnvioConPin, en GET /envios/{pedido_id}).
 class EnvioSalida(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -171,6 +174,11 @@ class EnvioSalida(BaseModel):
     numero_guia: str | None = None
     fecha_despacho: datetime | None = None
     fecha_recibido: datetime | None = None
+    # Pedidos directos: los lleva el propio agricultor
+    origen: str | None = None
+    confirmar_antes_de: datetime | None = None
+    entregar_antes_de: datetime | None = None
+    dia_entrega: date | None = None
 
 
 class EnvioConPin(EnvioSalida):
@@ -192,10 +200,42 @@ class PropuestaSalida(EnvioSalida):
     responder_antes_de: datetime | None = None
 
 
+class LineaPorEntregar(BaseModel):
+    producto_nombre: str | None = None
+    cantidad: float | None = None
+    unidad: str | None = None
+
+
+class PedidoPorEntregar(BaseModel):
+    """Qué lleva el agricultor, a quién y dónde. Solo lo ve él, y un envío existe recién cuando el pedido está pagado."""
+    comprador_nombre: str | None = None
+    comprador_telefono: str | None = None
+    destino_latitud: float | None = None
+    destino_longitud: float | None = None
+    costo_envio: float | None = None
+    peso_total_kg: float | None = None
+    items: list[LineaPorEntregar] = []
+
+
+class EnvioPorEntregar(EnvioSalida):
+    # None si Pedidos no respondió: el envío se muestra igual, solo sin estos datos.
+    pedido: PedidoPorEntregar | None = None
+
+
+class DiaDeEntrega(BaseModel):
+    dia: date
+
+
 def evento_envio_actualizado(envio) -> dict:
     """envio_actualizado con lo que Notificaciones necesita para escribirle al comprador un aviso claro (la ciudad, si
-    va por agencia o en camión, la guía de la agencia): "en_destino" solo no le dice que tiene que pagar su saldo."""
+    va por agencia o en camión, la guía de la agencia): "en_destino" solo no le dice que tiene que pagar su saldo.
+    Con productor_id, solo si lo lleva el propio agricultor: él se lo entrega, y a él se le paga el envío."""
+    del_agricultor = {
+        "productor_id": str(envio.productor_id),
+        "dia_entrega": envio.dia_entrega.isoformat() if envio.dia_entrega else None,
+    } if envio.lo_lleva_el_agricultor else {}
     return {
+        **del_agricultor,
         "evento": "envio_actualizado",
         "pedido_id": str(envio.pedido_id),
         "estado": envio.estado,
@@ -222,27 +262,23 @@ def listar_envios(db: Session = Depends(get_db), usuario: dict = Depends(requier
         return []
     return db.query(models.Envio).filter(models.Envio.repartidor_id == repartidor.id).all()
 
-def _resumenes_de_entrega(pedidos_ids) -> dict:
-    """pedido_id -> ResumenEntrega, pidiéndoselo a Pedidos por su ruta interna (con el secreto de servicio). Lo que
-    no se pueda obtener queda fuera (la propuesta se muestra sin esos datos): si Pedidos no responde no se insiste
-    con las demás, para no sumar un tiempo de espera por cada propuesta."""
-    resumenes = {}
+def _preguntar_a_pedidos(pedidos_ids, ruta, modelo) -> dict:
+    """pedido_id -> modelo, pidiéndoselo a Pedidos por su ruta interna (con el secreto de servicio). Lo que no se pueda
+    obtener queda fuera (el envío se muestra sin esos datos): si Pedidos no responde no se insiste con los demás, para no
+    sumar un tiempo de espera por cada uno."""
+    respuestas = {}
     try:
         with httpx.Client() as client:
             for pedido_id in pedidos_ids:
-                resp = client.get(
-                    f"{PEDIDOS_URL}/pedidos/interno/{pedido_id}/resumen-entrega",
-                    headers=cabecera_pedidos(),
-                    timeout=5,
-                )
+                resp = client.get(ruta(pedido_id), headers=cabecera_pedidos(), timeout=5)
                 if resp.status_code == 200:
                     try:
-                        resumenes[pedido_id] = ResumenEntrega(**resp.json())
+                        respuestas[pedido_id] = modelo(**resp.json())
                     except (ValueError, TypeError):
                         pass
     except httpx.RequestError:
         pass
-    return resumenes
+    return respuestas
 
 
 #ENDPOINT PARA VER PROPUESTAS PENDIENTES
@@ -258,7 +294,8 @@ def mis_propuestas(db: Session = Depends(get_db), usuario: dict = Depends(requie
         models.Envio.repartidor_id == repartidor.id,
         models.Envio.estado == "propuesto"
     ).all()
-    resumenes = _resumenes_de_entrega([e.pedido_id for e in envios])
+    resumenes = _preguntar_a_pedidos([e.pedido_id for e in envios],
+                                     lambda pedido_id: f"{PEDIDOS_URL}/pedidos/interno/{pedido_id}/resumen-entrega", ResumenEntrega)
     propuestas = []
     for envio in envios:
         propuesta = PropuestaSalida.model_validate(envio)
@@ -294,7 +331,7 @@ def _autorizar_envio(envio, usuario: dict, db: Session, pedido: dict | None = No
     - admin: sí, con PIN.
     - comprador: solo si el pedido es suyo (se le pregunta a Pedidos), con PIN.
     - repartidor: solo si el envío está asignado a él, SIN PIN.
-    Cualquier otro caso: 403. Antes GET /envios/{pedido_id} y GET /envios/{id}/ruta eran públicos."""
+    Cualquier otro caso: 403 (el agricultor ve los que le toca llevar en GET /envios/por-entregar). Antes GET /envios/{pedido_id} y GET /envios/{id}/ruta eran públicos."""
     rol, sub = usuario.get("rol"), str(usuario.get("sub"))
     if rol == "admin":
         return True
@@ -312,8 +349,8 @@ def _resolver_productor_autenticado(token: str):
     """Resuelve el Productor autenticado llamando a GET /productores/me con el mismo bearer
     token del caller — mismo patrón inline que ya usa Productos en varios de sus endpoints (ej.
     subir_imagen) para lo mismo. Sin circuit breaker a propósito: a diferencia de Productos (que
-    llama a Productores en casi todos sus endpoints de escritura), este es el único call site de
-    Transporte hacia Productores, no una dependencia de alto tráfico."""
+    llama a Productores en casi todos sus endpoints de escritura), Transporte lo llama poco: no es una
+    dependencia de alto tráfico."""
     with httpx.Client() as client:
         try:
             resp = client.get(
@@ -344,6 +381,24 @@ def envios_pendientes_entrega_directa(
         models.Envio.productor_id == productor["id"],
     ).all()
 
+@app.get("/envios/por-entregar", response_model=list[EnvioPorEntregar])
+def envios_por_entregar(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor")),
+                        credenciales: HTTPAuthorizationCredentials = Depends(security)):
+    """Los pedidos que el agricultor tiene que llevar él mismo (los directos y los grandes del almacén que ningún
+    repartidor puede cargar), con qué lleva, a quién y dónde. Sin el código del comprador. Primero el que vence antes."""
+    productor = _resolver_productor_autenticado(credenciales.credentials)
+    envios = (db.query(models.Envio)
+              .filter(models.Envio.productor_id == productor["id"], models.Envio.repartidor_id.is_(None),
+                      models.Envio.estado.in_(entrega_agricultor.EN_CURSO))
+              .order_by(models.Envio.entregar_antes_de.asc().nulls_last(), models.Envio.fecha_creacion).all())
+    pedidos = _preguntar_a_pedidos([e.pedido_id for e in envios],
+                                   lambda pedido_id: f"{PEDIDOS_URL}/pedidos/interno/{pedido_id}", PedidoPorEntregar)
+    por_entregar = [EnvioPorEntregar.model_validate(envio) for envio in envios]
+    for envio in por_entregar:
+        envio.pedido = pedidos.get(envio.pedido_id)
+    return por_entregar
+
+
 # Solo los que de verdad necesitan que el Admin registre un vehículo más grande (motivo_pendiente
 # == "sin_capacidad_suficiente") — no los que simplemente esperan que se libere cualquier
 # repartidor (motivo_pendiente == "sin_repartidor_disponible"), que no requieren ninguna acción
@@ -365,6 +420,8 @@ def obtener_ruta(envio_id: uuid.UUID, db: Session = Depends(get_db), usuario: di
     # quién es); el resto se autoriza con la base de Transporte y el pedido se pide después, para la ruta.
     pedido = _pedido_interno(envio.pedido_id) if usuario.get("rol") == "comprador" else None
     _autorizar_envio(envio, usuario, db, pedido=pedido)
+    if envio.lo_lleva_el_agricultor:
+        return {"disponible": False, "mensaje": "Este pedido lo lleva el propio agricultor: su ubicación no se muestra en el mapa."}
     pedido = pedido or _pedido_interno(envio.pedido_id)
 
     if not pedido.get("destino_latitud") or not pedido.get("destino_longitud"):
@@ -457,6 +514,9 @@ def obtener_envio(pedido_id: uuid.UUID, db: Session = Depends(get_db), usuario: 
     ve_el_pin = _autorizar_envio(envio, usuario, db)
     modelo = EnvioConPin if ve_el_pin else EnvioSalida
     datos = modelo.model_validate(envio).model_dump(mode="json")
+    if envio.lo_lleva_el_agricultor and usuario.get("rol") != "admin":
+        # Dónde estaba el agricultor al marcar la entrega puede ser su casa: eso solo lo ve el admin.
+        datos.update(entrega_latitud=None, entrega_longitud=None)
     if envio.viaje_id:
         viaje = db.query(models.Viaje).filter(models.Viaje.id == envio.viaje_id).first()
         datos["viaje"] = logica_viajes.resumen_de_viaje(db, viaje) if viaje else None
@@ -506,13 +566,10 @@ def _liquidar_al_repartidor(db: Session, envio: models.Envio):
 
 
 def _efectos_post_entrega(db: Session, envio: models.Envio):
-    """Cadena de efectos secundarios al confirmar una entrega — compartida entre el productor
-    (entrega directa, sin PIN/foto/GPS, vía PATCH /estado) y el repartidor (vía POST /entregar).
-    Extraída sin cambiar nada de su comportamiento — antes vivía inline dentro de
-    actualizar_estado()."""
-    # Solo si hubo repartidor (una entrega directa por el productor nunca tuvo uno asignado —
-    # envio.repartidor_id sigue en None de punta a punta): no hay a quién liberar ni a quién
-    # buscarle un huérfano nuevo, porque nadie quedó libre.
+    """Lo que sigue a una entrega confirmada (confirmar_entrega), la haya hecho un repartidor o el propio agricultor. Lo
+    que gana el agricultor no va aquí: lo liquida Pagos al recibir el aviso de la entrega (envio_actualizado)."""
+    # Solo si hubo repartidor (el que lleva el propio agricultor no tiene): si no, no hay a quién
+    # liberar ni a quién buscarle un huérfano nuevo, porque nadie quedó libre.
     if envio.viaje_id:
         _cerrar_viaje_si_termino(db, envio.viaje_id)
     elif envio.repartidor_id:
@@ -545,9 +602,8 @@ def _efectos_post_entrega(db: Session, envio: models.Envio):
             exc_info=True,
         )
 
-    # Mismo guard que arriba: sin repartidor no hay nada que liquidarle por transporte (una
-    # entrega directa no tuvo costo de repartidor) — mandar "repartidor_id": "None" a Pagos
-    # crearía una liquidación basura para un repartidor que nunca existió.
+    # Mismo guard que arriba: sin repartidor no hay a quién liquidarle el envío — mandar
+    # "repartidor_id": "None" a Pagos crearía una liquidación basura para un repartidor que nunca existió.
     if envio.repartidor_id:
         # Mismo criterio no intrusivo que arriba: un fallo acá no bloquea nada ni deshace la
         # entrega ya confirmada. envio.liquidacion_confirmada sigue en False y
@@ -565,104 +621,90 @@ def _efectos_post_entrega(db: Session, envio: models.Envio):
             )
 
 
+def _envio_que_lleva(db: Session, envio_id, usuario: dict, credenciales) -> models.Envio:
+    """El envío que lleva quien lo pide (un repartidor, o el agricultor que entrega él mismo), con su fila bloqueada: dos
+    cambios a la vez se turnan, también con la cancelación del admin y con un plazo que vence. 404 si no existe, 403 si lo
+    lleva otro y 409 si se canceló."""
+    es_agricultor = usuario.get("rol") == "productor"
+    # Antes de bloquear: el agricultor se pregunta a otro servicio.
+    quien = _resolver_productor_autenticado(credenciales.credentials)["id"] if es_agricultor else _repartidor_de(usuario, db).id
+    envio = db.query(models.Envio).filter(models.Envio.id == envio_id).with_for_update().first()
+    if not envio:
+        raise HTTPException(status_code=404, detail="Envío no encontrado")
+    lo_lleva = (envio.productor_id if envio.lo_lleva_el_agricultor else None) if es_agricultor else envio.repartidor_id
+    if str(lo_lleva) != str(quien):
+        raise HTTPException(status_code=403, detail="Este envío no es tuyo: lo lleva otra persona")
+    if envio.estado == "cancelado":
+        raise HTTPException(status_code=409, detail="Este pedido se canceló: ya no hay que llevarlo.")
+    return envio
+
+
+@app.post("/envios/{envio_id}/confirmar", response_model=EnvioSalida)
+def confirmar_dia_de_entrega(envio_id: uuid.UUID, datos: DiaDeEntrega, db: Session = Depends(get_db),
+                             usuario: dict = Depends(requiere_rol("productor")),
+                             credenciales: HTTPAuthorizationCredentials = Depends(security)):
+    """El agricultor confirma un pedido directo diciendo qué día lo lleva. Lo puede cambiar mientras no haya salido."""
+    envio = _envio_que_lleva(db, envio_id, usuario, credenciales)
+    if entrega_agricultor.confirmar_dia(envio, datos.dia):
+        registrar_evento(db, "envio_actualizado", evento_envio_actualizado(envio))
+    db.commit()
+    db.refresh(envio)
+    return envio
+
+
 @app.patch("/envios/{envio_id}/estado", response_model=EnvioSalida)
 def actualizar_estado(
-    envio_id: str,
+    envio_id: uuid.UUID,
     datos: EstadoEnvio,
     db: Session = Depends(get_db),
     usuario: dict = Depends(requiere_rol("repartidor", "productor")),
     credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
-    # Bloqueada, como en la cancelación: un "en camino" no pisa un envío que el admin acaba de cancelar.
-    envio = db.query(models.Envio).filter(models.Envio.id == envio_id).with_for_update().first()
-    if not envio:
-        raise HTTPException(status_code=404, detail="Envío no encontrado")
-    if envio.estado == "cancelado":
-        raise HTTPException(status_code=409, detail="Este envío se canceló: ya no se puede cambiar.")
+    """«Ya salí con el pedido»: el único estado que quien lo lleva marca sin evidencia. Los demás tienen su propia ruta: la
+    entrega pide el código del comprador y una foto; la agencia, su guía y su foto; el camión sale y llega con su viaje."""
+    if datos.estado == "entregado":
+        raise HTTPException(
+            status_code=400,
+            detail="Para marcar un envío como entregado usa POST /envios/{id}/entregar con el código del comprador y una foto.",
+        )
+    if datos.estado != "en_camino":
+        raise HTTPException(status_code=422, detail="Aquí solo se marca que el pedido ya salió (en_camino).")
 
-    if usuario.get("rol") == "repartidor":
-        # "asignado"/"en_camino" siguen igual acá. "entregado" ya NO — un repartidor tiene que
-        # confirmar la entrega con el PIN del comprador y una foto (ver POST
-        # /envios/{id}/entregar), no con un simple cambio de estado sin evidencia.
-        if datos.estado == "entregado":
-            raise HTTPException(
-                status_code=400,
-                detail="Para marcar un envío como entregado usa POST /envios/{id}/entregar con el código del comprador y una foto.",
-            )
-        repartidor = db.query(models.Repartidor).filter(
-            models.Repartidor.usuario_id == usuario.get("sub")
-        ).first()
-        if not repartidor:
-            raise HTTPException(status_code=404, detail="Aún no tienes un perfil de repartidor")
-        if str(envio.repartidor_id) != str(repartidor.id):
-            raise HTTPException(status_code=403, detail="No puedes actualizar el estado de un envío que no es tuyo")
-    else:
-        # Productor: solo puede cerrar una entrega directa que ya asumió, y solo hacia
-        # "entregado" — a diferencia del repartidor, acá SÍ hay una whitelist estricta, porque
-        # no hay ninguna transición previa legítima que preservar (esta es la única que un
-        # productor puede hacer por este endpoint). Sin PIN/foto: una entrega directa no tiene
-        # repartidor de por medio, así que no aplica el mismo riesgo de "¿de verdad se entregó?".
-        if datos.estado != "entregado":
-            raise HTTPException(status_code=403, detail="Un productor solo puede marcar un envío como entregado")
-        if envio.estado != "pendiente_entrega_directa":
-            raise HTTPException(status_code=409, detail="Este envío no está pendiente de entrega directa")
-        productor = _resolver_productor_autenticado(credenciales.credentials)
-        if str(envio.productor_id) != str(productor["id"]):
-            raise HTTPException(status_code=403, detail="No puedes actualizar un envío que no te corresponde")
+    envio = _envio_que_lleva(db, envio_id, usuario, credenciales)
+    if envio.estado == "en_camino":
+        return envio  # ya lo había marcado: repetirlo no avisa otra vez al comprador
+    if envio.lo_lleva_el_agricultor:
+        entrega_agricultor.comprobar_que_puede_salir(envio)
+    elif envio.estado != "asignado":
+        raise HTTPException(status_code=409, detail="Este envío no está listo para salir.")
 
-    envio.estado = datos.estado
+    envio.estado = "en_camino"
     registrar_evento(db, "envio_actualizado", evento_envio_actualizado(envio))
     db.commit()
     db.refresh(envio)
-
-    if datos.estado == "entregado":
-        _efectos_post_entrega(db, envio)
-
     return envio
 
 
-@app.post("/envios/{envio_id}/entregar", response_model=EnvioSalida)
-def confirmar_entrega(
-    envio_id: str,
-    pin: str = Form(...),
-    foto: UploadFile = File(...),
-    db: Session = Depends(get_db),
-    usuario: dict = Depends(requiere_rol("repartidor")),
-):
-    """Evidencia de entrega para envíos con repartidor: PIN que el comprador le dicta en la
-    puerta (ver pin_entrega, generado al crear el envío), foto del paquete entregado, y la
-    última posición GPS que el repartidor ya venía enviando cada 15s (ver PATCH /ubicacion) —
-    copiada a entrega_latitud/longitud ANTES de que siga cambiando con el siguiente envío."""
-    if foto.content_type not in ["image/jpeg", "image/png", "image/webp"]:
-        raise HTTPException(status_code=422, detail="Solo se permiten imágenes JPEG, PNG o WEBP")
-    # Tamaño y contenido reales (ver comun/imagenes.py), antes de tocar la base: una foto inválida no gasta un intento
-    # del código ni cambia nada.
-    datos_foto, tipo_foto = leer_imagen_validada(foto)
-
-    repartidor = db.query(models.Repartidor).filter(
-        models.Repartidor.usuario_id == usuario.get("sub")
-    ).first()
-    if not repartidor:
-        raise HTTPException(status_code=404, detail="Aún no tienes un perfil de repartidor")
-
-    # with_for_update: dos intentos simultáneos con el mismo envío se turnan en vez de leer el mismo
-    # contador de fallos (sin esto, mandar muchos códigos en paralelo esquivaba el tope de intentos).
-    envio = db.query(models.Envio).filter(models.Envio.id == envio_id).with_for_update().first()
-    if not envio:
-        raise HTTPException(status_code=404, detail="Envío no encontrado")
-    if str(envio.repartidor_id) != str(repartidor.id):
-        raise HTTPException(status_code=403, detail="No puedes confirmar la entrega de un envío que no es tuyo")
-    if envio.modalidad_envio == "agencia":
+def _comprobar_que_se_puede_entregar(envio) -> None:
+    """409 si a este envío todavía no le toca (o no le corresponde) entregarse con el código del comprador."""
+    if envio.lo_lleva_el_agricultor:
+        entrega_agricultor.comprobar_que_puede_entregar(envio)
+    elif envio.modalidad_envio == "agencia":
         raise HTTPException(status_code=409, detail="Este pedido va por agencia: regístralo con \"Dejé el pedido en la agencia\".")
-    if envio.modalidad_envio == "camion":
+    elif envio.modalidad_envio == "camion":
         if envio.estado != "en_destino":
             raise HTTPException(status_code=409, detail="Marca primero que el camión llegó a la ciudad.")
         if not envio.saldo_pagado:
             raise HTTPException(status_code=409, detail="El comprador todavía no pagó el saldo (30%): no descargues hasta que el sistema lo confirme.")
-    elif envio.estado not in ["asignado", "en_camino"]:
+    elif envio.estado not in ("asignado", "en_camino"):
         raise HTTPException(status_code=409, detail="Este envío no está en un estado que permita confirmar la entrega")
-    # Sin este tope, el repartidor podía probar los 10.000 códigos posibles y marcar la entrega sin ver
-    # al comprador. La comparación va en tiempo constante.
+
+
+def _comprobar_codigo(db: Session, envio, pin: str) -> None:
+    """El código que el comprador dicta en la puerta. Con la fila del envío bloqueada: dos intentos a la vez se turnan en vez
+    de leer el mismo contador de fallos (sin esto, mandar muchos códigos en paralelo esquivaba el tope). Sin el tope, quien
+    lo lleva podía probar los 10.000 códigos posibles y marcar la entrega sin ver al comprador. La comparación va en tiempo
+    constante."""
     ahora = datetime.utcnow()
     if envio.pin_bloqueado_hasta and envio.pin_bloqueado_hasta > ahora:
         minutos = -(-int((envio.pin_bloqueado_hasta - ahora).total_seconds()) // 60)
@@ -670,34 +712,61 @@ def confirmar_entrega(
             status_code=429,
             detail=f"Demasiados códigos incorrectos. Vuelve a intentarlo en {max(minutos, 1)} minuto(s).",
         )
-    if not envio.pin_entrega or not hmac.compare_digest(pin.encode("utf-8"), envio.pin_entrega.encode("utf-8")):
-        envio.pin_intentos_fallidos = (envio.pin_intentos_fallidos or 0) + 1
-        restantes = MAX_INTENTOS_PIN - envio.pin_intentos_fallidos
-        if restantes <= 0:
-            # El intento que agota el tope ya responde 429: el repartidor lo ve al momento, no en el
-            # siguiente intento.
-            envio.pin_bloqueado_hasta = ahora + timedelta(minutes=BLOQUEO_PIN_MINUTOS)
-            envio.pin_intentos_fallidos = 0
-            db.commit()
-            raise HTTPException(
-                status_code=429,
-                detail=f"Demasiados códigos incorrectos. Por seguridad, la confirmación de este envío se bloqueó {BLOQUEO_PIN_MINUTOS} minutos.",
-            )
+    if envio.pin_entrega and hmac.compare_digest(pin.encode("utf-8"), envio.pin_entrega.encode("utf-8")):
+        return
+    envio.pin_intentos_fallidos = (envio.pin_intentos_fallidos or 0) + 1
+    restantes = MAX_INTENTOS_PIN - envio.pin_intentos_fallidos
+    if restantes <= 0:
+        # El intento que agota el tope ya responde 429: se ve al momento, no en el siguiente intento.
+        envio.pin_bloqueado_hasta = ahora + timedelta(minutes=BLOQUEO_PIN_MINUTOS)
+        envio.pin_intentos_fallidos = 0
         db.commit()
         raise HTTPException(
-            status_code=400,
-            detail=f"El código no coincide con el que le dieron al comprador. Te quedan {restantes} intento{'s' if restantes != 1 else ''} antes de que se bloquee.",
+            status_code=429,
+            detail=f"Demasiados códigos incorrectos. Por seguridad, la confirmación de este envío se bloqueó {BLOQUEO_PIN_MINUTOS} minutos.",
         )
+    db.commit()
+    raise HTTPException(
+        status_code=400,
+        detail=f"El código no coincide con el que le dieron al comprador. Te quedan {restantes} intento{'s' if restantes != 1 else ''} antes de que se bloquee.",
+    )
+
+
+@app.post("/envios/{envio_id}/entregar", response_model=EnvioSalida)
+def confirmar_entrega(
+    envio_id: uuid.UUID,
+    pin: str = Form(...),
+    foto: UploadFile = File(...),
+    latitud: str | None = Form(None),
+    longitud: str | None = Form(None),
+    db: Session = Depends(get_db),
+    usuario: dict = Depends(requiere_rol("repartidor", "productor")),
+    credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """La única manera de cerrar una entrega, la haga un repartidor o el propio agricultor: el código que el comprador le
+    dicta en la puerta (ver pin_entrega, generado al crear el envío) y una foto de lo entregado. La ubicación acompaña si la
+    hay y nunca bloquea: la del repartidor es la última que venía mandando (PATCH /ubicacion), copiada antes de que siga
+    cambiando con el siguiente envío; la del agricultor, la de su celular en ese momento (latitud y longitud, opcionales)."""
+    if foto.content_type not in ["image/jpeg", "image/png", "image/webp"]:
+        raise HTTPException(status_code=422, detail="Solo se permiten imágenes JPEG, PNG o WEBP")
+    # Tamaño y contenido reales (ver comun/imagenes.py), antes de tocar la base: una foto inválida no gasta un intento
+    # del código ni cambia nada.
+    datos_foto, tipo_foto = leer_imagen_validada(foto)
+
+    envio = _envio_que_lleva(db, envio_id, usuario, credenciales)
+    _comprobar_que_se_puede_entregar(envio)
+    _comprobar_codigo(db, envio, pin)
 
     try:
         url_foto = subir_foto_entrega(io.BytesIO(datos_foto), tipo_foto)
     except Exception:
         raise HTTPException(status_code=502, detail="No se pudo subir la foto al almacenamiento")
 
+    donde = (entrega_agricultor.ubicacion_al_entregar(latitud, longitud) if envio.lo_lleva_el_agricultor
+             else (envio.repartidor_latitud, envio.repartidor_longitud))
     envio.estado = "entregado"
     envio.foto_entrega_url = url_foto
-    envio.entrega_latitud = envio.repartidor_latitud
-    envio.entrega_longitud = envio.repartidor_longitud
+    envio.entrega_latitud, envio.entrega_longitud = donde
     envio.pin_intentos_fallidos = 0
     envio.pin_bloqueado_hasta = None
     registrar_evento(db, "envio_actualizado", evento_envio_actualizado(envio))
@@ -1436,7 +1505,8 @@ def recojos_en_curso(db: Session = Depends(get_db), usuario: dict = Depends(requ
 
 
 # ============ Cancelar el envío de un pedido pagado que se cancela (lo pide Pedidos, con el token del admin) ============
-ESTADOS_ENVIO_CANCELABLES = ("pendiente", "pendiente_asignacion", "propuesto", "asignado", "esperando_camion", "pendiente_entrega_directa")
+ESTADOS_ENVIO_CANCELABLES = ("pendiente", "pendiente_asignacion", "propuesto", "asignado", "esperando_camion",
+                             "pendiente_entrega_directa", "por_confirmar", "confirmado")
 ESTADOS_QUE_YA_SALIERON = {"en_camino": "en camino", "en_destino": "en la ciudad de destino", "en_agencia": "en la agencia de carga",
                            "entregado": "entregado"}
 

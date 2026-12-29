@@ -108,7 +108,8 @@ export const usePagosPorHacer = () => useQuery({
 });
 
 // ---- pedidos pagados sin entregar
-export const ENVIOS_QUE_SE_PUEDEN_CANCELAR = ['pendiente', 'pendiente_asignacion', 'propuesto', 'asignado', 'esperando_camion', 'pendiente_entrega_directa'];
+export const ENVIOS_QUE_SE_PUEDEN_CANCELAR = ['pendiente', 'pendiente_asignacion', 'propuesto', 'asignado', 'esperando_camion', 'pendiente_entrega_directa',
+  'por_confirmar', 'confirmado'];
 
 export function textoEnvioSinEntregar(envio: EnvioDetalle | null): { texto: string; alerta?: boolean } {
   if (!envio) return { texto: 'Todavía sin envío', alerta: true };
@@ -118,6 +119,8 @@ export function textoEnvioSinEntregar(envio: EnvioDetalle | null): { texto: stri
   if (envio.estado === 'pendiente_asignacion') return { texto: 'Sin repartidor: nadie lo tomó todavía', alerta: true };
   if (envio.estado === 'propuesto') return { texto: `Ofrecido a ${envio.transportista || 'un repartidor'}: falta que acepte` };
   if (envio.estado === 'asignado') return { texto: `${envio.transportista || 'Un repartidor'} lo va a llevar` };
+  if (envio.estado === 'por_confirmar') return { texto: 'Lo lleva el agricultor: falta que diga qué día' };
+  if (envio.estado === 'confirmado') return { texto: 'Lo lleva el agricultor: ya dijo qué día' };
   return { texto: ETIQUETAS_ESTADO_ENVIO[envio.estado || ''] || envio.estado || '' };
 }
 

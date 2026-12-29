@@ -495,8 +495,8 @@ def _aplicar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=N
     - adelanto: el pedido se confirma y sube al camión (pago_confirmado con adelanto=True); las liquidaciones esperan al
       saldo, porque el pedido todavía no está pagado entero;
     - saldo: aprobado y saldo_pagado (el chofer ya puede descargar).
-    pago_confirmado dice de dónde sale el pedido: uno que entrega el propio agricultor no se le propone a un repartidor,
-    aunque en ese momento Pedidos no le conteste a Transporte."""
+    pago_confirmado dice de dónde sale el pedido y, si lo entrega el propio agricultor, quién es: así Transporte se lo asigna
+    a él, y no a un repartidor, aunque en ese momento Pedidos no le conteste."""
     ahora = datetime.utcnow()
     origen = pago.origen or models.ORIGEN_ALMACEN
     pago.parte_en_revision = None
@@ -518,8 +518,9 @@ def _aplicar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=N
         pago.estado = "aprobado"
         pago.metodo = metodo
         pago.culqi_charge_id = cargo_id or pago.culqi_charge_id
+        del_agricultor = {"productor_id": str(pago.productor_id)} if pago.es_directo else {}
         registrar_evento(db, "pago_confirmado", {"pedido_id": str(pago.pedido_id), "monto": _dinero(pago.monto),
-                                                 "origen": origen})
+                                                 "origen": origen, **del_agricultor})
 
 
 def _registrar_parte_pagada(db: Session, pago, parte: str, metodo: str, cargo_id=None) -> None:

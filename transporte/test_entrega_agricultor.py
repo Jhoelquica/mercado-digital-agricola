@@ -1,0 +1,507 @@
+"""Lo que el agricultor le lleva él mismo al comprador (entrega_agricultor.py y sus rutas en main.py): el pedido directo («En
+ChakraShop, lo entrego yo») y el pedido grande del almacén que ningún repartidor puede cargar.
+
+La base es la Postgres de pruebas. Productores, Pedidos, Certificación y Pagos se reemplazan por una red falsa.
+"""
+import json
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+from fastapi import Header
+from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
+
+import entrega_agricultor
+import logica_certificacion
+import logica_liquidacion_repartidor
+import logica_repartidores
+import main
+import models
+import rabbitmq_consumer
+import trabajos
+from comun.auth import security, verificar_token
+from comun.conftest import bandeja  # noqa: F401 - es una fixture
+
+client = TestClient(main.app)
+
+FOTO = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(40)  # los primeros bytes de un JPEG de verdad
+AL_ENTREGAR = {"latitud": "-13.158712", "longitud": "-74.223345"}
+COMPRADOR = str(uuid.uuid4())
+
+
+# ---------------------------------------------------------------- andamiaje
+
+class Red:
+    """Lo que contestan los otros servicios y lo que se les manda."""
+
+    def __init__(self):
+        self.productor_id, self.cuenta = str(uuid.uuid4()), str(uuid.uuid4())
+        self.pedidos_caido, self.sin_cuenta, self.enviado, self.al_preguntar = False, False, [], None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def _responder(self, metodo, url, datos):
+        return httpx.Response(200, json=datos, request=httpx.Request(metodo, url))
+
+    def get(self, url, **kwargs):
+        if url.endswith("/productores/me"):
+            return self._responder("GET", url, {"id": self.productor_id})
+        assert "/pedidos/interno/" in url, url
+        if self.pedidos_caido:
+            raise httpx.ConnectError("Pedidos caído")
+        if self.al_preguntar:
+            self.al_preguntar()
+        return self._responder("GET", url, {
+            "id": url.rsplit("/", 1)[1], "usuario_id": COMPRADOR, "estado": "confirmado", "origen": "directo",
+            "productor_id": self.productor_id, "productor_usuario_id": None if self.sin_cuenta else self.cuenta,
+            "comprador_nombre": "Rosa Quispe", "comprador_telefono": "987654321", "destino_latitud": -13.1587,
+            "destino_longitud": -74.2233, "costo_envio": 8.0, "peso_total_kg": 120.0, "requiere_vehiculo_grande": True,
+            "items": [{"producto_id": str(uuid.uuid4()), "producto_nombre": "Papa nativa", "cantidad": 3, "unidad": "saco"}]})
+
+    def post(self, url, json=None, **kwargs):
+        self.enviado.append((url, json))
+        return self._responder("POST", url, {"mensaje": "ok"})
+
+
+@pytest.fixture(autouse=True)
+def red(monkeypatch):
+    simulada = Red()
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: simulada)
+    monkeypatch.setattr(main, "subir_foto_entrega", lambda *a, **kw: "http://minio/entrega.jpg")
+    # La base se reusa entre corridas: lo que dejaron otras pruebas no se lleva los avisos ni a los repartidores de esta.
+    _con_db(lambda db: (
+        db.query(models.Envio).filter(models.Envio.estado.in_((*entrega_agricultor.EN_CURSO, "pendiente_asignacion")))
+          .update({"estado": "cancelado"}, synchronize_session=False),
+        db.query(models.Repartidor).update({"estado_disponibilidad": "desconectado"}, synchronize_session=False)))
+    yield simulada
+    main.app.dependency_overrides.pop(verificar_token, None)
+    main.app.dependency_overrides.pop(security, None)
+
+
+def _con_db(hacer):
+    db = main.SessionLocal(expire_on_commit=False)  # lo que devuelve se puede leer con la sesión ya cerrada
+    try:
+        resultado = hacer(db)
+        db.commit()
+        return resultado
+    finally:
+        db.close()
+
+
+def _como(rol, sub=None):
+    main.app.dependency_overrides[verificar_token] = lambda: {"sub": str(sub or uuid.uuid4()), "rol": rol}
+    main.app.dependency_overrides[security] = lambda: HTTPAuthorizationCredentials(scheme="Bearer", credentials="token")
+
+
+def _pagar(red, pedido_id=None, **cambios):
+    """Llega el pago_confirmado de un pedido directo. Devuelve el id del pedido."""
+    pedido_id = str(pedido_id or uuid.uuid4())
+    aviso = {"evento": "pago_confirmado", "pedido_id": pedido_id, "monto": "108.00", "origen": "directo",
+             "productor_id": red.productor_id, "evento_id": str(uuid.uuid4()), **cambios}
+    canal = MagicMock()
+    rabbitmq_consumer._procesar_mensaje(canal, MagicMock(), None, json.dumps(aviso).encode())
+    canal.basic_ack.assert_called_once()
+    return pedido_id
+
+
+def _envio(pedido_id) -> models.Envio:
+    return _con_db(lambda db: db.query(models.Envio).filter(models.Envio.pedido_id == pedido_id).one())
+
+
+def _cambiar(pedido_id, **valores):
+    _con_db(lambda db: db.query(models.Envio).filter(models.Envio.pedido_id == pedido_id).update(valores))
+
+
+def _del_almacen(red, **cambios) -> str:
+    """Un pedido grande del almacén que ningún repartidor puede cargar: lo lleva el agricultor. Devuelve el id del pedido."""
+    pedido_id = str(uuid.uuid4())
+    datos = {"pedido_id": pedido_id, "estado": "pendiente_entrega_directa", "productor_id": red.productor_id,
+             "pin_entrega": "4821", "modalidad_envio": "local", **cambios}
+    _con_db(lambda db: db.add(models.Envio(**datos)))
+    return pedido_id
+
+
+def _hoy():
+    return entrega_agricultor.dia_en_peru(datetime.utcnow())
+
+
+def _confirmar(pedido_id, dia=None):
+    return client.post(f"/envios/{_envio(pedido_id).id}/confirmar", json={"dia": (dia or _hoy()).isoformat()})
+
+
+def _salir(pedido_id):
+    return client.patch(f"/envios/{_envio(pedido_id).id}/estado", json={"estado": "en_camino"})
+
+
+def _entregar(pedido_id, pin=None, foto=FOTO, **ubicacion):
+    envio = _envio(pedido_id)
+    return client.post(f"/envios/{envio.id}/entregar", data={"pin": pin or envio.pin_entrega, **ubicacion},
+                       files={"foto": ("foto.jpg", foto, "image/jpeg")})
+
+
+def _avisos(bandeja, pedido_id, tipo):
+    return [a for a in bandeja(tipo) if a["pedido_id"] == pedido_id]
+
+
+def _estados_avisados(bandeja, pedido_id):
+    return [a["estado"] for a in _avisos(bandeja, pedido_id, "envio_actualizado")]
+
+
+def _repartidor(capacidad=1000):
+    return _con_db(lambda db: _nuevo(db, models.Repartidor(
+        usuario_id=uuid.uuid4(), nombre="QA rep", dni="00000001", tipo_vehiculo="camioneta",
+        capacidad_maxima_kg=capacidad, estado_disponibilidad="disponible")))
+
+
+def _nuevo(db, fila):
+    db.add(fila)
+    db.commit()
+    db.refresh(fila)
+    return fila
+
+
+def _a_la_vez(*tareas):
+    """Las corre en hilos que arrancan juntos y devuelve lo que devolvió cada una."""
+    juntos = threading.Barrier(len(tareas))
+
+    def correr(tarea):
+        juntos.wait(timeout=10)
+        return tarea()
+
+    with ThreadPoolExecutor(len(tareas)) as grupo:
+        return list(grupo.map(correr, tareas))
+
+
+# ---------------------------------------------------------------- nace con el pago
+
+def test_el_pago_de_un_pedido_directo_crea_su_envio_y_le_avisa_al_agricultor(red, bandeja):
+    repartidor = _repartidor()
+    antes = datetime.utcnow()
+    pedido_id = _pagar(red)
+
+    envio = _envio(pedido_id)
+    assert (envio.estado, envio.origen, str(envio.productor_id), envio.repartidor_id) == ("por_confirmar", "directo", red.productor_id, None)
+    assert envio.pin_entrega.isdigit() and len(envio.pin_entrega) == 4
+    assert abs(envio.confirmar_antes_de - antes - timedelta(hours=12)) < timedelta(minutes=1)
+    assert abs(envio.entregar_antes_de - antes - timedelta(hours=48)) < timedelta(minutes=1)
+    [aviso] = _avisos(bandeja, pedido_id, "pedido_por_entregar")
+    assert {k: v for k, v in aviso.items() if k != "evento_id"} == {
+        "evento": "pedido_por_entregar", "usuario_id": red.cuenta, "productor_id": red.productor_id, "pedido_id": pedido_id,
+        "confirmar_antes_de": envio.confirmar_antes_de.isoformat(), "entregar_antes_de": envio.entregar_antes_de.isoformat(),
+        "dia_entrega": None, "productos": ["Papa nativa"]}
+
+    # Nunca se le ofrece a un repartidor, por ninguno de los caminos que le buscan uno.
+    def buscarle_repartidor(db):
+        logica_repartidores.proponer_envio_a_repartidor(envio.id, db)
+        logica_repartidores.intentar_resolver_envio_huerfano(db)
+        logica_repartidores.reofrecer_entregas_directas(db)
+        logica_repartidores.pasar_propuestas_sin_respuesta(db)
+        return db.query(models.Repartidor.estado_disponibilidad).filter(models.Repartidor.id == repartidor.id).scalar()
+
+    assert _con_db(buscarle_repartidor) == "disponible"
+    assert (_envio(pedido_id).estado, _envio(pedido_id).repartidor_id) == ("por_confirmar", None)
+
+
+def test_el_mismo_pago_repetido_o_a_la_vez_crea_un_envio_y_avisa_una_vez(red, bandeja):
+    pedido_id = str(uuid.uuid4())
+    _a_la_vez(*[lambda: _pagar(red, pedido_id)] * 4)
+    primero = _envio(pedido_id)  # uno solo
+    _pagar(red, pedido_id)
+    assert _envio(pedido_id).entregar_antes_de == primero.entregar_antes_de  # el repetido no le da más tiempo
+    trabajos.una_pasada()
+    assert len(_avisos(bandeja, pedido_id, "pedido_por_entregar")) == 1
+
+
+def test_sin_decir_que_agricultor_lo_lleva_no_se_crea_nada(red):
+    """El mensaje falla y termina en la cola de fallidos: a quién le toca no se adivina."""
+    pedido_id = str(uuid.uuid4())
+    aviso = {"evento": "pago_confirmado", "pedido_id": pedido_id, "origen": "directo"}
+    canal = MagicMock()
+    with pytest.raises(KeyError):
+        rabbitmq_consumer._procesar_mensaje(canal, MagicMock(), None, json.dumps(aviso).encode())
+    canal.basic_ack.assert_not_called()
+    assert _con_db(lambda db: db.query(models.Envio).filter(models.Envio.pedido_id == pedido_id).count()) == 0
+
+
+@pytest.mark.parametrize("falla", ["caido", "sin_cuenta"])
+def test_si_pedidos_no_dice_su_cuenta_el_aviso_sale_en_la_pasada_siguiente_y_una_sola_vez(red, bandeja, falla):
+    red.pedidos_caido, red.sin_cuenta = falla == "caido", falla == "sin_cuenta"
+    pedido_id = _pagar(red)
+    trabajos.una_pasada()
+    assert _envio(pedido_id).estado == "por_confirmar" and _avisos(bandeja, pedido_id, "pedido_por_entregar") == []
+
+    red.pedidos_caido = red.sin_cuenta = False
+    juntas = threading.Barrier(2, timeout=5)
+    red.al_preguntar = juntas.wait  # las dos réplicas llegan a preguntar por él antes de que una le avise
+    _a_la_vez(trabajos.una_pasada, trabajos.una_pasada)
+    red.al_preguntar = None
+    trabajos.una_pasada()
+    [aviso] = _avisos(bandeja, pedido_id, "pedido_por_entregar")
+    assert aviso["usuario_id"] == red.cuenta and str(_envio(pedido_id).productor_usuario_id) == red.cuenta
+
+
+def test_el_que_se_cancelo_antes_de_llegar_el_pago_no_nace_ni_se_avisa(red, bandeja):
+    pedido_id = str(uuid.uuid4())
+    _como("admin")
+    assert client.post(f"/envios/pedido/{pedido_id}/cancelar").json()["estado"] == "cancelado"
+    _pagar(red, pedido_id)
+    trabajos.una_pasada()
+    assert _envio(pedido_id).estado == "cancelado" and _avisos(bandeja, pedido_id, "pedido_por_entregar") == []
+
+
+# ---------------------------------------------------------------- por confirmar -> confirmado con su día
+
+def test_confirma_con_un_dia_dentro_de_las_48_horas_y_lo_puede_cambiar(red, bandeja):
+    pedido_id = _pagar(red)
+    ultimo = entrega_agricultor.dia_en_peru(_envio(pedido_id).entregar_antes_de)
+    _como("productor")
+    for fuera in (_hoy() - timedelta(days=1), ultimo + timedelta(days=1)):
+        resp = _confirmar(pedido_id, fuera)
+        assert resp.status_code == 422 and "Elige un día" in resp.json()["detail"], resp.text
+    assert (_envio(pedido_id).estado, _envio(pedido_id).dia_entrega) == ("por_confirmar", None)
+
+    for dia in (_hoy(), _hoy(), ultimo):  # repetir el mismo no avisa otra vez
+        resp = _confirmar(pedido_id, dia)
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["estado"], resp.json()["dia_entrega"]) == ("confirmado", dia.isoformat())
+    avisos = _avisos(bandeja, pedido_id, "envio_actualizado")
+    assert [(a["estado"], a["dia_entrega"], a["productor_id"]) for a in avisos] == [
+        ("confirmado", _hoy().isoformat(), red.productor_id), ("confirmado", ultimo.isoformat(), red.productor_id)]
+    _como("comprador", COMPRADOR)
+    visto = client.get(f"/envios/{pedido_id}").json()
+    assert (visto["dia_entrega"], visto["origen"], visto["pin_entrega"]) == (ultimo.isoformat(), "directo", _envio(pedido_id).pin_entrega)
+
+
+def test_con_el_plazo_de_entrega_pasado_ya_no_se_elige_dia(red):
+    pedido_id = _pagar(red)
+    _cambiar(pedido_id, entregar_antes_de=datetime.utcnow() - timedelta(days=1))
+    _como("productor")
+    resp = _confirmar(pedido_id)
+    assert resp.status_code == 409 and "Ya pasó el plazo" in resp.json()["detail"]
+
+
+def test_ya_en_camino_o_del_almacen_no_se_elige_dia(red):
+    directo, grande = _pagar(red), _del_almacen(red)
+    _como("productor")
+    assert _confirmar(directo).status_code == 200 and _salir(directo).status_code == 200
+    assert _confirmar(directo).status_code == 409
+    assert _confirmar(grande).status_code == 409 and _envio(grande).estado == "pendiente_entrega_directa"
+
+
+# ---------------------------------------------------------------- en camino -> entregado
+
+def test_de_punta_a_punta_con_el_codigo_del_comprador_y_la_foto(red, bandeja):
+    pedido_id = _pagar(red)
+    _como("productor")
+    for adelantarse in (_salir(pedido_id), _entregar(pedido_id)):
+        assert adelantarse.status_code == 409 and "qué día" in adelantarse.json()["detail"]
+    respuestas = [_confirmar(pedido_id), _salir(pedido_id), _salir(pedido_id), client.get("/envios/por-entregar"),
+                  _entregar(pedido_id, **AL_ENTREGAR)]
+    assert [r.status_code for r in respuestas] == [200] * 5, [r.text for r in respuestas]
+
+    envio = _envio(pedido_id)
+    assert (envio.estado, envio.foto_entrega_url) == ("entregado", "http://minio/entrega.jpg")
+    assert (envio.entrega_latitud, envio.entrega_longitud) == (AL_ENTREGAR["latitud"], AL_ENTREGAR["longitud"])
+    assert _estados_avisados(bandeja, pedido_id) == ["confirmado", "en_camino", "entregado"]
+    assert _avisos(bandeja, pedido_id, "envio_actualizado")[-1]["productor_id"] == red.productor_id  # a él se le paga
+    # Él nunca ve el código: ni en la lista, ni en ninguna respuesta.
+    assert all("pin" not in r.text.lower() and f'"{envio.pin_entrega}"' not in r.text for r in respuestas)
+    assert _entregar(pedido_id).status_code == 409  # una sola vez
+
+
+def test_se_puede_entregar_sin_haber_marcado_que_salio(red):
+    pedido_id = _pagar(red)
+    _como("productor")
+    assert _confirmar(pedido_id).status_code == 200 and _entregar(pedido_id).json()["estado"] == "entregado"
+
+
+@pytest.mark.parametrize("ubicacion", [
+    {}, {"latitud": "-13.15"}, {"longitud": "-74.22"}, {"latitud": "", "longitud": ""}, {"latitud": "hola", "longitud": "-74.22"},
+    {"latitud": "NaN", "longitud": "-74.22"}, {"latitud": "-13.15", "longitud": "inf"}, {"latitud": "-130", "longitud": "-74.22"},
+])
+def test_la_ubicacion_nunca_bloquea_la_entrega(red, ubicacion):
+    pedido_id = _pagar(red)
+    _como("productor")
+    _confirmar(pedido_id)
+    resp = _entregar(pedido_id, **ubicacion)
+    assert resp.status_code == 200, resp.text
+    assert (_envio(pedido_id).entrega_latitud, _envio(pedido_id).entrega_longitud) == (None, None)
+
+
+def test_donde_estaba_al_entregar_solo_lo_ve_el_admin(red, bandeja):
+    """Puede ser su casa: ni el comprador ni un aviso llevan ese punto."""
+    pedido_id = _pagar(red)
+    _como("productor")
+    _confirmar(pedido_id)
+    assert _entregar(pedido_id, **AL_ENTREGAR).status_code == 200
+    _como("comprador", COMPRADOR)
+    del_comprador = client.get(f"/envios/{pedido_id}")
+    assert del_comprador.json()["foto_entrega_url"] and del_comprador.json()["entrega_latitud"] is None
+    avisos = json.dumps(_avisos(bandeja, pedido_id, "envio_actualizado"))
+    assert "158712" not in del_comprador.text + avisos and "223345" not in del_comprador.text + avisos
+    _como("admin")
+    assert client.get(f"/envios/{pedido_id}").json()["entrega_latitud"] == AL_ENTREGAR["latitud"]
+
+
+@pytest.mark.parametrize("hacer_pedido", [_pagar, _del_almacen])
+def test_el_codigo_equivocado_no_entrega_y_a_los_cinco_se_bloquea(red, hacer_pedido):
+    pedido_id = hacer_pedido(red)
+    malo = "0000" if _envio(pedido_id).pin_entrega != "0000" else "1111"
+    _como("productor")
+    if hacer_pedido is _pagar:
+        _confirmar(pedido_id)
+    assert _entregar(pedido_id, foto=b"esto no es una foto").status_code in (415, 422)  # no gasta un intento
+    respuestas = [_entregar(pedido_id, malo).status_code for _ in range(main.MAX_INTENTOS_PIN)]
+    assert respuestas == [400] * (main.MAX_INTENTOS_PIN - 1) + [429]
+    assert _entregar(pedido_id).status_code == 429  # ni el correcto, hasta que pase el bloqueo
+    _cambiar(pedido_id, pin_bloqueado_hasta=datetime.utcnow() - timedelta(seconds=1))
+    assert _entregar(pedido_id).json()["estado"] == "entregado"
+
+
+# ---------------------------------------------------------------- quién puede y qué se ve
+
+def test_solo_lo_mueve_el_agricultor_a_quien_le_toca(red):
+    pedido_id, repartidor = _pagar(red), _repartidor()
+    for rol, sub, esperado in (("productor", None, 403), ("repartidor", repartidor.usuario_id, 403), ("comprador", COMPRADOR, 403)):
+        red.productor_id = str(uuid.uuid4())  # otro agricultor
+        _como(rol, sub)
+        for hacer in (_confirmar, _salir, _entregar):
+            assert hacer(pedido_id).status_code == esperado, (rol, hacer.__name__)
+    envio = _envio(pedido_id)
+    assert (envio.estado, envio.pin_intentos_fallidos) == ("por_confirmar", None)
+
+
+def test_no_hay_mapa_en_vivo_de_lo_que_lleva_el_agricultor(red):
+    for pedido_id in (_pagar(red), _del_almacen(red)):
+        _cambiar(pedido_id, estado="en_camino")
+        for rol, sub in (("comprador", COMPRADOR), ("admin", None)):
+            _como(rol, sub)
+            ruta = client.get(f"/envios/{_envio(pedido_id).id}/ruta").json()
+            assert set(ruta) == {"disponible", "mensaje"} and ruta["disponible"] is False and "propio agricultor" in ruta["mensaje"]
+
+
+def test_su_lista_trae_lo_que_le_toca_llevar_con_a_quien_y_donde(red):
+    directo, grande = _pagar(red), _del_almacen(red)
+    urgente = _pagar(red)
+    _cambiar(urgente, entregar_antes_de=datetime.utcnow() + timedelta(hours=3))
+    for estado in ("entregado", "cancelado"):
+        _cambiar(_pagar(red), estado=estado)
+    mio = red.productor_id
+    red.productor_id = str(uuid.uuid4())
+    de_otro = _pagar(red)
+    red.productor_id = mio
+
+    _como("productor")
+    resp = client.get("/envios/por-entregar")
+    lista = resp.json()
+    assert [e["pedido_id"] for e in lista] == [urgente, directo, grande] and de_otro not in resp.text
+    assert "pin" not in resp.text.lower()
+    assert lista[0]["pedido"] == {
+        "comprador_nombre": "Rosa Quispe", "comprador_telefono": "987654321", "destino_latitud": -13.1587,
+        "destino_longitud": -74.2233, "costo_envio": 8.0, "peso_total_kg": 120.0,
+        "items": [{"producto_nombre": "Papa nativa", "cantidad": 3.0, "unidad": "saco"}]}
+    red.pedidos_caido = True  # la lista sale igual, sin esos datos
+    assert [(e["pedido_id"], e["pedido"]) for e in client.get("/envios/por-entregar").json()] == [
+        (urgente, None), (directo, None), (grande, None)]
+    for rol in ("comprador", "repartidor", "admin"):
+        _como(rol)
+        assert client.get("/envios/por-entregar").status_code == 403
+
+
+# ---------------------------------------------------------------- cancelar
+
+@pytest.mark.parametrize("estado", ["por_confirmar", "confirmado"])
+def test_el_admin_lo_cancela_mientras_no_haya_salido(red, estado):
+    pedido_id = _pagar(red)
+    _cambiar(pedido_id, estado=estado, dia_entrega=_hoy() if estado == "confirmado" else None)
+    _como("admin")
+    assert client.post(f"/envios/pedido/{pedido_id}/cancelar").json()["estado"] == "cancelado"
+    _como("productor")
+    for hacer in (_confirmar, _salir, _entregar):
+        resp = hacer(pedido_id)
+        assert resp.status_code == 409 and "se canceló" in resp.json()["detail"], resp.text
+    assert client.get("/envios/por-entregar").json() == []
+
+
+def test_en_camino_ya_no_lo_cancela_el_admin(red):
+    pedido_id = _pagar(red)
+    _cambiar(pedido_id, estado="en_camino")
+    _como("admin")
+    assert client.post(f"/envios/pedido/{pedido_id}/cancelar").status_code == 409
+
+
+def _segun_la_cabecera(x_prueba_rol: str = Header(None)):
+    return {"sub": str(uuid.uuid4()), "rol": x_prueba_rol}
+
+
+def test_entregar_y_cancelar_a_la_vez_solo_gana_uno(red, bandeja):
+    for _ in range(5):
+        pedido_id = _pagar(red)
+        _cambiar(pedido_id, estado="confirmado", dia_entrega=_hoy())
+        envio = _envio(pedido_id)
+        _como("productor")
+        main.app.dependency_overrides[verificar_token] = _segun_la_cabecera
+        entregado, cancelado = _a_la_vez(
+            lambda: client.post(f"/envios/{envio.id}/entregar", data={"pin": envio.pin_entrega}, headers={"X-Prueba-Rol": "productor"},
+                                files={"foto": ("foto.jpg", FOTO, "image/jpeg")}).status_code,
+            lambda: client.post(f"/envios/pedido/{pedido_id}/cancelar", headers={"X-Prueba-Rol": "admin"}).status_code)
+        assert sorted((entregado, cancelado)) == [200, 409]
+        assert _envio(pedido_id).estado == ("entregado" if entregado == 200 else "cancelado")
+        assert _estados_avisados(bandeja, pedido_id) == (["entregado"] if entregado == 200 else [])
+
+
+# ---------------------------------------------------------------- el pedido grande del almacén
+
+def test_el_grande_del_almacen_ya_no_se_cierra_sin_codigo_ni_foto(red, bandeja):
+    pedido_id = _del_almacen(red)
+    _como("productor")
+    assert client.patch(f"/envios/{_envio(pedido_id).id}/estado", json={"estado": "entregado"}).status_code == 400
+    assert _envio(pedido_id).estado == "pendiente_entrega_directa"
+    assert _entregar(pedido_id, **AL_ENTREGAR).status_code == 200
+    [aviso] = _avisos(bandeja, pedido_id, "envio_actualizado")
+    assert (aviso["estado"], aviso["productor_id"], aviso["dia_entrega"]) == ("entregado", red.productor_id, None)
+
+
+def test_cuando_el_agricultor_sale_con_el_grande_ya_no_se_le_ofrece_a_un_repartidor(red):
+    saliendo, esperando = _del_almacen(red), _del_almacen(red)
+    _como("productor")
+    assert _salir(saliendo).status_code == 200
+    repartidor = _repartidor()
+    _con_db(logica_repartidores.reofrecer_entregas_directas)
+    assert (_envio(saliendo).estado, _envio(saliendo).repartidor_id) == ("en_camino", None)
+    # El otro sí pasa al repartidor: desde ese momento ya no es del agricultor.
+    propuesto = _envio(esperando)
+    assert (propuesto.estado, propuesto.repartidor_id, propuesto.productor_id) == ("propuesto", repartidor.id, None)
+    assert [e["pedido_id"] for e in client.get("/envios/por-entregar").json()] == [saliendo]
+    assert _entregar(esperando).status_code == 403 and _entregar(saliendo).status_code == 200
+
+
+# ---------------------------------------------------------------- lo que sigue a la entrega
+
+def test_no_se_le_liquida_a_un_repartidor_y_la_cadena_dice_quien_lo_llevo(red):
+    pedido_id = _pagar(red)
+    _como("productor")
+    _confirmar(pedido_id)
+    red.enviado.clear()
+    assert _entregar(pedido_id).status_code == 200
+    a_pagos = [url for url, _ in red.enviado if "liquidar-repartidor" in url]
+    a_la_cadena = [datos["datos"] for url, datos in red.enviado if url.endswith("/eventos-internos")]
+    assert a_pagos == [] and a_la_cadena == [f"pedido {pedido_id} entregado por el propio agricultor"]
+    assert _envio(pedido_id).certificacion_confirmada is True
+    pendientes = _con_db(lambda db: {str(e.pedido_id) for e in logica_liquidacion_repartidor.envios_entregados_sin_liquidar(db)})
+    assert pedido_id not in pendientes  # ni lo intenta el reintento
+
+    con_repartidor = models.Envio(pedido_id=uuid.uuid4(), estado="entregado", repartidor_id=_repartidor().id)
+    red.enviado.clear()
+    _con_db(lambda db: logica_certificacion.notificar_entrega_a_certificacion(db, _nuevo(db, con_repartidor)))
+    [(_, bloque)] = [e for e in red.enviado if e[0].endswith("/eventos-internos")]
+    assert bloque["datos"].endswith(" entregado")

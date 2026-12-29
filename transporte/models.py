@@ -1,8 +1,13 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, Numeric, Integer, Float, Index, text
+from sqlalchemy import Column, String, Date, DateTime, ForeignKey, Boolean, Numeric, Integer, Float, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
+
+# De dónde sale un pedido (los mismos valores que en Pedidos y Pagos): del almacén, o directo del agricultor que lo vende y lo
+# entrega él mismo.
+ORIGEN_ALMACEN, ORIGEN_DIRECTO = "almacen", "directo"
+
 
 class Envio(Base):
     __tablename__ = "envios"
@@ -28,11 +33,9 @@ class Envio(Base):
     # reintento_certificacion.py pueda encontrar "cuáles quedaron sin certificar".
     certificacion_confirmada = Column(Boolean, nullable=False, default=False)
     # NO es un ForeignKey real (cross-servicio: Productor vive en Productores) — mismo patrón que
-    # Producto.productor_id en productos/models.py. Null salvo cuando estado ==
-    # "pendiente_entrega_directa": se puebla en proponer_envio_a_repartidor (ver
-    # logica_repartidores.py) con el mismo productor_id que ya se resolvió para decidir esa
-    # transición, así GET /envios/pendientes-entrega-directa puede filtrar server-side sin
-    # repetir la resolución cruzada contra Productos en cada consulta.
+    # Producto.productor_id en productos/models.py. El agricultor que lo lleva él mismo (ver lo_lleva_el_agricultor); null si
+    # lo lleva un repartidor. Son dos casos: un pedido directo (origen), y uno del almacén que ningún vehículo registrado
+    # puede cargar ("pendiente_entrega_directa": lo puebla proponer_envio_a_repartidor, en logica_repartidores.py).
     productor_id = Column(UUID(as_uuid=True), nullable=True)
     # Solo tiene sentido cuando estado == "pendiente_asignacion" — null en cualquier otro caso
     # (repartidor asignado, entrega directa, etc: ver proponer_envio_a_repartidor). Distingue las
@@ -74,6 +77,23 @@ class Envio(Base):
     foto_guia_url = Column(String, nullable=True)
     fecha_despacho = Column(DateTime, nullable=True)
     fecha_recibido = Column(DateTime, nullable=True)
+    # ---- Pedidos directos: «En ChakraShop, lo entrego yo» (ver entrega_agricultor.py) ----
+    # ORIGEN_DIRECTO, u ORIGEN_ALMACEN (también si es nulo).
+    origen = Column(String, nullable=True)
+    # La cuenta del agricultor, para avisarle. La dice Pedidos; nulo mientras no conteste.
+    productor_usuario_id = Column(UUID(as_uuid=True), nullable=True)
+    # Hasta cuándo tiene para decir qué día lo entrega, y para entregarlo. Se guardan: no se recalculan.
+    confirmar_antes_de = Column(DateTime, nullable=True)
+    entregar_antes_de = Column(DateTime, nullable=True)
+    dia_entrega = Column(Date, nullable=True)  # el que eligió, en hora de Perú
+
+    @property
+    def es_directo(self) -> bool:
+        return self.origen == ORIGEN_DIRECTO
+
+    @property
+    def lo_lleva_el_agricultor(self) -> bool:
+        return self.productor_id is not None and self.repartidor_id is None
 
 
 class Viaje(Base):

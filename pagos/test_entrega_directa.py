@@ -233,7 +233,8 @@ def test_pagar_no_le_liquida_nada_todavia_ni_lo_hace_el_reintento(monkeypatch, b
 
     assert _pago_de(pedido_id).estado == "aprobado"
     [aviso] = [m for m in bandeja("pago_confirmado") if m["pedido_id"] == pedido_id]
-    assert aviso["origen"] == "directo"  # Transporte no se lo propone a un repartidor
+    # Transporte no se lo propone a un repartidor: le toca a ese agricultor.
+    assert (aviso["origen"], aviso["productor_id"]) == ("directo", evento["productor_id"])
     assert _liquidaciones(pedido_id) == {}
     assert pedido_id not in _sin_liquidar()  # no le falta nada: ni en el reintento ni en la lista del admin
     _reintentar()

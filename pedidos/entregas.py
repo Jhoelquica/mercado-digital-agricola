@@ -67,6 +67,13 @@ def perfil_de(db: Session, usuario_id):
             .order_by(models.PerfilDeEntrega.fecha_actualizacion.desc()).first())
 
 
+def cuenta_de(db: Session, productor_id) -> str | None:
+    """La cuenta (usuario_id) de un agricultor que entrega, para avisarle. None si no tiene perfil de entrega."""
+    usuario_id = (db.query(models.PerfilDeEntrega.usuario_id)
+                  .filter(models.PerfilDeEntrega.productor_id == productor_id).scalar())
+    return str(usuario_id) if usuario_id else None
+
+
 def comprobar_perfil(datos) -> None:
     """422, con lo que le falta, si con esos datos no se puede calcular cuánto cobra."""
     punto = (datos.punto_latitud, datos.punto_longitud)

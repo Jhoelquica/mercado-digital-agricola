@@ -164,9 +164,9 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
         if peso_total_kg is not None and pedido.get("requiere_vehiculo_grande"):
             productor_id_unico = _resolver_productor_unico(pedido)
 
+        envio.productor_id = productor_id_unico
         if productor_id_unico:
             envio.estado = "pendiente_entrega_directa"
-            envio.productor_id = productor_id_unico
             envio.motivo_pendiente = None  # ya no aplica: es un estado distinto, no una espera
             db.commit()
             print(f"[Transporte] Envío {envio_id} sin repartidor con capacidad suficiente — un solo productor, marcado para entrega directa")
@@ -190,6 +190,7 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
         return
 
     envio.repartidor_id = repartidor.id
+    envio.productor_id = None  # ya no lo lleva el agricultor, si le había tocado a él
     envio.estado = "propuesto"
     envio.motivo_pendiente = None
     envio.fecha_propuesta = datetime.utcnow()

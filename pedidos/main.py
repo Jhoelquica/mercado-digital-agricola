@@ -1102,6 +1102,8 @@ def _pedido_o_404(db: Session, pedido_id: uuid.UUID):
 # Ruta INTERNA para Transporte (proponer envíos, liquidar al repartidor, certificar la entrega y comprobar
 # de quién es un pedido antes de mostrar un envío): esos procesos no tienen a ningún usuario detrás, así que
 # se protege con el secreto de servicio TRANSPORTE_A_PEDIDOS_SECRETO. Va antes de /pedidos/{pedido_id}.
+# De uno que entrega el propio agricultor, además la cuenta de ese agricultor (Transporte le avisa a él), nunca su punto de
+# entrega.
 @app.get("/pedidos/interno/{pedido_id}")
 def obtener_pedido_interno(
     pedido_id: uuid.UUID,
@@ -1110,7 +1112,11 @@ def obtener_pedido_interno(
 ):
     if not secreto_de_servicio_valido(x_servicio_secreto, TRANSPORTE_A_PEDIDOS_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
-    return _pedido_o_404(db, pedido_id)
+    pedido = _pedido_o_404(db, pedido_id)
+    datos = jsonable_encoder(pedido)
+    if pedido.es_directo:
+        datos["productor_usuario_id"] = entregas.cuenta_de(db, pedido.productor_id)
+    return datos
 
 
 # Lo que Pagos necesita para crear el pago de un pedido cuyo pedido_creado todavía no le llegó (RabbitMQ caído o

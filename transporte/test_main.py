@@ -809,84 +809,7 @@ def test_envios_pendientes_entrega_directa_filtra_por_productor_correcto(monkeyp
     assert ids == {str(envio_de_a.id)}
 
 
-class _ClienteEntregaDirectaFalso:
-    """httpx.Client es el MISMO objeto de módulo compartido por TODO archivo que hace
-    `import httpx` (main.py, logica_certificacion.py, etc. — Python cachea el módulo una sola
-    vez en sys.modules) — mockearlo dos veces con dos propósitos distintos en un solo test (uno
-    para /productores/me, otro para /certificacion/...) hace que el segundo pise al primero. Este
-    cliente combinado responde según la URL, cubriendo TODAS las llamadas salientes de la
-    request completa "productor marca entregado": la propia (GET /productores/me) y la que
-    dispara notificar_entrega_a_certificacion (GET /pedidos/{id}, POST a Certificación)."""
-    def __init__(self, productor_id, producto_id=None):
-        self._productor_id = productor_id
-        self._producto_id = producto_id or str(uuid.uuid4())
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def get(self, url, **kwargs):
-        if "/productores/me" in url:
-            return _RespuestaFalsa(200, {"id": self._productor_id})
-        return _RespuestaFalsa(200, {"items": [{"producto_id": self._producto_id}]})
-
-    def post(self, url, **kwargs):
-        return _RespuestaFalsa(200, {"mensaje": "ok"})
-
-
-def test_actualizar_estado_productor_marca_entregado_si_le_corresponde(monkeypatch):
-    productor_id = str(uuid.uuid4())
-    envio = _crear_envio_directo(None, estado="pendiente_entrega_directa", productor_id=productor_id)
-
-    monkeypatch.setattr(main.httpx, "Client", lambda *a, **kw: _ClienteEntregaDirectaFalso(productor_id))
-
-    _auth(str(uuid.uuid4()), rol="productor")
-    resp = client.patch(f"/envios/{envio.id}/estado", json={"estado": "entregado"})
-
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["estado"] == "entregado"
-
-
-def test_actualizar_estado_productor_sobre_envio_de_otro_productor_falla_403(monkeypatch):
-    envio = _crear_envio_directo(None, estado="pendiente_entrega_directa", productor_id=str(uuid.uuid4()))
-
-    _mockear_productor_autenticado(monkeypatch, str(uuid.uuid4()))  # un productor DISTINTO
-    _auth(str(uuid.uuid4()), rol="productor")
-    resp = client.patch(f"/envios/{envio.id}/estado", json={"estado": "entregado"})
-
-    assert resp.status_code == 403, resp.text
-    assert resp.json()["detail"] == "No puedes actualizar un envío que no te corresponde"
-
-
-def test_actualizar_estado_productor_sobre_envio_no_pendiente_entrega_directa_falla_409(monkeypatch):
-    productor_id = str(uuid.uuid4())
-    envio = _crear_envio_directo(None, estado="propuesto", productor_id=productor_id)
-
-    _mockear_productor_autenticado(monkeypatch, productor_id)
-    _auth(str(uuid.uuid4()), rol="productor")
-    resp = client.patch(f"/envios/{envio.id}/estado", json={"estado": "entregado"})
-
-    assert resp.status_code == 409, resp.text
-    assert resp.json()["detail"] == "Este envío no está pendiente de entrega directa"
-
-
-def test_actualizar_estado_productor_con_estado_distinto_de_entregado_falla_403(monkeypatch):
-    productor_id = str(uuid.uuid4())
-    envio = _crear_envio_directo(None, estado="pendiente_entrega_directa", productor_id=productor_id)
-
-    _mockear_productor_autenticado(monkeypatch, productor_id)
-    _auth(str(uuid.uuid4()), rol="productor")
-    resp = client.patch(f"/envios/{envio.id}/estado", json={"estado": "en_camino"})
-
-    assert resp.status_code == 403, resp.text
-    assert resp.json()["detail"] == "Un productor solo puede marcar un envío como entregado"
-
-
-def test_actualizar_estado_repartidor_sigue_funcionando_igual_regresion(monkeypatch):
-    """El repartidor no queda sujeto a la whitelist nueva del productor — puede seguir
-    transicionando a estados intermedios como "en_camino", exactamente igual que antes."""
+def test_el_repartidor_marca_que_ya_salio():
     usuario_id = str(uuid.uuid4())
     repartidor = _crear_repartidor_directo(usuario_id=usuario_id)
     envio = _crear_envio_directo(repartidor.id, estado="asignado")
@@ -897,6 +820,32 @@ def test_actualizar_estado_repartidor_sigue_funcionando_igual_regresion(monkeypa
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["estado"] == "en_camino"
+
+
+@pytest.mark.parametrize("estado", ["en_agencia", "en_destino", "pendiente_asignacion", "cancelado", "lo_que_sea"])
+def test_el_repartidor_solo_puede_marcar_que_ya_salio(estado):
+    """Los demás estados tienen su propia ruta, con su evidencia: «en la agencia» sin la guía ni la foto le pagaba el envío y
+    dejaba cobrar al agricultor."""
+    usuario_id = str(uuid.uuid4())
+    envio = _crear_envio_directo(_crear_repartidor_directo(usuario_id=usuario_id).id, estado="asignado")
+    _auth(usuario_id)
+    resp = client.patch(f"/envios/{envio.id}/estado", json={"estado": estado})
+    assert resp.status_code == 422, resp.text
+    assert _envio_recargado(envio.id).estado == "asignado"
+
+
+def test_salir_dos_veces_avisa_una_y_no_se_sale_con_una_propuesta_sin_aceptar(monkeypatch):
+    usuario_id, avisos = str(uuid.uuid4()), []
+    anotar_eventos(monkeypatch, main, avisos)
+    repartidor = _crear_repartidor_directo(usuario_id=usuario_id)
+    aceptado = _crear_envio_directo(repartidor.id, estado="asignado")
+    propuesto = _crear_envio_directo(repartidor.id, estado="propuesto")
+    _auth(usuario_id)
+    for _ in range(2):
+        resp = client.patch(f"/envios/{aceptado.id}/estado", json={"estado": "en_camino"})
+        assert resp.status_code == 200 and resp.json()["estado"] == "en_camino", resp.text
+    assert client.patch(f"/envios/{propuesto.id}/estado", json={"estado": "en_camino"}).status_code == 409
+    assert [(a["pedido_id"], a["estado"]) for a in avisos] == [(str(aceptado.pedido_id), "en_camino")]
 
 
 # ============ Los secretos de servicio fallan cerrados ============

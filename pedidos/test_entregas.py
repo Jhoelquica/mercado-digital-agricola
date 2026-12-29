@@ -529,6 +529,27 @@ def test_a_transporte_no_se_le_da_la_distancia_de_uno_directo(red, abierta):
     assert resumen["distancia_km"] is None and resumen["costo_envio"] == 6
 
 
+def test_a_transporte_se_le_dice_la_cuenta_del_agricultor_solo_en_uno_directo(red, abierta):
+    """Para avisarle a él. Su perfil puede cambiar de cuenta (otro dueño): vale la que lo lleva ahora."""
+    productor_id, usuario = _agricultor(red)
+    _agricultor(red)  # otro agricultor: no se confunden
+    directo = _pedido(red, productor_id)
+    _como("comprador")
+    del_almacen = client.post("/pedidos", json=_carrito((red.producto(productor_id), 2), origen="almacen")).json()["id"]
+
+    def leer(pedido_id):
+        resp = client.get(f"/pedidos/interno/{pedido_id}", headers={"X-Servicio-Secreto": main.TRANSPORTE_A_PEDIDOS_SECRETO})
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    pedido = leer(directo)
+    assert (pedido["productor_usuario_id"], pedido["productor_id"], pedido["origen"]) == (usuario, productor_id, "directo")
+    assert pedido["items"][0]["producto_nombre"] == "Papa nativa" and pedido["comprador_telefono"] == "987654321"
+    assert "productor_usuario_id" not in leer(del_almacen)
+    _con_db(lambda db: db.query(models.PerfilDeEntrega).filter(models.PerfilDeEntrega.productor_id == productor_id).delete())
+    assert leer(directo)["productor_usuario_id"] is None  # sin perfil: no se inventa
+
+
 # ---------------------------------------------------------------- lo que le toca entregar
 
 def test_el_agricultor_ve_a_quien_entregar_solo_cuando_ya_se_pago(red, abierta):

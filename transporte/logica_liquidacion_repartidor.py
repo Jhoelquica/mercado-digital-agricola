@@ -1,6 +1,6 @@
 """Lógica de liquidación de repartidor — separada de main.py por la misma razón que
 logica_repartidores.py: tanto el endpoint que marca un Envio como "entregado"
-(main.actualizar_estado) como el job de reintento en segundo plano
+(main.confirmar_entrega) como el job de reintento en segundo plano
 (reintento_liquidacion_repartidor.py) necesitan la misma función notificar_liquidacion_repartidor.
 Si viviera en main.py, el job de reintento tendría que importarla DESDE main.py — un import
 circular, porque main.py también importa el lanzador del hilo desde
@@ -27,7 +27,7 @@ def notificar_liquidacion_repartidor(db: Session, envio: models.Envio):
     de servicio; Transporte la consume también en obtener_ruta) y se lo pasa a
     POST /pagos/interno/liquidar-repartidor junto con pedido_id/repartidor_id.
 
-    La llaman dos lugares: main.actualizar_estado (justo después de notificar a Certificación,
+    La llaman dos lugares: main.confirmar_entrega (justo después de notificar a Certificación,
     en su propio try/except) y reintento_liquidacion_repartidor.reintentar_liquidaciones_repartidor_pendientes
     (el job de fondo que reintenta los que fallaron la primera vez). Sin try/except acá adentro a
     propósito: cualquier falla (Pedidos o Pagos no responden, status != 2xx) debe propagar tal
@@ -56,11 +56,13 @@ def notificar_liquidacion_repartidor(db: Session, envio: models.Envio):
 
 def envios_entregados_sin_liquidar(db: Session):
     """Envio "entregado" cuya liquidación de repartidor todavía no se confirmó en Pagos — la usa
-    el job de reintento (reintento_liquidacion_repartidor.py)."""
+    el job de reintento (reintento_liquidacion_repartidor.py). Los que llevó el propio agricultor no: no hubo repartidor, y
+    lo suyo lo liquida Pagos con el aviso de la entrega."""
     return (
         db.query(models.Envio)
         # "en_agencia": el repartidor terminó su parte al dejarlo en la agencia de carga (el comprador lo recoge después).
-        .filter(models.Envio.estado.in_(("entregado", "en_agencia")), models.Envio.liquidacion_confirmada == False)
+        .filter(models.Envio.estado.in_(("entregado", "en_agencia")), models.Envio.liquidacion_confirmada == False,
+                models.Envio.repartidor_id.isnot(None))
         .order_by(models.Envio.fecha_creacion.asc())
         .all()
     )

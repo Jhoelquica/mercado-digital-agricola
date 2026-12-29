@@ -1,11 +1,14 @@
 import json
 import logging
 import secrets
+from datetime import datetime
 
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from logica_repartidores import proponer_envio_a_repartidor, _obtener_pedido
+import entrega_agricultor
 import logica_viajes
 import logica_recojos
 from comun import rabbitmq
@@ -86,6 +89,27 @@ def crear_envio_si_falta(pedido_id, adelanto=False):
         db.close()
 
 
+def crear_envio_directo_si_falta(pedido_id, productor_id):
+    """El envío de un pedido que entrega el propio agricultor: nace por confirmar, con sus plazos, y nunca se le propone a
+    un repartidor. Idempotente: si el pedido ya tiene envío (el mismo pago_confirmado repetido, o el cancelado que dejó el
+    admin antes de que llegara este mensaje) no hace nada. Devuelve el id del que creó, o None."""
+    db = SessionLocal()
+    try:
+        envio_id = db.execute(insert(models.Envio).values(
+            pedido_id=pedido_id, productor_id=productor_id, origen=models.ORIGEN_DIRECTO,
+            estado=entrega_agricultor.POR_CONFIRMAR, modalidad_envio="local", pin_entrega=_generar_pin_entrega(),
+            **entrega_agricultor.plazos_desde(datetime.utcnow()),
+        ).on_conflict_do_nothing().returning(models.Envio.id)).scalar()
+        db.commit()
+        if envio_id is None:
+            logger.info("Pedido %s: ya tiene envío; el pago_confirmado repetido se ignora", pedido_id)
+            return None
+        entrega_agricultor.avisar_pedido_nuevo(db, envio_id)
+        return envio_id
+    finally:
+        db.close()
+
+
 def marcar_saldo_pagado(pedido_id):
     """El comprador pagó el 30% de su pedido en camión: el chofer ya puede descargar (ver confirmar_entrega)."""
     db = SessionLocal()
@@ -109,7 +133,11 @@ def _procesar_mensaje(ch, method, properties, body):
     # pedido que nadie había pagado, y podía aceptarlo, entregarlo y generar su liquidación. Un pago rechazado no
     # crea envío.
     if datos.get("evento") == "pago_confirmado":
-        crear_envio_si_falta(datos["pedido_id"], adelanto=bool(datos.get("adelanto")))
+        if datos.get("origen") == models.ORIGEN_DIRECTO:
+            # Sin productor_id falla (y termina en la cola de fallidos): a quién le toca entregarlo no se adivina.
+            crear_envio_directo_si_falta(datos["pedido_id"], datos["productor_id"])
+        else:
+            crear_envio_si_falta(datos["pedido_id"], adelanto=bool(datos.get("adelanto")))
     elif datos.get("evento") == "saldo_pagado":
         marcar_saldo_pagado(datos["pedido_id"])
     elif datos.get("evento") == "llegada_almacen" and datos.get("producto_id"):
