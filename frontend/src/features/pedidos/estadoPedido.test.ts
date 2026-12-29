@@ -3,6 +3,7 @@
 import { expect, test } from 'vitest';
 import type { Pago } from '../../api/pagos';
 import type { Pedido } from '../../api/pedidos';
+import type { EnvioDetalle } from '../../api/transporte';
 import { estadoGeneralPedido, pasosPedido, textoEstadoPago } from './estadoPedido';
 
 const pedido = (estado: string) => ({ id: 'a1b2c3d4-0000-4000-8000-000000000001', estado, items: [], costo_envio: 5 }) as unknown as Pedido;
@@ -34,6 +35,19 @@ test('aprobada la transferencia, ya no está en revisión', () => {
   const d = { pedido: pedido('confirmado'), envio: null, pago: pago('aprobado') };
   expect(estadoGeneralPedido(d).etiqueta).not.toBe('Pago en revisión');
   expect(pasoDelPago(d).estado).toBe('hecho');
+});
+
+test('un pedido grande que lleva el propio agricultor no dice que se busca un repartidor', () => {
+  const envio = (estado: string, quien: object) => ({ id: 'e1', estado, ...quien }) as unknown as EnvioDetalle;
+  const enCamino = (d: Parameters<typeof pasosPedido>[0]) => pasosPedido(d).find((p) => p.titulo === 'En camino')?.detalle;
+  const pagado = { pedido: pedido('confirmado'), pago: pago('aprobado', 'yape') };
+
+  const deEl = { ...pagado, envio: envio('pendiente_entrega_directa', { productor_id: 'p1', repartidor_id: null }) };
+  expect([estadoGeneralPedido(deEl).etiqueta, enCamino(deEl)]).toEqual(['Lo lleva el agricultor', 'Lo lleva el agricultor']);
+  const salio = { ...pagado, envio: envio('en_camino', { productor_id: 'p1' }) };
+  expect([estadoGeneralPedido(salio).etiqueta, enCamino(salio)]).toEqual(['En camino', 'En ruta hacia ti']);
+  const sinNadie = { ...pagado, envio: envio('pendiente_asignacion', {}) };
+  expect([estadoGeneralPedido(sinNadie).etiqueta, enCamino(sinNadie)]).toEqual(['Preparando tu pedido', 'Buscando repartidor']);
 });
 
 test('cancelado y pagado por transferencia: se dice cómo vuelve el dinero, no que ya se devolvió', () => {

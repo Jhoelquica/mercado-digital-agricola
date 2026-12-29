@@ -1,16 +1,13 @@
-import { useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useRef } from 'react';
 import { Link } from 'react-router';
 import type { Chacra } from '../../api/chacras';
 import type { RegistroProduccion } from '../../api/productores';
-import { transporte, type Envio } from '../../api/transporte';
 import { ContadorAnimado } from '../../components/ContadorAnimado';
 import { useGrafico } from '../../components/Grafico';
-import { manejarError, toast } from '../../components/Toast';
 import { Texto } from '../../idioma/IdiomaContext';
-import { formatearFechaServidor } from '../../lib/formato';
 import { abrirAsistenteSiembra, abrirAsistenteYaCoseche, puedeHablar } from './asistente/abrir';
-import { badgeDeEstado, ESTADOS_POR_COMPLETAR, formatearFechaCorta, useChacras, useEntregasDirectas, useMisProductos, useRegistros } from './comun';
+import { badgeDeEstado, ESTADOS_POR_COMPLETAR, formatearFechaCorta, useChacras, useMisProductos, usePedidosPorLlevar, useRegistros } from './comun';
+import { PedidosPorLlevar } from './PedidosPorLlevar';
 
 // 21st.dev "call to action": una sola acción principal, grande, con lo que pasa al tocarla, y el acceso a lo que ya está en
 // curso al lado. Los textos con clave se pasan al quechua si el agricultor lo eligió.
@@ -36,7 +33,7 @@ function CtaSiembra({ registros, chacras }: { registros: RegistroProduccion[]; c
   );
 }
 
-function Resumen({ registros, chacras, disponibles, entregas, alVerEntregas }: { registros: RegistroProduccion[]; chacras: Chacra[]; disponibles: number; entregas: number; alVerEntregas: () => void }) {
+function Resumen({ registros, chacras, disponibles, porLlevar, alVerPorLlevar }: { registros: RegistroProduccion[]; chacras: Chacra[]; disponibles: number; porLlevar: number; alVerPorLlevar: () => void }) {
   // "En curso" es todo lo que aún no terminó; "aprobado" equivale a "cosechado" (histórico: rol verificador retirado el 2026-10-01).
   const enCurso = registros.filter((r) => r.estado !== 'aprobado' && r.estado !== 'cosechado').length;
   // La próxima cosecha solo puede ser de una siembra que todavía no se cosechó.
@@ -61,45 +58,15 @@ function Resumen({ registros, chacras, disponibles, entregas, alVerEntregas }: {
           <i className="ti ti-calendar-event" /> Próxima cosecha estimada: <strong>{proxima.cultivo}</strong> el {formatearFechaCorta(proxima.fecha_cosecha_estimada)}
         </div>
       )}
-      {entregas > 0 && (
-        <div className="resumen-destacado resumen-destacado-urgente resumen-destacado-clicable" id="btn-resumen-entregas-directas" role="button" tabIndex={0}
-          onClick={alVerEntregas} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); alVerEntregas(); } }}>
-          <i className="ti ti-truck-delivery" /> Tienes {entregas} entrega{entregas === 1 ? '' : 's'} directa{entregas === 1 ? '' : 's'} pendiente{entregas === 1 ? '' : 's'} — ningún repartidor tuvo capacidad suficiente
-        </div>
+      {porLlevar > 0 && (
+        <button type="button" className="resumen-destacado resumen-destacado-urgente resumen-destacado-clicable" id="btn-resumen-por-llevar" onClick={alVerPorLlevar}>
+          <i className="ti ti-truck-delivery" aria-hidden="true" /> Tienes {porLlevar} pedido{porLlevar === 1 ? '' : 's'} por llevar tú: ningún repartidor puede cargar{porLlevar === 1 ? 'lo' : 'los'}
+        </button>
       )}
       <div className="resumen-acciones">
         <Link className="btn btn-primary btn-sm" id="btn-resumen-publicar" to="/productor/borradores"><i className="ti ti-pencil" /> Completar borradores</Link>
         <Link className="btn btn-primary btn-sm" id="btn-resumen-siembra" to="/productor/siembras"><i className="ti ti-list-check" /> Ver mis siembras</Link>
         <Link className="btn btn-primary btn-sm" id="btn-resumen-chacra" to="/productor/chacras"><i className="ti ti-map-pin" /> Registrar chacra</Link>
-      </div>
-    </div>
-  );
-}
-
-// Caso poco frecuente: ningún repartidor tuvo capacidad suficiente para el pedido y lo entrega el propio agricultor.
-function TarjetaEntregaDirecta({ envio, indice }: { envio: Envio; indice: number }) {
-  const queryClient = useQueryClient();
-  const [enviando, setEnviando] = useState(false);
-  async function marcar() {
-    setEnviando(true);
-    try {
-      await transporte.marcarEntregado(envio.id);
-      toast('¡Entrega confirmada! 🚚');
-      queryClient.setQueryData<Envio[]>(['productor', 'entregas-directas'], (lista) => (lista || []).filter((e) => e.id !== envio.id));
-    } catch (err) {
-      manejarError(err, 'marcar la entrega como completada');
-      setEnviando(false);
-    }
-  }
-  return (
-    <div className="pedido-card" style={{ animationDelay: `${Math.min(indice, 12) * 35}ms` }} data-envio-id={envio.id}>
-      <div className="pedido-card-header"><h4>Pedido #{String(envio.pedido_id).slice(0, 8)}</h4></div>
-      <div className="perfil-datos-grid">
-        <div className="perfil-dato"><span className="perfil-dato-label">Envío creado</span><span className="perfil-dato-valor">{formatearFechaServidor(envio.fecha_creacion)}</span></div>
-      </div>
-      <p className="muted">No se encontró un repartidor con capacidad suficiente para este pedido — te toca entregarlo directamente.</p>
-      <div className="tarjeta-acciones">
-        <button type="button" className="btn btn-primary btn-sm btn-marcar-entregado" disabled={enviando} onClick={() => { void marcar(); }}><i className="ti ti-check" /> Marcar como entregado</button>
       </div>
     </div>
   );
@@ -159,12 +126,10 @@ export default function InicioPage() {
   const registros = useRegistros();
   const chacras = useChacras();
   const misProductos = useMisProductos();
-  const entregas = useEntregasDirectas();
-  const seccionEntregas = useRef<HTMLDivElement>(null);
-  const listos = !registros.isLoading && !chacras.isLoading && !misProductos.isLoading && !entregas.isLoading;
+  const porLlevar = usePedidosPorLlevar();
+  const listos = !registros.isLoading && !chacras.isLoading && !misProductos.isLoading && !porLlevar.isLoading;
   const lista = registros.data ?? [];
   const misChacras = chacras.data ?? [];
-  const pendientes = entregas.data ?? [];
   // Solo "disponible" cuenta: "en_transito" ya se publicó pero todavía no es una venta real.
   const disponibles = (misProductos.data ?? []).filter((p) => p.estado === 'disponible').length;
 
@@ -173,16 +138,10 @@ export default function InicioPage() {
       <div id="productor-cta-siembra">{!registros.isLoading && !chacras.isLoading && <CtaSiembra registros={lista} chacras={misChacras} />}</div>
       <div id="productor-resumen">
         {listos
-          ? <Resumen registros={lista} chacras={misChacras} disponibles={disponibles} entregas={pendientes.length} alVerEntregas={() => seccionEntregas.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />
+          ? <Resumen registros={lista} chacras={misChacras} disponibles={disponibles} porLlevar={porLlevar.data?.length ?? 0} alVerPorLlevar={() => document.getElementById('pedidos-por-llevar')?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />
           : <div className="card-panel resumen-panel"><div className="resumen-stats">{[0, 1, 2].map((i) => <div className="resumen-stat" key={i}><div className="skeleton" style={{ width: 44, height: 44, borderRadius: '50%', flexShrink: 0 }} /><div style={{ flex: 1 }}><div className="skeleton skeleton-line w-40" style={{ marginBottom: 8 }} /><div className="skeleton skeleton-line w-70" /></div></div>)}</div></div>}
       </div>
-      {pendientes.length > 0 && (
-        <div id="entregas-directas-section" ref={seccionEntregas}>
-          <div className="section-header inner"><h3><i className="ti ti-truck-delivery" /> Entregas directas pendientes</h3></div>
-          <p className="muted">Estos pedidos no encontraron un repartidor con capacidad suficiente — te toca entregarlos directamente.</p>
-          <div id="entregas-directas-lista" className="pedidos-list">{pendientes.map((e, i) => <TarjetaEntregaDirecta key={e.id} envio={e} indice={i} />)}</div>
-        </div>
-      )}
+      <PedidosPorLlevar />
       <div className="inicio-graficos">
         <div className="card-panel grafico-card">
           <h4><i className="ti ti-chart-bar" /> Siembras por mes (últimos 6 meses)</h4>

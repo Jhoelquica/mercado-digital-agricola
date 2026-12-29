@@ -11,6 +11,7 @@ import { transporte, type EnvioDetalle, type RutaEnvio } from '../../api/transpo
 import { useAuth } from '../../auth/AuthContext';
 import { manejarError, toast } from '../../components/Toast';
 import { formatearDia, formatearFechaServidor, formatearMoneda, hashCorto, parsearFechaServidor } from '../../lib/formato';
+import { loLlevaElAgricultor } from '../../lib/envios';
 import { horaDeLima } from '../../lib/pedidoPendiente';
 import { unidadCorta, unidadPlural } from '../../lib/productos';
 import { MediaProducto } from '../catalogo/TarjetasProducto';
@@ -65,7 +66,7 @@ async function copiarTexto(texto: string): Promise<boolean> {
   return ok;
 }
 
-function PinEntrega({ pin }: { pin: string }) {
+function PinEntrega({ pin, para }: { pin: string; para: string }) {
   const digitos = String(pin).split('');
   const [copiado, setCopiado] = useState(false);
   const temporizador = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -84,7 +85,7 @@ function PinEntrega({ pin }: { pin: string }) {
     <div className="mp-pin">
       <div className="mp-pin-cabecera">
         <i className="ti ti-key" />
-        <div><strong>Código para el repartidor</strong><span>Dáselo cuando llegue: confirma que recibiste tu pedido.</span></div>
+        <div><strong>Código para el {para}</strong><span>Dáselo cuando llegue: confirma que recibiste tu pedido.</span></div>
       </div>
       <div className="mp-pin-fila">
         <div className="mp-pin-digitos" role="group" aria-label={`Código de entrega: ${digitos.join(' ')}`}>
@@ -125,6 +126,18 @@ export function BloqueRuta({ envio, ruta }: { envio: { id: string }; ruta: RutaE
         <div className="ruta-stat"><span className="ruta-stat-icon"><i className="ti ti-clock" /></span><div><strong>~{actual.tiempo_estimado_min} min</strong><span>tiempo estimado</span></div></div>
       </div>
     </div>
+  );
+}
+
+// Lo lleva el propio agricultor (un pedido que ningún repartidor puede cargar): no hay mapa, su ubicación no se muestra.
+function BloqueDelAgricultor({ enCamino }: { enCamino: boolean }) {
+  return (
+    <section className="mp-bloque mp-lejano">
+      <h4 className="mp-bloque-titulo"><i className="ti ti-user-check" aria-hidden="true" /> Te lo lleva el agricultor</h4>
+      <p>{enCamino
+        ? 'Ya salió con tu pedido y tiene tu teléfono por si necesita llamarte. Su ubicación no se muestra en el mapa.'
+        : 'No lo trae un repartidor: te lo lleva el propio agricultor, que tiene tu teléfono y tu dirección. Te avisamos cuando salga.'}</p>
+    </section>
   );
 }
 
@@ -478,12 +491,14 @@ export function TarjetaPedido({ datos: d, indice = 0, catalogo, destinos, alCamb
   const general = estadoGeneralPedido(d);
   const activo = Boolean(envio) && ['asignado', 'en_camino'].includes(envio?.estado || '');
   const entregado = esPedidoEntregado(d);
+  // El agricultor puede entregarlo sin haber marcado que salió: el código se ve desde que le toca llevarlo.
+  const loTraeElAgricultor = loLlevaElAgricultor(envio) && (activo || ['pendiente_entrega_directa', 'confirmado'].includes(envio?.estado || ''));
 
   // En camión el código se da al llegar (con el saldo pagado); por agencia no hay código (se recoge con el DNI).
-  const conPin = envio?.modalidad_envio === 'camion' ? envio.estado === 'en_destino' : envio?.modalidad_envio !== 'agencia' && activo;
+  const conPin = envio?.modalidad_envio === 'camion' ? envio.estado === 'en_destino' : envio?.modalidad_envio !== 'agencia' && (activo || loTraeElAgricultor);
   const esLejano = envio && ['agencia', 'camion'].includes(envio.modalidad_envio || '');
   const hayAlerta = tieneAlertaDePago(d);
-  const hayLateral = hayAlerta || Boolean(esLejano) || Boolean(conPin && envio?.pin_entrega) || activo || entregado;
+  const hayLateral = hayAlerta || Boolean(esLejano) || Boolean(conPin && envio?.pin_entrega) || activo || loTraeElAgricultor || entregado;
   const sinProducto = { categoria: null, nombre: '' };
 
   return (
@@ -546,8 +561,9 @@ export function TarjetaPedido({ datos: d, indice = 0, catalogo, destinos, alCamb
           <aside className="mp-col-lateral">
             {hayAlerta && <AlertaPago d={d} total={total} costoEnvio={costoEnvio} alCambiar={alCambiar} />}
             {esLejano && envio && <BloqueLejano d={d} envio={envio} destinos={destinos} alCambiar={alCambiar} />}
-            {conPin && envio?.pin_entrega && <PinEntrega pin={envio.pin_entrega} />}
-            {activo && envio && (
+            {conPin && envio?.pin_entrega && <PinEntrega pin={envio.pin_entrega} para={loTraeElAgricultor ? 'agricultor' : 'repartidor'} />}
+            {loTraeElAgricultor && <BloqueDelAgricultor enCamino={envio?.estado === 'en_camino'} />}
+            {activo && envio && !loTraeElAgricultor && (
               <section className="mp-bloque">
                 <h4 className="mp-bloque-titulo"><span className="mp-en-vivo" aria-hidden="true" /> Seguimiento en vivo</h4>
                 <BloqueRuta envio={envio} ruta={ruta} />

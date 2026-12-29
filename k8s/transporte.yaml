@@ -164,7 +164,7 @@ spec:
               value: http://pagos:8007
             # Sin estas dos, Transporte cae en su default (localhost) y dentro del pod no llega a nadie:
             # PRODUCTOS_URL resuelve el productor de cada envío (entrega directa) y PRODUCTORES_URL
-            # resuelve al productor autenticado en GET /envios/pendientes-entrega-directa.
+            # resuelve al productor autenticado en GET /envios/por-entregar.
             - name: PRODUCTOS_URL
               value: http://productos:8002
             - name: PRODUCTORES_URL

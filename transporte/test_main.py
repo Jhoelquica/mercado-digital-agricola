@@ -46,7 +46,7 @@ client = TestClient(main.app)
 
 def _auth(sub: str, rol: str = "repartidor"):
     main.app.dependency_overrides[verificar_token] = lambda: {"sub": sub, "rol": rol}
-    # actualizar_estado y envios_pendientes_entrega_directa además dependen de `security`
+    # actualizar_estado y envios_por_entregar además dependen de `security`
     # (HTTPBearer crudo) para reenviar el token a Productores — sin esto, TestClient (que no
     # manda header Authorization por defecto) recibe 401 "Not authenticated" ANTES de llegar al
     # código, sin importar el override de verificar_token de arriba.
@@ -581,7 +581,7 @@ def test_proponer_envio_sin_capacidad_suficiente_y_un_solo_productor_queda_pendi
     assert envio_recargado.estado == "pendiente_entrega_directa"
     assert envio_recargado.repartidor_id is None
     # El mismo productor_id ya resuelto para decidir la transición queda guardado — no se
-    # descarta, para que GET /envios/pendientes-entrega-directa lo pueda filtrar server-side.
+    # descarta, para que GET /envios/por-entregar lo pueda filtrar server-side.
     assert str(envio_recargado.productor_id) == mismo_productor
 
 
@@ -769,45 +769,7 @@ def test_crear_repartidor_con_capacidad_negativa_falla_422():
     assert resp.json()["detail"] == "La capacidad máxima debe ser mayor a 0 kg"
 
 
-# ============ Entrega directa: GET /envios/pendientes-entrega-directa y PATCH por productor ============
-
-class _ClienteProductoresFalso:
-    """Reemplaza httpx.Client() dentro de main: GET /productores/me devuelve un productor fijo,
-    sin tocar la red — mismo espíritu que _ClienteRepartidoresFalso, pero para el único call
-    site de Transporte hacia Productores."""
-    def __init__(self, productor_id, status_code=200):
-        self._productor_id = productor_id
-        self._status_code = status_code
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def get(self, url, **kwargs):
-        return _RespuestaFalsa(self._status_code, {"id": self._productor_id})
-
-
-def _mockear_productor_autenticado(monkeypatch, productor_id, status_code=200):
-    monkeypatch.setattr(main.httpx, "Client", lambda *a, **kw: _ClienteProductoresFalso(productor_id, status_code))
-
-
-def test_envios_pendientes_entrega_directa_filtra_por_productor_correcto(monkeypatch):
-    productor_a, productor_b = str(uuid.uuid4()), str(uuid.uuid4())
-    envio_de_a = _crear_envio_directo(None, estado="pendiente_entrega_directa", productor_id=productor_a)
-    _crear_envio_directo(None, estado="pendiente_entrega_directa", productor_id=productor_b)
-    # Mismo productor A, pero en otro estado — no debe aparecer aunque el productor coincida.
-    _crear_envio_directo(None, estado="propuesto", productor_id=productor_a)
-
-    _mockear_productor_autenticado(monkeypatch, productor_a)
-    _auth(str(uuid.uuid4()), rol="productor")
-    resp = client.get("/envios/pendientes-entrega-directa")
-
-    assert resp.status_code == 200, resp.text
-    ids = {e["id"] for e in resp.json()}
-    assert ids == {str(envio_de_a.id)}
-
+# ============ PATCH /envios/{id}/estado (lo del agricultor está en test_entrega_agricultor.py) ============
 
 def test_el_repartidor_marca_que_ya_salio():
     usuario_id = str(uuid.uuid4())

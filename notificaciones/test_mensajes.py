@@ -22,6 +22,7 @@ def test_un_envio_local_pide_tener_a_mano_el_codigo():
     lo_lleva_el_agricultor = mensaje_envio({"estado": "en_camino", "productor_id": "p1"})
     assert "El agricultor" in lo_lleva_el_agricultor and "código de entrega" in lo_lleva_el_agricultor
     assert "repartidor" not in lo_lleva_el_agricultor
+    assert "te lo lleva el propio agricultor" in mensaje_envio({"estado": "pendiente_entrega_directa", "productor_id": "p1"})
     assert mensaje_envio({"estado": "entregado", "modalidad_envio": "local"}).startswith("Tu pedido fue entregado")
 
 

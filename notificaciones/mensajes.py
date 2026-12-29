@@ -12,7 +12,6 @@ GRACIAS = "¡Gracias por comprar en ChakraShop!"
 ESTADOS_LEGIBLES = {
     "pendiente": "pendiente",
     "pendiente_asignacion": "buscando repartidor",
-    "pendiente_entrega_directa": "lo entrega el productor",
     "propuesto": "propuesto a un repartidor",
     "asignado": "repartidor asignado",
     "en_camino": "en camino",
@@ -81,6 +80,8 @@ def mensaje_envio(datos):
     else:
         if estado == "asignado":
             return "Un repartidor aceptó tu pedido y lo va a recoger del almacén."
+        if estado == "pendiente_entrega_directa":
+            return "Tu pedido es grande y ningún repartidor puede cargarlo: te lo lleva el propio agricultor. Te avisamos cuando salga."
         if estado == "en_camino" and datos.get("productor_id"):  # no hay repartidor: lo lleva el propio agricultor
             return "El agricultor ya salió a llevarte tu pedido. Ten a mano tu código de entrega de 4 dígitos: te lo pedirá al entregártelo."
         if estado == "en_camino":

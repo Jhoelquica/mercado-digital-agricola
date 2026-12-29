@@ -595,3 +595,34 @@ table.tabla-simple.tabla-ganancia-real tfoot th, .tabla-ganancia-real tfoot td {
 .detalle-cosecha { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 1rem; line-height: 1.45; color: var(--texto); }
 .detalle-cosecha i { flex: none; margin-top: 2px; font-size: 1.15rem; color: var(--color-primario); }
 .detalle-cosecha strong { color: var(--color-primario); }
+
+/* ===== Los pedidos que lleva el propio agricultor (Inicio) =====
+   ui-ux-pro-max: qué llevar y a quién a la vista, los pasos y una sola acción principal por tarjeta. A lo ancho del panel;
+   en el celular, un bloque debajo del otro. */
+.por-llevar-lista { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); align-items: start; gap: 16px; }
+.por-llevar-card { container-type: inline-size; border-left: 6px solid var(--acento-cosecha); }
+.por-llevar-card .pedido-card-header { flex-wrap: nowrap; }
+.por-llevar-card h4 { margin: 0; }
+#pedidos-por-llevar > p a { font-weight: 700; color: var(--color-primario); }
+.por-llevar-gana { margin: 0; text-align: right; }
+.por-llevar-gana span { display: block; font-size: 0.8rem; font-weight: 600; color: var(--texto-suave); }
+.por-llevar-gana strong { display: block; font-family: var(--font-titulo); font-size: 1.5rem; line-height: 1.2; color: var(--color-primario); font-variant-numeric: tabular-nums; }
+.por-llevar-gana small { display: block; font-size: 0.8rem; color: var(--texto-suave); }
+.por-llevar-datos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+.por-llevar-datos > section { padding: 14px 16px; border-radius: 14px; background: var(--color-superficie); border: 1px solid var(--color-borde); }
+.por-llevar-datos h5 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 0.95rem; color: var(--color-primario); }
+.por-llevar-datos h5 i { font-size: 1.2rem; }
+.por-llevar-datos ul { list-style: none; display: grid; gap: 4px; margin: 0; padding: 0; font-size: 1.05rem; line-height: 1.45; }
+.por-llevar-datos .muted { margin: 6px 0 0; font-size: 0.92rem; }
+.por-llevar-datos .envio-contacto { margin-top: 0; padding: 0; border: 0; background: none; }
+.por-llevar-datos .envio-contacto-llamar { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; background: var(--blanco); }
+.por-llevar-mapa { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; font-weight: 700; color: var(--color-primario); }
+.form-entrega-ubicacion { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 0; font-size: 0.88rem; line-height: 1.45; color: var(--texto-suave); }
+.form-entrega-ubicacion i { flex: none; margin-top: 2px; font-size: 1.05rem; color: var(--color-primario); }
+button.resumen-destacado { width: 100%; font-family: inherit; text-align: left; }
+/* La entrega con código (también la del repartidor): los dos botones juntos a la derecha y del alto de un dedo. */
+.form-confirmar-entrega-acciones .btn { min-height: 44px; margin-left: 0; }
+@container (max-width: 480px) {
+  .por-llevar-card .pedido-card-header { flex-wrap: wrap; }
+  .por-llevar-gana { text-align: left; }
+}

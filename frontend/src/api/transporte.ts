@@ -5,6 +5,7 @@ import { exigirImagenLiviana } from './errors';
 type Esquemas = components['schemas'];
 
 export type Envio = Esquemas['EnvioSalida'];
+export type EnvioPorEntregar = Esquemas['EnvioPorEntregar'];
 export type Propuesta = Esquemas['PropuestaSalida'];
 
 export interface ResumenViaje {
@@ -65,17 +66,20 @@ export const transporte = {
   propuestas: () => request<Propuesta[]>('transporte', '/envios/propuestas', { auth: true }),
   aceptar: (envioId: string) => request<Envio>('transporte', `/envios/${envioId}/aceptar`, { method: 'POST', auth: true }),
   rechazar: (envioId: string) => request<{ mensaje: string }>('transporte', `/envios/${envioId}/rechazar`, { method: 'POST', auth: true }),
-  // Rol productor: envíos en "pendiente_entrega_directa" que le corresponden (ningún repartidor tuvo capacidad suficiente)
-  // y la acción de cerrarlos, que reusa el endpoint de actualizarEstado.
-  pendientesEntregaDirecta: () => request<Envio[]>('transporte', '/envios/pendientes-entrega-directa', { auth: true }),
-  marcarEntregado: (envioId: string) => request<Envio>('transporte', `/envios/${envioId}/estado`, { method: 'PATCH', body: { estado: 'entregado' } satisfies Esquemas['EstadoEnvio'], auth: true }),
-  // Evidencia de entrega (repartidor): PIN que le dictó el comprador + foto del paquete. El backend copia el GPS del
-  // repartidor a ese instante: no hace falta mandarlo desde aquí.
-  confirmarEntrega: (envioId: string, pin: string, archivoFoto: File) => {
+  // Rol productor: los pedidos que lleva él mismo (ningún repartidor puede cargarlos, o los vende con entrega suya), con qué
+  // lleva, a quién y dónde. Los mueve con actualizarEstado y los cierra con confirmarEntrega, igual que el repartidor.
+  porEntregar: () => request<EnvioPorEntregar[]>('transporte', '/envios/por-entregar', { auth: true }),
+  // Evidencia de entrega: el código que dictó el comprador + una foto del paquete. Del repartidor el backend ya tiene la
+  // ubicación (la última que mandó); la del agricultor va aquí, si su celular la dio.
+  confirmarEntrega: (envioId: string, pin: string, archivoFoto: File, ubicacion?: { lat: number; lng: number } | null) => {
     exigirImagenLiviana(archivoFoto);
     const formData = new FormData();
     formData.append('pin', pin);
     formData.append('foto', archivoFoto);
+    if (ubicacion) {
+      formData.append('latitud', String(ubicacion.lat));
+      formData.append('longitud', String(ubicacion.lng));
+    }
     return requestFormData<Envio>('transporte', `/envios/${envioId}/entregar`, formData);
   },
   // Rol admin: envíos "pendiente_asignacion" cuyo motivo es específicamente falta de capacidad (no "nadie disponible en

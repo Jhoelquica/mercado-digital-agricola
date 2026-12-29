@@ -365,22 +365,6 @@ def _resolver_productor_autenticado(token: str):
         raise HTTPException(status_code=404, detail="Aún no tienes un perfil de productor")
     return resp.json()
 
-# Server-side real (a diferencia de GET /envios + filtro en el frontend, ver informe de la
-# sub-entrega anterior): filtra por Envio.productor_id, la columna que proponer_envio_a_repartidor
-# ya puebla al decidir esta transición (ver logica_repartidores.py) — sin repetir la resolución
-# cruzada contra Productos en cada consulta.
-@app.get("/envios/pendientes-entrega-directa", response_model=list[EnvioSalida])
-def envios_pendientes_entrega_directa(
-    db: Session = Depends(get_db),
-    usuario: dict = Depends(requiere_rol("productor")),
-    credenciales: HTTPAuthorizationCredentials = Depends(security),
-):
-    productor = _resolver_productor_autenticado(credenciales.credentials)
-    return db.query(models.Envio).filter(
-        models.Envio.estado == "pendiente_entrega_directa",
-        models.Envio.productor_id == productor["id"],
-    ).all()
-
 @app.get("/envios/por-entregar", response_model=list[EnvioPorEntregar])
 def envios_por_entregar(db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor")),
                         credenciales: HTTPAuthorizationCredentials = Depends(security)):

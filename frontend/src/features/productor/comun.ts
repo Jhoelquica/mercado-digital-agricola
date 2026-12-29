@@ -20,8 +20,8 @@ export function usePerfilProductor() {
 export const useRegistros = (activo = true) => useQuery({ queryKey: ['productor', 'registros'], queryFn: productores.produccion.listarMe, enabled: activo });
 export const useChacras = (activo = true) => useQuery({ queryKey: ['productor', 'chacras'], queryFn: chacras.misChacras, enabled: activo });
 export const useMisProductos = (activo = true) => useQuery({ queryKey: ['productor', 'mis-productos'], queryFn: productos.mios, enabled: activo });
-// Sección discreta y poco frecuente: si falla, el panel sigue igual (sin entregas).
-export const useEntregasDirectas = (activo = true) => useQuery({ queryKey: ['productor', 'entregas-directas'], queryFn: () => transporte.pendientesEntregaDirecta().catch(() => []), enabled: activo });
+// Los pedidos que lleva él mismo (poco frecuente): ver PedidosPorLlevar.tsx.
+export const usePedidosPorLlevar = () => useQuery({ queryKey: ['productor', 'por-llevar'], queryFn: transporte.porEntregar });
 // El catálogo de etapas y rubros (público): sin él, solo no se muestran los nombres de las etapas.
 export const usePlantillas = () => useQuery({ queryKey: ['plantillas'], queryFn: () => productores.plantillas().catch(() => null), staleTime: Infinity });
 

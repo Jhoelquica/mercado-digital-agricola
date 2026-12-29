@@ -21,6 +21,10 @@ export interface components {
             pin: string;
             /** Foto */
             foto: string;
+            /** Latitud */
+            latitud?: string | null;
+            /** Longitud */
+            longitud?: string | null;
         };
         /** Body_despachar_en_agencia_envios__envio_id__despachar_agencia_post */
         Body_despachar_en_agencia_envios__envio_id__despachar_agencia_post: {
@@ -43,6 +47,80 @@ export interface components {
             tarjeta_propiedad: string;
             /** Soat */
             soat: string;
+        };
+        /** DiaDeEntrega */
+        DiaDeEntrega: {
+            /**
+             * Dia
+             * Format: date
+             */
+            dia: string;
+        };
+        /** EnvioPorEntregar */
+        EnvioPorEntregar: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Repartidor Id */
+            repartidor_id?: string | null;
+            /**
+             * Pedido Id
+             * Format: uuid
+             */
+            pedido_id: string;
+            /** Estado */
+            estado?: string | null;
+            /** Transportista */
+            transportista?: string | null;
+            /** Fecha Creacion */
+            fecha_creacion?: string | null;
+            /** Repartidor Latitud */
+            repartidor_latitud?: string | null;
+            /** Repartidor Longitud */
+            repartidor_longitud?: string | null;
+            /** Liquidacion Confirmada */
+            liquidacion_confirmada?: boolean | null;
+            /** Certificacion Confirmada */
+            certificacion_confirmada?: boolean | null;
+            /** Productor Id */
+            productor_id?: string | null;
+            /** Motivo Pendiente */
+            motivo_pendiente?: string | null;
+            /** Foto Entrega Url */
+            foto_entrega_url?: string | null;
+            /** Entrega Latitud */
+            entrega_latitud?: string | null;
+            /** Entrega Longitud */
+            entrega_longitud?: string | null;
+            /** Modalidad Envio */
+            modalidad_envio?: string | null;
+            /** Destino Ciudad */
+            destino_ciudad?: string | null;
+            /** Sacos */
+            sacos?: number | null;
+            /** Viaje Id */
+            viaje_id?: string | null;
+            /** Saldo Pagado */
+            saldo_pagado?: boolean | null;
+            /** Agencia Nombre */
+            agencia_nombre?: string | null;
+            /** Numero Guia */
+            numero_guia?: string | null;
+            /** Fecha Despacho */
+            fecha_despacho?: string | null;
+            /** Fecha Recibido */
+            fecha_recibido?: string | null;
+            /** Origen */
+            origen?: string | null;
+            /** Confirmar Antes De */
+            confirmar_antes_de?: string | null;
+            /** Entregar Antes De */
+            entregar_antes_de?: string | null;
+            /** Dia Entrega */
+            dia_entrega?: string | null;
+            pedido?: components["schemas"]["PedidoPorEntregar"] | null;
         };
         /** EnvioSalida */
         EnvioSalida: {
@@ -100,6 +178,14 @@ export interface components {
             fecha_despacho?: string | null;
             /** Fecha Recibido */
             fecha_recibido?: string | null;
+            /** Origen */
+            origen?: string | null;
+            /** Confirmar Antes De */
+            confirmar_antes_de?: string | null;
+            /** Entregar Antes De */
+            entregar_antes_de?: string | null;
+            /** Dia Entrega */
+            dia_entrega?: string | null;
         };
         /** EstadoEnvio */
         EstadoEnvio: {
@@ -110,6 +196,38 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** LineaPorEntregar */
+        LineaPorEntregar: {
+            /** Producto Nombre */
+            producto_nombre?: string | null;
+            /** Cantidad */
+            cantidad?: number | null;
+            /** Unidad */
+            unidad?: string | null;
+        };
+        /**
+         * PedidoPorEntregar
+         * @description Qué lleva el agricultor, a quién y dónde. Solo lo ve él, y un envío existe recién cuando el pedido está pagado.
+         */
+        PedidoPorEntregar: {
+            /** Comprador Nombre */
+            comprador_nombre?: string | null;
+            /** Comprador Telefono */
+            comprador_telefono?: string | null;
+            /** Destino Latitud */
+            destino_latitud?: number | null;
+            /** Destino Longitud */
+            destino_longitud?: number | null;
+            /** Costo Envio */
+            costo_envio?: number | null;
+            /** Peso Total Kg */
+            peso_total_kg?: number | null;
+            /**
+             * Items
+             * @default []
+             */
+            items?: components["schemas"]["LineaPorEntregar"][];
         };
         /** PropuestaSalida */
         PropuestaSalida: {
@@ -167,6 +285,14 @@ export interface components {
             fecha_despacho?: string | null;
             /** Fecha Recibido */
             fecha_recibido?: string | null;
+            /** Origen */
+            origen?: string | null;
+            /** Confirmar Antes De */
+            confirmar_antes_de?: string | null;
+            /** Entregar Antes De */
+            entregar_antes_de?: string | null;
+            /** Dia Entrega */
+            dia_entrega?: string | null;
             resumen?: components["schemas"]["ResumenEntrega"] | null;
             /** Responder Antes De */
             responder_antes_de?: string | null;

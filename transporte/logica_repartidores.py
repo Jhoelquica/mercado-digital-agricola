@@ -44,7 +44,7 @@ def _resolver_productor_unico(pedido):
     solo un refinamiento para decidir un estado sobre una transición que de todos modos tiene que
     pasar — ante la duda, el envío cae al camino ya existente (pendiente_asignacion), nunca a uno
     nuevo sin poder confirmarlo. El productor_id devuelto se guarda en Envio.productor_id (ver
-    proponer_envio_a_repartidor) para que GET /envios/pendientes-entrega-directa (main.py) pueda
+    proponer_envio_a_repartidor) para que GET /envios/por-entregar (main.py) pueda
     filtrar server-side sin repetir esta misma resolución en cada consulta."""
     producto_ids = {item["producto_id"] for item in pedido.get("items", []) if item.get("producto_id")}
     if not producto_ids:
