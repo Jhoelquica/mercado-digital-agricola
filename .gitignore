@@ -22,3 +22,7 @@ docs/
 
 # Capturas que deja el e2e del contorno de la chacra (npm run e2e:contorno)
 frontend/e2e/capturas/
+
+# Archivos temporales de trabajo (guiones de una vez, salidas de pruebas, capturas): se pueden borrar siempre.
+# Nunca con tokens ni contraseñas.
+temporales/
