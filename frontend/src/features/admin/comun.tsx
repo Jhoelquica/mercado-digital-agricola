@@ -7,12 +7,13 @@ import { ganancias } from '../../api/ganancias';
 import { pagos, type DevolucionAMano, type Pago, type PagoPorRevisar } from '../../api/pagos';
 import { pedidos, type Pedido } from '../../api/pedidos';
 import { productores } from '../../api/productores';
-import { productos } from '../../api/productos';
-import { recojos } from '../../api/recojos';
+import { productos, type EnvioParaRecibir } from '../../api/productos';
+import { recojos, type Recojo } from '../../api/recojos';
 import { transporte, type EnvioDetalle } from '../../api/transporte';
 import { usuarios } from '../../api/usuarios';
 import { manejarError, toast } from '../../components/Toast';
 import { ETIQUETAS_ESTADO_ENVIO } from '../../lib/envios';
+import { recojoDelEnvio } from '../../lib/recojos';
 
 // Una carga que falla avisa con el mismo texto que el frontend anterior y deja la pantalla vacía.
 const conAviso = <T,>(cargar: () => Promise<T>, accion: string) => () => cargar().catch((err: unknown) => { manejarError(err, accion); throw err; });
@@ -72,18 +73,16 @@ export const useProductoresAdmin = () => useQuery({
   }, 'cargar los productores'),
 });
 
-// Productos en tránsito (el catálogo público trae en_transito y disponible juntos), cuántas reservas tiene cada uno y el
-// recojo con que llega al almacén.
+// Lo que viene en camino al almacén, por envío (un producto manda uno al publicarse y otro con cada «Mandar al almacén»), y
+// el recojo en curso de cada uno.
+export interface LlegadaPendiente { envio: EnvioParaRecibir; recojo: Recojo | null }
 export const useProductosEnTransito = () => useQuery({
   queryKey: ['admin', 'transito'],
-  queryFn: conAviso(async () => {
-    const enTransito = (await productos.listar()).filter((p) => p.estado === 'en_transito');
-    if (!enTransito.length) return [];
-    const [reservas, enCurso] = await Promise.all([
-      Promise.all(enTransito.map((p) => productos.reservas(p.id).catch(() => []))),
-      recojos.enCurso().catch(() => []),
-    ]);
-    return enTransito.map((p, i) => ({ p, reservas: reservas[i]?.length ?? 0, recojo: enCurso.find((r) => String(r.producto_id) === String(p.id)) ?? null }));
+  queryFn: conAviso(async (): Promise<LlegadaPendiente[]> => {
+    const envios = await productos.enviosAlmacen.enCamino();
+    if (!envios.length) return [];
+    const enCurso = await recojos.enCurso().catch(() => []);
+    return envios.map((envio) => ({ envio, recojo: recojoDelEnvio(enCurso, envio.producto_id, envio.id) }));
   }, 'cargar los productos en tránsito'),
 });
 

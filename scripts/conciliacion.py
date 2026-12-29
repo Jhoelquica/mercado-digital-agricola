@@ -4,7 +4,7 @@
 Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene la suya) y lista:
   1. pagos aprobados con el pedido sin confirmar (pago_confirmado no llegó a Pedidos);
   2. envíos entregados con el pedido sin "entregado" (envio_actualizado no llegó a Pedidos);
-  3. llegadas al almacén con el recojo sin terminar (llegada_almacen no llegó a Transporte);
+  3. envíos al almacén que ya llegaron con su recojo sin terminar (llegada_almacen no llegó a Transporte);
   4. pedidos cancelados con devolución que tienen un envío entregado o en curso;
   5. pagos aprobados sin envío (pago_confirmado no llegó a Transporte);
   6. envíos cumplidos (entregado o en agencia) sin la entrega anotada en Pagos (el cobro del agricultor no se desbloqueó);
@@ -104,8 +104,8 @@ def _tiene_tabla(consultar, servicio, tabla) -> bool:
 
 
 def _en_camino(consultar, servicio, tipo, clave) -> set:
-    """Los ids (pedido_id o producto_id) de los eventos `tipo` que la bandeja de `servicio` todavía no publicó o publicó
-    hace muy poco: su efecto puede no haber llegado aún."""
+    """Los ids (los que el evento lleva en `clave`) de los eventos `tipo` que la bandeja de `servicio` todavía no publicó o
+    publicó hace muy poco: su efecto puede no haber llegado aún."""
     if not _tiene_bandeja(consultar, servicio):
         return set()
     return {fila[0] for fila in consultar(servicio, (
@@ -127,17 +127,10 @@ def inconsistencias(consultar) -> list:
     cancelado_en_pagos = {fila[0] for fila in filas_pagados if fila[2] == "t"}
     entregas_en_pagos = {fila[0] for fila in consultar("pagos", "SELECT pedido_id FROM entregas_pedido")}
     envios = {fila[0]: fila[1] for fila in consultar("transporte", "SELECT pedido_id, estado FROM envios")}
-    recojos = consultar("transporte",
-                        f"SELECT id, producto_id, estado FROM recojos WHERE estado IN {RECOJO_EN_CURSO!r}")
-    disponibles = set()
-    if recojos:
-        disponibles = {fila[0] for fila in consultar("productos", (
-            f"SELECT id FROM productos WHERE estado = 'disponible' AND id IN {_en({r[1] for r in recojos})}"))}
     pago_en_camino = _en_camino(consultar, "pagos", "pago_confirmado", "pedido_id")
     sin_cobro_en_camino = (_en_camino(consultar, "pagos", "pago_rechazado", "pedido_id")
                            | _en_camino(consultar, "pagos", "pedido_cancelado_sin_pagar", "pedido_id"))
     envio_en_camino = _en_camino(consultar, "transporte", "envio_actualizado", "pedido_id")
-    llegada_en_camino = _en_camino(consultar, "productos", "llegada_almacen", "producto_id")
 
     hallazgos = []
     for pedido_id, estado_pago in sorted(pagados.items()):
@@ -166,9 +159,7 @@ def inconsistencias(consultar) -> list:
             hallazgos.append((2, f"envío entregado con el pedido {pedido_id} en '{estado}'"))
         if estado_envio in CUMPLIDOS and pedido_id not in entregas_en_pagos and pedido_id not in envio_en_camino:
             hallazgos.append((6, f"envío '{estado_envio}' del pedido {pedido_id} sin la entrega anotada en Pagos"))
-    for recojo_id, producto_id, estado in recojos:
-        if producto_id in disponibles and producto_id not in llegada_en_camino:
-            hallazgos.append((3, f"recojo {recojo_id} en '{estado}' con su producto {producto_id} ya en el almacén"))
+    hallazgos.extend(_recojos_sin_terminar(consultar))
     hallazgos.extend(_en_proceso_hace_mucho(consultar))
     estados_de_pago = {fila[0]: fila[1] for fila in consultar("pagos", "SELECT pedido_id, estado FROM pagos")}
     for pedido_id, (estado, _) in sorted(pedidos.items()):
@@ -197,6 +188,31 @@ def devoluciones_a_mano_sin_hacer(consultar, dias=DIAS_PARA_DEVOLVER) -> list:
         "SELECT pedido_id, EXTRACT(EPOCH FROM timezone('utc', now()) - fecha_reembolso) / 86400 FROM pagos "
         "WHERE estado = 'reembolsado' AND reembolso_manual > 0 AND devolucion_fecha IS NULL "
         f"AND fecha_reembolso < timezone('utc', now()) - interval '{int(dias)} days' ORDER BY fecha_reembolso"))]
+
+
+def _recojos_sin_terminar(consultar) -> list:
+    """Regla 3: los recojos en curso de un envío al almacén que ya no está en camino. Se mira el envío y no el producto,
+    que puede tener en el almacén lo de un envío anterior. Los recojos de antes del 2026-12-28 no guardan su envío: son del
+    primero de su producto, que ya llegó si está a la venta."""
+    recojos = consultar("transporte", ("SELECT id, estado, producto_id, coalesce(envio_almacen_id::text, '') FROM recojos "
+                                       f"WHERE estado IN {RECOJO_EN_CURSO!r}"))
+    if not recojos:
+        return []
+    envios = {envio_id for _, _, _, envio_id in recojos if envio_id}
+    de_antes = {producto_id for _, _, producto_id, envio_id in recojos if not envio_id}
+    viajan = {fila[0] for fila in consultar("productos", (
+        f"SELECT id FROM envios_almacen WHERE estado = 'en_camino' AND id IN {_en(envios)}"))} if envios else set()
+    a_la_venta = {fila[0] for fila in consultar("productos", (
+        f"SELECT id FROM productos WHERE estado = 'disponible' AND id IN {_en(de_antes)}"))} if de_antes else set()
+    llegada_en_camino = (_en_camino(consultar, "productos", "llegada_almacen", "envio_almacen_id")
+                         | _en_camino(consultar, "productos", "llegada_almacen", "producto_id"))
+    hallazgos = []
+    for recojo_id, estado, producto_id, envio_id in recojos:
+        termino = envio_id not in viajan if envio_id else producto_id in a_la_venta
+        if termino and (envio_id or producto_id) not in llegada_en_camino:
+            de = f"el envío al almacén {envio_id}" if envio_id else "el envío al almacén"
+            hallazgos.append((3, f"recojo {recojo_id} en '{estado}' con {de} del producto {producto_id} ya terminado"))
+    return hallazgos
 
 
 def _en_proceso_hace_mucho(consultar) -> list:
@@ -240,7 +256,7 @@ def bandejas(consultar) -> list:
 REGLAS = {
     1: "Pago aprobado con el pedido sin confirmar",
     2: "Envío entregado con el pedido sin «entregado»",
-    3: "Llegada al almacén con el recojo sin terminar",
+    3: "Envío al almacén que ya llegó con su recojo sin terminar",
     4: "Pedido cancelado con devolución con un envío entregado o en curso",
     5: "Pago aprobado sin envío",
     6: "Envío cumplido sin la entrega anotada en Pagos (el cobro no se desbloqueó)",

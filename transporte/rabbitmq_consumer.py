@@ -113,10 +113,10 @@ def _procesar_mensaje(ch, method, properties, body):
     elif datos.get("evento") == "saldo_pagado":
         marcar_saldo_pagado(datos["pedido_id"])
     elif datos.get("evento") == "llegada_almacen" and datos.get("producto_id"):
-        # El admin pesó la cosecha: se cierra (y se liquida) su recojo en la chacra, si lo hubo.
+        # El admin pesó ese envío al almacén: se cierra (y se liquida) su recojo en la chacra, si lo hubo.
         db = SessionLocal()
         try:
-            logica_recojos.cerrar_por_llegada(db, datos["producto_id"])
+            logica_recojos.cerrar_por_llegada(db, datos["producto_id"], datos.get("envio_almacen_id"))
         finally:
             db.close()
 

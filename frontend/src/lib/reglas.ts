@@ -235,7 +235,7 @@ export function evaluarCantidadLlegada(texto: string, declarada: number, unidad:
   const limpio = texto.trim();
   const cantidad = Number(limpio);
   if (!limpio || !Number.isInteger(cantidad) || cantidad < 1) return { estado: 'error', mensaje: `Escribe un número entero de 1 a ${declarada}.`, cantidad: null };
-  if (cantidad > declarada) return { estado: 'error', mensaje: `No puede llegar más de lo declarado (${declarada} ${unidad}): esa es la cantidad que certificó la cosecha.`, cantidad: null };
+  if (cantidad > declarada) return { estado: 'error', mensaje: `No puede llegar más de lo declarado (${declarada} ${unidad}): recibe eso y el resto se lo lleva el agricultor.`, cantidad: null };
   if (cantidad < declarada) return { estado: 'aviso', mensaje: `Faltan ${declarada - cantidad} ${unidad} de los ${declarada} declarados. La diferencia queda escrita en la cadena de certificación.`, cantidad };
   return { estado: 'ok', mensaje: 'Llegó todo lo declarado.', cantidad };
 }

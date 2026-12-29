@@ -1,4 +1,5 @@
-// ---- Cómo llega una cosecha publicada al almacén (recojo en la chacra, ver transporte/logica_recojos.py) ----
+// ---- Cómo llega al almacén lo que el agricultor mandó: el envío de cada producto que todavía no llegó, al publicarlo o
+// con «Mandar al almacén» (recojo en la chacra, ver transporte/logica_recojos.py) ----
 // Referencias: 21st.dev "Radio Group in Card" (opciones con su precio), "AI Approval" (la elegida se despliega) y
 // "Task Steps" (pasos del recojo con su estado). ui-ux-pro-max: el costo a la vista ANTES de pedir, botones de 48px,
 // etiquetas visibles y aviso de éxito.
@@ -12,6 +13,7 @@ import { manejarError, toast } from '../../../components/Toast';
 import { Texto } from '../../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../../lib/formato';
 import { unidadPlural } from '../../../lib/productos';
+import { recojoDelEnvio, type PorLlevar } from '../../../lib/recojos';
 import { fechaHoraLegible } from '../../../lib/reglas';
 import { MediaProducto } from '../../catalogo/TarjetasProducto';
 import { formatearTelefono } from '../../pedidos/estadoPedido';
@@ -19,7 +21,6 @@ import { formatearDistancia, formatearFechaCorta } from '../comun';
 
 const MapaSeleccionable = lazy(() => import('../../../components/Mapa').then((m) => ({ default: m.MapaSeleccionable })));
 
-export const ESTADOS_RECOJO_EN_CURSO = ['pendiente_asignacion', 'propuesto', 'asignado', 'recogido', 'en_almacen', 'en_camino'];
 const PASOS_RECOJO = [
   { titulo: 'Buscando vehículo', estados: ['pendiente_asignacion', 'propuesto'] },
   { titulo: 'Vehículo en camino a tu chacra', estados: ['asignado'] },
@@ -33,9 +34,6 @@ export const useRecojos = (activo = true) => useQuery({
   queryFn: () => recojos.mios().catch((err) => { manejarError(err, 'cargar cómo llegan tus cosechas al almacén'); return [] as Recojo[]; }),
   enabled: activo,
 });
-
-export const recojoVigenteDe = (lista: Recojo[], productoId: string) =>
-  lista.find((r) => String(r.producto_id) === String(productoId) && ESTADOS_RECOJO_EN_CURSO.includes(r.estado)) || null;
 
 const fechaLocalIso = (f: Date) => `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
 
@@ -275,9 +273,9 @@ function EstadoRecojo({ r }: { r: Recojo }) {
   );
 }
 
-export function LlegadasAlmacen({ enTransito, registros, chacras }: { enTransito: ProductoMio[]; registros: RegistroProduccion[]; chacras: Chacra[] }) {
-  const consulta = useRecojos(enTransito.length > 0);
-  if (!enTransito.length || consulta.isLoading) return null;
+export function LlegadasAlmacen({ porLlevar, registros, chacras }: { porLlevar: PorLlevar[]; registros: RegistroProduccion[]; chacras: Chacra[] }) {
+  const consulta = useRecojos(porLlevar.length > 0);
+  if (!porLlevar.length || consulta.isLoading) return null;
   const lista = consulta.data ?? [];
   return (
     <section id="productor-llegadas" className="alm-seccion" aria-labelledby="productor-llegadas-titulo">
@@ -286,20 +284,19 @@ export function LlegadasAlmacen({ enTransito, registros, chacras }: { enTransito
       </div>
       <p className="muted alm-intro">Tu cosecha sale a la venta cuando el almacén la recibe y la pesa. Elige cómo llega: la llevas tú o un repartidor la recoge en tu chacra.</p>
       <div id="productor-llegadas-lista" className="alm-lista">
-        {enTransito.map((p, i) => {
-          const recojo = recojoVigenteDe(lista, p.id);
-          const stock = Number(p.stock ?? 0);
+        {porLlevar.map(({ p, envio }, i) => {
+          const recojo = recojoDelEnvio(lista, p.id, envio.id);
           return (
-            <article className="alm-card" data-producto-id={p.id} key={p.id} style={{ animationDelay: `${Math.min(i, 8) * 50}ms` }}>
+            <article className="alm-card" data-producto-id={p.id} data-envio-id={envio.id} key={envio.id} style={{ animationDelay: `${Math.min(i, 8) * 50}ms` }}>
               <div className="alm-producto">
                 <MediaProducto producto={p} clase="alm-foto" />
                 <div>
                   <h4>{p.nombre}</h4>
-                  <p>Declaraste <b>{p.stock} {unidadPlural(p.unidad_medida, stock)}</b></p>
+                  <p>{envio.al_publicar ? 'Declaraste' : 'Mandaste'} <b>{envio.cantidad} {unidadPlural(p.unidad_medida, envio.cantidad)}</b></p>
                   <span className="pill pill-estado pill-en_transito"><i className="ti ti-truck" aria-hidden="true" /> Por llegar al almacén</span>
                 </div>
               </div>
-              <div className="alm-cuerpo">{recojo ? <EstadoRecojo r={recojo} /> : <EleccionLlegada key={`${p.id}-libre`} p={p} chacra={chacraDeProducto(p, registros, chacras)} />}</div>
+              <div className="alm-cuerpo">{recojo ? <EstadoRecojo r={recojo} /> : <EleccionLlegada p={p} chacra={chacraDeProducto(p, registros, chacras)} />}</div>
             </article>
           );
         })}

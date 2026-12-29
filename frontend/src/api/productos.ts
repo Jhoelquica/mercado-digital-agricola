@@ -83,6 +83,17 @@ export interface EnvioAlmacen {
   fecha_llegada: string | null;
 }
 
+// En la lista del admin: cada envío que viene, con su producto y cuántas reservas lo esperan.
+export interface EnvioParaRecibir extends EnvioAlmacen {
+  producto_nombre: string;
+  productor_nombre: string;
+  unidad_medida: string;
+  categoria: string | null;
+  precio: number | null;
+  registro_produccion_id: string | null;
+  reservas: number;
+}
+
 // ---- «Por mi cuenta»: lo que vende fuera de ChakraShop, y los retiros del almacén (productos/main.py) ----
 export interface ResumenFuera {
   quedo_fuera: number;          // de la cosecha, lo que no mandó al almacén al publicar
@@ -225,9 +236,12 @@ export const productos = {
   // bajarlo o quitarlo (0). Lo que baja vuelve a «Te queda por vender».
   ventaDirecta: () => request<{ activa: boolean }>('productos', '/productos/venta-directa'),
   cambiarOfertaDirecta: (id: string, cantidad: number) => request<{ resumen: ResumenFuera }>('productos', `/productos/${id}/oferta-directa`, { method: 'PUT', body: { cantidad } satisfies Esquemas['OfertaDirectaCambiar'], auth: true }),
-  // El Admin dice cuánto llegó de verdad (entero, no más de lo declarado) y, si quiere, una observación:
-  // el servidor deja ambos escritos en la cadena de certificación del producto.
-  confirmarLlegadaAlmacen: (id: string, cantidadRecibida: number, observaciones = '') => request<ProductoFila>('productos', `/productos/${id}/confirmar-llegada-almacen`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),
+  enviosAlmacen: {
+    enCamino: () => request<EnvioParaRecibir[]>('productos', '/productos/envios-almacen', { auth: true }),
+    // El Admin dice cuánto llegó de verdad (entero, no más de lo declarado) y, si quiere, una observación:
+    // el servidor deja ambos escritos en la cadena de certificación del producto.
+    confirmarLlegada: (envioId: string, cantidadRecibida: number, observaciones = '') => request<{ envio: EnvioAlmacen; producto: { id: string; estado: string; stock: number } }>('productos', `/productos/envios-almacen/${envioId}/confirmar-llegada`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),
+  },
   reservas: (id: string) => request<Reserva[]>('productos', `/productos/${id}/reservas`, { auth: true }),
   // Comprador: reservar lo que todavía viene en camino (sin pagar; se le avisa cuando llega), ver qué reservó y
   // quitar su reserva ("ya no me avises").

@@ -1170,6 +1170,35 @@ def fuera_de_un_producto(
     }
 
 
+@app.get("/productos/{producto_id}/envio-en-camino")
+def lo_que_viaja_de_un_producto(
+        producto_id: uuid.UUID,
+        db: Session = Depends(get_db),
+        usuario: dict = Depends(requiere_rol("productor")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Lo que el agricultor mandó al almacén y todavía no llegó, con lo que hace falta para coordinar su recojo: qué envío
+    es, cuánto es y cómo se pasa a kg. Lo pide Transporte, con el token del propio agricultor. Sin caché, a diferencia del
+    detalle público: de aquí salen el peso y el costo del recojo."""
+    producto = _producto_del_productor(db, producto_id, _productor_id_del_token(credenciales))
+    envio = _envio_en_camino(db, producto.id)
+    if envio is None and producto.estado != "en_transito":
+        raise HTTPException(status_code=409, detail="No tienes nada de esta cosecha en camino al almacén.")
+    return {
+        # Nulo solo en un producto en tránsito cargado directo en la base: su fila de envío la crea la llegada.
+        "envio_almacen_id": str(envio.id) if envio else None,
+        "cantidad": envio.cantidad if envio else producto.stock,
+        "producto_id": str(producto.id),
+        "nombre": producto.nombre,
+        "productor_id": str(producto.productor_id),
+        "productor_nombre": producto.productor_nombre,
+        "unidad_medida": producto.unidad_medida or "kg",
+        "equivalencia_kg": producto.equivalencia_kg,
+        "unidades_alternativas": alternativas_a_la_venta(producto, [
+            {"unidad": u.unidad, "factor_a_base": u.factor_a_base} for u in producto.unidades_alternativas]),
+    }
+
+
 def _no_queda_por_vender(producto, resumen: dict) -> str:
     """El 422 de una venta por su cuenta que no alcanza: qué le queda y, si lo que falta está en ChakraShop, qué hacer
     primero. Una venta por su cuenta nunca toca lo que puso en ChakraShop (decisión del 2026-12-21)."""
@@ -1516,7 +1545,8 @@ def listar_envios_almacen(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
 ):
-    """El admin: los envíos que vienen al almacén (los que llegaron antes, de a 200, con estado=recibido)."""
+    """El admin: los envíos que vienen al almacén (los que llegaron antes, de a 200, con estado=recibido), cada uno con lo
+    que muestra su tarjeta: el producto y cuántas reservas esperan."""
     consulta = (db.query(models.EnvioAlmacen, models.Producto)
                 .join(models.Producto, models.Producto.id == models.EnvioAlmacen.producto_id)
                 .filter(models.EnvioAlmacen.estado == estado))
@@ -1524,7 +1554,14 @@ def listar_envios_almacen(
         consulta = consulta.order_by(models.EnvioAlmacen.fecha_creacion)
     else:
         consulta = consulta.order_by(models.EnvioAlmacen.fecha_llegada.desc()).limit(200)
-    return [_envio_salida(envio, producto) for envio, producto in consulta.all()]
+    filas = consulta.all()
+    esperan = dict(db.query(models.Reserva.producto_id, func.count(models.Reserva.id))
+                   .filter(models.Reserva.producto_id.in_({producto.id for _, producto in filas}),
+                           models.Reserva.avisada_en.is_(None))
+                   .group_by(models.Reserva.producto_id).all()) if filas else {}
+    return [{**_envio_salida(envio, producto), "categoria": producto.categoria, "precio": producto.precio,
+             "registro_produccion_id": producto.registro_produccion_id, "reservas": esperan.get(producto.id, 0)}
+            for envio, producto in filas]
 
 
 @app.patch("/productos/envios-almacen/{envio_id}/confirmar-llegada")
@@ -2197,9 +2234,9 @@ def confirmar_llegada_almacen(
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
 ):
-    """El Admin confirma que llegó al almacén el envío en camino de un producto y cuánto llegó (la pantalla de hoy lo usa
-    para el primero, el de cuando se publicó). Las reglas, en _recibir_envio. Un producto en tránsito sin su fila de envío
-    (los que se cargan directo en la base) la recibe aquí, con lo declarado.
+    """El Admin confirma que llegó al almacén el envío en camino de un producto y cuánto llegó, por el producto (la pantalla
+    lo hace por el envío). Las reglas, en _recibir_envio. Un producto en tránsito sin su fila de envío (los que se cargan
+    directo en la base) la recibe aquí, con lo declarado.
     La fila se bloquea mientras se decide: dos confirmaciones simultáneas se turnan y la segunda ya no encuentra nada en
     camino (400)."""
     producto = db.query(models.Producto).filter(

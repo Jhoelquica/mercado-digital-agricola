@@ -7,6 +7,10 @@ export interface Recojo {
   id: string;
   producto_id: string;
   producto_nombre: string | null;
+  // El envío al almacén que lleva y cuánto es, en la unidad del producto (null en los de antes del 2026-12-28).
+  envio_almacen_id: string | null;
+  cantidad: number | null;
+  unidad_medida: string | null;
   productor_id: string;
   modalidad: string;
   estado: string;
@@ -47,7 +51,7 @@ export interface CotizacionRecojo {
   sacos: number | null;
 }
 
-// Tramo chacra -> almacén de una cosecha publicada (ver transporte/logica_recojos.py).
+// Tramo chacra -> almacén de lo que el agricultor mandó y todavía no llegó (ver transporte/logica_recojos.py).
 export const recojos = {
   // Agricultor: cuánto costaría, pedirlo (o avisar que la lleva él), ver los suyos y anular.
   cotizar: (productoId: string, latitud: number, longitud: number) => request<CotizacionRecojo>('transporte',

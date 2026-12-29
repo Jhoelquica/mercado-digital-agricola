@@ -1,15 +1,19 @@
 """Recojo de cosechas en la chacra (logica_recojos.py y las rutas /recojos de main.py). Productos, Pedidos y Pagos se
 reemplazan por funciones falsas; la base es la Postgres de pruebas (no la del clúster)."""
 import json
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 
 import main
+import migraciones
 import models
 import logica_recojos
 from comun.conftest import anotar_eventos
@@ -26,8 +30,9 @@ def _como(sub, rol, productor_id=None):
 
 @pytest.fixture
 def mundo(monkeypatch):
-    """Un productor con una cosecha de 400 kg en tránsito y Pagos que anota lo que se liquida. Los repartidores de otros
-    tests quedan desconectados para que la elección sea predecible."""
+    """Un productor que mandó 400 kg de su cosecha al almacén y Pagos que anota lo que se liquida. mundo["envio"] es lo que
+    contesta Productos sobre ese envío (nada en camino: None). Los repartidores de otros tests quedan desconectados para que
+    la elección sea predecible."""
     db = main.SessionLocal()
     db.query(models.Repartidor).update({models.Repartidor.estado_disponibilidad: "desconectado"})
     # La base de pruebas se reusa entre corridas: un recojo que quedó en curso se llevaría a los repartidores de este test.
@@ -36,17 +41,31 @@ def mundo(monkeypatch):
     db.commit()
     db.close()
     productor_id, producto_id = str(uuid.uuid4()), str(uuid.uuid4())
-    producto = {"id": producto_id, "productor_id": productor_id, "nombre": "Papa amarilla QA", "estado": "en_transito",
-                "stock": 400, "unidad_medida": "kg"}
+    mundo = {"productor_id": productor_id, "producto_id": producto_id, "envio": _envio(producto_id, productor_id)}
+
+    def lo_que_viaja(pid, token):  # como GET /productos/{id}/envio-en-camino
+        if str(pid) != mundo["producto_id"]:
+            raise HTTPException(status_code=403, detail="Este producto no es tuyo")
+        if mundo["envio"] is None:
+            raise HTTPException(status_code=409, detail="No tienes nada de esta cosecha en camino al almacén.")
+        return dict(mundo["envio"])
+
     monkeypatch.setattr(main, "_resolver_productor_autenticado", lambda token: {"id": productor_id})
-    monkeypatch.setattr(logica_recojos, "pedir_producto", lambda pid: dict(producto, id=str(pid)) if str(pid) == producto_id else {**producto, "productor_id": str(uuid.uuid4())})
+    monkeypatch.setattr(logica_recojos, "pedir_envio_en_camino", lo_que_viaja)
     monkeypatch.setattr(logica_recojos, "cotizar", lambda lat, lng, peso: {"distancia_km": 6.5, "peso_kg": peso, "tarifa_distancia": 5.0, "recargo_peso": 37.5, "total": 42.5})
     liquidados = []
     monkeypatch.setattr(logica_recojos, "liquidar", lambda recojo: liquidados.append((str(recojo.id), float(recojo.costo))))
     monkeypatch.setattr(main, "intentar_resolver_envio_huerfano", MagicMock())
     avisos = []
     anotar_eventos(monkeypatch, logica_recojos, avisos)
-    return {"productor_id": productor_id, "producto_id": producto_id, "producto": producto, "liquidados": liquidados, "avisos": avisos}
+    mundo.update(liquidados=liquidados, avisos=avisos)
+    return mundo
+
+
+def _envio(producto_id, productor_id, **cambios):
+    return {"envio_almacen_id": str(uuid.uuid4()), "cantidad": 400, "producto_id": producto_id, "nombre": "Papa amarilla QA",
+            "productor_id": productor_id, "productor_nombre": "Agro Andina QA", "unidad_medida": "kg",
+            "equivalencia_kg": None, "unidades_alternativas": [], **cambios}
 
 
 def _repartidor(capacidad, estado="disponible"):
@@ -92,9 +111,12 @@ def _como_repartidor(repartidor):
     main.app.dependency_overrides[verificar_token] = lambda: {"sub": str(repartidor.usuario_id), "rol": "repartidor"}
 
 
-def _llega_al_almacen(producto_id):
+def _llega_al_almacen(mundo, envio_almacen_id=None):
+    """El admin pesó en el almacén ese envío (el que viaja ahora, si no se dice otro)."""
+    aviso = {"evento": "llegada_almacen", "producto_id": mundo["producto_id"], "cantidad_recibida": 400,
+             "envio_almacen_id": envio_almacen_id or mundo["envio"]["envio_almacen_id"]}
     canal = MagicMock()
-    rabbitmq_consumer._procesar_mensaje(canal, MagicMock(), None, json.dumps({"evento": "llegada_almacen", "producto_id": producto_id}).encode())
+    rabbitmq_consumer._procesar_mensaje(canal, MagicMock(), None, json.dumps(aviso).encode())
     canal.basic_ack.assert_called_once()
 
 
@@ -127,8 +149,8 @@ def test_de_punta_a_punta_se_cobra_recien_con_la_cosecha_pesada(mundo):
     assert _disponibilidad(repartidor.id) == "disponible"
     assert mundo["liquidados"] == []  # todavía nadie pesó la cosecha
 
-    _llega_al_almacen(mundo["producto_id"])
-    _llega_al_almacen(mundo["producto_id"])  # un segundo aviso no cobra dos veces
+    _llega_al_almacen(mundo)
+    _llega_al_almacen(mundo)  # un segundo aviso no cobra dos veces
     fila = _fila(recojo_id)
     assert (fila.estado, fila.liquidacion_confirmada) == ("completado", True)
     assert mundo["liquidados"] == [(recojo_id, 42.5)]
@@ -193,7 +215,7 @@ def test_si_la_cosecha_llega_antes_de_recogerla_el_recojo_se_anula_sin_cobrar(mu
     repartidor = _repartidor(1000)
     recojo_id = _pedir(mundo).json()["id"]  # propuesto, nadie la recogió
 
-    _llega_al_almacen(mundo["producto_id"])
+    _llega_al_almacen(mundo)
 
     fila = _fila(recojo_id)
     assert fila.estado == "cancelado" and "antes de que la recogieran" in fila.motivo_cancelacion
@@ -209,19 +231,17 @@ def test_si_la_lleva_el_agricultor_dice_cuando_y_no_cuesta_nada(mundo):
     resp = client.post("/recojos", json={"producto_id": mundo["producto_id"], "modalidad": "productor", "fecha_estimada": manana})
     assert resp.status_code == 200 and resp.json()["estado"] == "en_camino" and resp.json()["costo"] is None
 
-    _llega_al_almacen(mundo["producto_id"])
+    _llega_al_almacen(mundo)
     assert _fila(resp.json()["id"]).estado == "completado" and mundo["liquidados"] == []
 
 
-def test_solo_el_dueno_y_solo_con_la_cosecha_en_transito(mundo, monkeypatch):
+def test_solo_el_dueno_y_solo_con_algo_en_camino(mundo):
     _como(str(uuid.uuid4()), "productor")
     ajeno = client.post("/recojos", json={"producto_id": str(uuid.uuid4()), "modalidad": "productor",
                                           "fecha_estimada": datetime.utcnow().isoformat()})
     assert ajeno.status_code == 403
-    monkeypatch.setattr(logica_recojos, "pedir_producto", lambda pid: {**mundo["producto"], "estado": "disponible"})
+    mundo["envio"] = None
     assert _pedir(mundo).status_code == 409
-    assert _pedir(mundo, telefono="123").status_code in (409, 422)
-
 
 
 def test_un_recojo_sin_respuesta_pasa_al_siguiente_repartidor(mundo):
@@ -252,8 +272,7 @@ def _mas_pesado_que_todo_vehiculo(mundo, kg_por_saco=50):
     finally:
         db.close()
     peso = int(maximo) + 1600
-    mundo["producto"].update(stock=peso, productor_nombre="Agro Andina QA",
-                             unidades_alternativas=[{"unidad": "saco", "factor_a_base": kg_por_saco}])
+    mundo["envio"].update(cantidad=peso, unidades_alternativas=[{"unidad": "saco", "factor_a_base": kg_por_saco}])
     return peso
 
 
@@ -307,7 +326,7 @@ def test_el_admin_contrata_un_camion_y_el_recojo_se_completa_al_pesarlo(mundo):
     _como(str(uuid.uuid4()), "admin")
     assert client.post(f"/recojos/{recojo_id}/recogido-contratado").json()["estado"] == "recogido"
     assert client.post(f"/recojos/{recojo_id}/recogido-contratado").status_code == 409
-    _llega_al_almacen(mundo["producto_id"])
+    _llega_al_almacen(mundo)
     fila = _fila(recojo_id)
     assert (fila.estado, fila.liquidacion_confirmada, fila.repartidor_id) == ("completado", True, None)
     assert mundo["liquidados"] == [(recojo_id, 350.0)]  # el flete acordado se le descuenta al agricultor
@@ -354,3 +373,167 @@ def test_pagos_recibe_el_recojo_contratado_sin_repartidor(monkeypatch):
                            estado="completado", costo=350, transportista_nombre="Juan Quispe")
     logica_recojos.liquidar(recojo)
     assert enviado["repartidor_id"] is None and enviado["costo"] == 350.0
+
+
+# ============ Dos réplicas a la vez, y lo que cambia mientras el ciclo trabaja ============
+
+def _con_sesion(trabajo, *args, **kwargs):
+    db = main.SessionLocal()
+    try:
+        return trabajo(db, *args, **kwargs)
+    finally:
+        db.close()
+
+
+def test_dos_pasadas_a_la_vez_no_dan_un_recojo_a_dos_repartidores(mundo, monkeypatch):
+    recojo_id = _pedir(mundo).json()["id"]  # nadie disponible: espera
+    repartidores = [_repartidor(500), _repartidor(900)]
+    proponer = logica_recojos.proponer_recojo
+    otra_replica = []
+
+    def cuando_la_otra_ya_lo_dio(db, recojo, **extra):
+        if not otra_replica:  # esta réplica ya había leído el recojo como pendiente; la otra hace su pasada entera
+            otra_replica.append(True)
+            _con_sesion(logica_recojos.asignar_recojos_pendientes)
+        proponer(db, recojo, **extra)
+
+    monkeypatch.setattr(logica_recojos, "proponer_recojo", cuando_la_otra_ya_lo_dio)
+    _con_sesion(logica_recojos.asignar_recojos_pendientes)
+    fila = _fila(recojo_id)
+    assert fila.estado == "propuesto"
+    ocupados = [r.id for r in repartidores if _disponibilidad(r.id) == "ocupado"]
+    assert ocupados == [fila.repartidor_id]
+
+
+def test_un_recojo_sin_respuesta_que_se_anula_a_mitad_del_ciclo_no_revive(mundo, monkeypatch):
+    callados = [_repartidor(450), _repartidor(460)]
+    recojos = [_pedir(mundo).json()["id"]]
+    mundo["producto_id"] = str(uuid.uuid4())  # otra cosecha del mismo agricultor
+    mundo["envio"] = _envio(mundo["producto_id"], mundo["productor_id"])
+    recojos.append(_pedir(mundo).json()["id"])
+    assert {_fila(r).repartidor_id for r in recojos} == {c.id for c in callados}
+    proponer = logica_recojos.proponer_recojo
+    vistos = []
+
+    def al_pasar_el_primero(db, recojo, **extra):
+        proponer(db, recojo, **extra)
+        vistos.append(str(getattr(recojo, "id", recojo)))
+        if len(vistos) == 1:  # mientras el ciclo trabaja con el primero, el agricultor anula el otro
+            [otro] = [r for r in recojos if r != vistos[0]]
+            _como(AGRICULTOR, "productor")
+            assert client.post(f"/recojos/{otro}/cancelar").status_code == 200
+
+    monkeypatch.setattr(logica_recojos, "proponer_recojo", al_pasar_el_primero)
+    despues = datetime.utcnow() + timedelta(minutes=logica_recojos.PLAZO_RESPUESTA_MINUTOS + 1)
+    assert _con_sesion(logica_recojos.pasar_recojos_sin_respuesta, ahora=despues) == 1
+    assert "cancelado" in {_fila(r).estado for r in recojos}
+    assert len(vistos) == 1
+
+
+# ============ El recojo es de un envío al almacén, no del producto ============
+
+def _mandar_otro(mundo, cantidad=100):
+    """«Mandar al almacén»: otro envío del mismo producto. Devuelve el id del anterior."""
+    anterior = mundo["envio"]["envio_almacen_id"]
+    mundo["envio"] = _envio(mundo["producto_id"], mundo["productor_id"], cantidad=cantidad)
+    return anterior
+
+
+def test_la_llegada_repetida_de_un_envio_no_cierra_el_recojo_del_siguiente(mundo):
+    _repartidor(1000)
+    primero = _pedir(mundo).json()
+    assert (primero["envio_almacen_id"], primero["cantidad"]) == (mundo["envio"]["envio_almacen_id"], 400)
+    _llega_al_almacen(mundo)
+    assert _fila(primero["id"]).estado == "cancelado"  # llegó sin que nadie lo recogiera
+
+    primer_envio = _mandar_otro(mundo)
+    segundo = _pedir(mundo).json()
+    assert segundo["envio_almacen_id"] != primer_envio
+    assert (segundo["cantidad"], segundo["peso_kg"]) == (100, 100.0)  # lo que manda, no lo que ya hay en el almacén
+    _llega_al_almacen(mundo, primer_envio)
+    assert _fila(segundo["id"]).estado == "propuesto"  # sigue: el que llegó fue el otro
+    _llega_al_almacen(mundo)
+    assert _fila(segundo["id"]).estado == "cancelado"
+
+
+def test_se_puede_pedir_el_recojo_de_un_envio_aunque_el_anterior_siga_abierto(mundo):
+    # La llegada del primero todavía no se procesó (RabbitMQ atrasado): el segundo no tiene por qué esperar.
+    primero = _pedir(mundo).json()["id"]
+    primer_envio = _mandar_otro(mundo)
+    segundo = _pedir(mundo)
+    assert segundo.status_code == 200, segundo.text
+    assert _pedir(mundo).status_code == 409  # de este ya hay uno
+    _llega_al_almacen(mundo, primer_envio)
+    assert (_fila(primero).estado, _fila(segundo.json()["id"]).estado) == ("cancelado", "pendiente_asignacion")
+
+
+def test_un_recojo_de_antes_sin_su_envio_se_cierra_por_el_producto(mundo):
+    db = main.SessionLocal()
+    try:
+        de_antes = models.Recojo(producto_id=mundo["producto_id"], productor_id=mundo["productor_id"], modalidad="productor",
+                                 estado="en_camino")
+        db.add(de_antes)
+        db.commit()
+        recojo_id = de_antes.id
+    finally:
+        db.close()
+    assert _pedir(mundo).status_code == 409  # sigue contando como el suyo
+    _llega_al_almacen(mundo)
+    assert _fila(recojo_id).estado == "completado"
+    assert _pedir(mundo).status_code == 200
+
+
+def test_dos_pedidos_a_la_vez_dejan_un_solo_recojo(mundo, monkeypatch):
+    cotizar = logica_recojos.cotizar
+    juntos = threading.Barrier(2, timeout=10)
+
+    def cotizar_a_la_vez(*datos):  # los dos ya comprobaron que no había ninguno
+        juntos.wait()
+        return cotizar(*datos)
+
+    monkeypatch.setattr(logica_recojos, "cotizar", cotizar_a_la_vez)
+    with ThreadPoolExecutor(2) as hilos:
+        codigos = sorted(r.status_code for r in hilos.map(lambda _: _pedir(mundo), range(2)))
+    assert codigos == [200, 409]
+    assert len(client.get("/recojos/mios").json()) == 1
+
+
+def test_lo_que_viaja_lo_contesta_productos_con_el_token_del_agricultor(monkeypatch):
+    pedidos = []
+    respuestas = {}
+
+    class ClienteFalso:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, url, headers=None, timeout=None):
+            pedidos.append((url, headers))
+            if respuestas["codigo"] is None:
+                raise logica_recojos.httpx.ConnectError("no responde")
+            return MagicMock(status_code=respuestas["codigo"], json=lambda: respuestas["cuerpo"])
+
+    monkeypatch.setattr(logica_recojos.httpx, "Client", ClienteFalso)
+    producto_id = uuid.uuid4()
+    respuestas.update(codigo=200, cuerpo={"cantidad": 400})
+    assert logica_recojos.pedir_envio_en_camino(producto_id, "el-token") == {"cantidad": 400}
+    [(url, cabeceras)] = pedidos
+    assert url.endswith(f"/productos/{producto_id}/envio-en-camino") and cabeceras == {"Authorization": "Bearer el-token"}
+    for codigo, esperado in ((403, 403), (404, 404), (409, 409), (401, 503), (500, 503), (None, 503)):
+        respuestas.update(codigo=codigo, cuerpo={"detail": "por algo"})
+        with pytest.raises(HTTPException) as error:
+            logica_recojos.pedir_envio_en_camino(producto_id, "el-token")
+        assert error.value.status_code == esperado
+        assert (error.value.detail == "por algo") == (esperado == codigo)
+
+
+def test_el_indice_de_los_recojos_se_crea_en_una_base_de_antes():
+    from sqlalchemy import text
+    def existe():
+        with main.engine.connect() as conexion:
+            return conexion.execute(text("SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_recojos_en_curso_por_envio'")).scalar()
+
+    with main.engine.begin() as conexion:
+        conexion.execute(text("DROP INDEX uq_recojos_en_curso_por_envio"))
+    assert existe() == 0
+    assert migraciones.asegurar_indice_unico_de_recojos(main.engine) is True
+    assert migraciones.asegurar_indice_unico_de_recojos(main.engine) is True  # repetirlo no hace nada
+    assert existe() == 1

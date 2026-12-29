@@ -6,8 +6,11 @@ capacidad para ese peso (como un envío) y recorre:
 
     pendiente_asignacion -> propuesto -> asignado -> recogido -> en_almacen -> completado
 
-Se completa recién cuando el admin pesa la cosecha en el almacén (evento llegada_almacen de Productos): ahí se le
-liquida al repartidor y el agricultor queda debiendo el recojo, que Pagos le descuenta de sus siguientes ventas. Si la
+Cada recojo es de un envío al almacén (2026-12-28): un producto manda uno al publicarse y otro con cada «Mandar al
+almacén». Qué envío viaja y cuánto es lo dice Productos, con el token del propio agricultor.
+
+Se completa recién cuando el admin pesa ese envío en el almacén (evento llegada_almacen de Productos, con su id): ahí se
+le liquida al repartidor y el agricultor queda debiendo el recojo, que Pagos le descuenta de sus siguientes ventas. Si la
 cosecha llega sin que nadie la haya recogido (el agricultor la trajo igual), el recojo se anula sin cobrar nada.
 
 Transporte contratado (H8 de la validación con usuarios del 2026-10-13: 1600 kg de papa y solo una moto registrada): si
@@ -20,11 +23,11 @@ import logging
 import math
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import case, or_
+from sqlalchemy import and_, case, or_
 
 import models
 from eventos import registrar_evento
@@ -35,7 +38,7 @@ PEDIDOS_URL = os.getenv("PEDIDOS_URL", "http://localhost:8003")
 PAGOS_URL = os.getenv("PAGOS_URL", "http://localhost:8007")
 TRANSPORTE_A_PAGOS_SECRETO = os.getenv("TRANSPORTE_A_PAGOS_SECRETO") or sys.exit("Falta la variable de entorno TRANSPORTE_A_PAGOS_SECRETO: el servicio no arranca sin ella.")
 
-# Los que todavía están en curso: un producto no puede tener dos a la vez.
+# Los que todavía están en curso: un envío no puede tener dos a la vez.
 ESTADOS_EN_CURSO = ("pendiente_asignacion", "propuesto", "asignado", "recogido", "en_almacen", "en_camino")
 # Hasta acá el agricultor puede anularlo (todavía nadie cargó su cosecha).
 ESTADOS_CANCELABLES = ("pendiente_asignacion", "propuesto", "asignado", "en_camino")
@@ -43,27 +46,43 @@ ESTADOS_CANCELABLES = ("pendiente_asignacion", "propuesto", "asignado", "en_cami
 logger = logging.getLogger("transporte.recojos")
 
 
-def pedir_producto(producto_id) -> dict:
-    """El producto tal como lo publica Productos (estado, dueño, stock y su unidad)."""
+def pedir_envio_en_camino(producto_id, token: str) -> dict:
+    """Lo que el agricultor mandó al almacén y todavía no llegó: qué envío es, cuánto es y cómo se pasa a kg. Lo contesta
+    Productos, que con su token comprueba que la cosecha sea suya (403) y que haya algo en camino (409)."""
+    no_responde = HTTPException(status_code=503, detail="El catálogo no responde. Intenta de nuevo en unos momentos.")
     try:
         with httpx.Client() as client:
-            resp = client.get(f"{PRODUCTOS_URL}/productos/{producto_id}", timeout=5)
+            resp = client.get(f"{PRODUCTOS_URL}/productos/{producto_id}/envio-en-camino",
+                              headers={"Authorization": f"Bearer {token}"}, timeout=5)
     except httpx.RequestError:
-        raise HTTPException(status_code=503, detail="El catálogo no responde. Intenta de nuevo en unos momentos.")
-    if resp.status_code == 404:
-        raise HTTPException(status_code=404, detail="Producto no encontrado")
+        raise no_responde
+    if resp.status_code in (403, 404, 409):
+        raise HTTPException(status_code=resp.status_code, detail=resp.json().get("detail"))
     if resp.status_code != 200:
-        raise HTTPException(status_code=503, detail="El catálogo no responde. Intenta de nuevo en unos momentos.")
+        raise no_responde
     return resp.json()
 
 
-def peso_kg_de(producto: dict):
-    """Lo que pesa la cosecha publicada: el stock en su unidad pasado a kg (None si la unidad no tiene equivalencia)."""
-    stock = float(producto.get("stock") or 0)
-    if (producto.get("unidad_medida") or "kg") == "kg":
-        return stock
-    equivalencia = producto.get("equivalencia_kg")
-    return stock * float(equivalencia) if equivalencia else None
+def en_curso_de(db, envio: dict):
+    """El recojo en curso de ese envío (ver pedir_envio_en_camino), si lo hay. Los de antes no guardan su envío: valen por
+    el producto."""
+    return _en_curso(db, envio["producto_id"], envio["envio_almacen_id"]).first()
+
+
+def _en_curso(db, producto_id, envio_almacen_id):
+    de_antes = and_(models.Recojo.producto_id == producto_id, models.Recojo.envio_almacen_id.is_(None))
+    suyo = or_(models.Recojo.envio_almacen_id == envio_almacen_id, de_antes) if envio_almacen_id else de_antes
+    return db.query(models.Recojo).filter(models.Recojo.estado.in_(ESTADOS_EN_CURSO), suyo)
+
+
+def peso_kg_de(envio: dict):
+    """Lo que pesa lo que manda: su cantidad, en la unidad del producto, pasada a kg (None si esa unidad no tiene
+    equivalencia)."""
+    cantidad = float(envio.get("cantidad") or 0)
+    if (envio.get("unidad_medida") or "kg") == "kg":
+        return cantidad
+    equivalencia = envio.get("equivalencia_kg")
+    return cantidad * float(equivalencia) if equivalencia else None
 
 
 def cotizar(latitud: float, longitud: float, peso_kg: float) -> dict:
@@ -82,9 +101,17 @@ def cotizar(latitud: float, longitud: float, peso_kg: float) -> dict:
     return resp.json()
 
 
-def proponer_recojo(db, recojo: models.Recojo, excluir_id=None) -> None:
+def proponer_recojo(db, recojo_id, excluir_id=None) -> None:
     """Se lo propone al repartidor disponible de menor capacidad que cargue el peso (mismo criterio que un envío), sin
-    volver a ofrecérselo a quien ya lo rechazó. Si no hay nadie, queda "pendiente_asignacion" y el job lo reintenta."""
+    volver a ofrecérselo a quien ya lo rechazó. Si no hay nadie, queda "pendiente_asignacion" y el job lo reintenta.
+    Su fila se toma y se vuelve a comprobar aquí: el job corre en 3 réplicas (dos podían dárselo a dos repartidores, y el
+    primero quedaba "ocupado" sin nada que hacer) y el agricultor pudo anularlo mientras tanto."""
+    recojo = (db.query(models.Recojo)
+              .filter(models.Recojo.id == recojo_id, models.Recojo.estado == "pendiente_asignacion")
+              .with_for_update().populate_existing().first())
+    if recojo is None:
+        db.rollback()
+        return
     rechazaron = db.query(models.RecojoRechazo.repartidor_id).filter(
         models.RecojoRechazo.recojo_id == recojo.id,
         or_(models.RecojoRechazo.motivo.is_(None), models.RecojoRechazo.motivo != SIN_RESPUESTA))
@@ -101,28 +128,31 @@ def proponer_recojo(db, recojo: models.Recojo, excluir_id=None) -> None:
     # Quien no respondió a tiempo va al final de la fila; después, el vehículo más chico que alcance.
     elegido = (candidatos
                .order_by(case((models.Repartidor.id.in_(no_respondieron), 1), else_=0), models.Repartidor.capacidad_maxima_kg.asc())
-               .with_for_update(skip_locked=True).first())
+               .with_for_update(skip_locked=True).populate_existing().first())
     if elegido:
         recojo.estado = "propuesto"
         recojo.repartidor_id = elegido.id
         recojo.fecha_propuesto = datetime.utcnow()
         elegido.estado_disponibilidad = "ocupado"
-    else:
-        recojo.estado = "pendiente_asignacion"
-        recojo.repartidor_id = None
     db.commit()
 
 
 def pasar_recojos_sin_respuesta(db, ahora=None) -> int:
     """Los recojos propuestos que el repartidor no respondió a tiempo pasan al siguiente (mismo criterio que los envíos,
-    ver logica_repartidores.pasar_propuestas_sin_respuesta)."""
-    from datetime import timedelta
+    ver logica_repartidores.pasar_propuestas_sin_respuesta): de a uno, bloqueado y vuelto a comprobar recién al tocarlo.
+    Devuelve cuántos pasó."""
     ahora = ahora or datetime.utcnow()
     limite = ahora - timedelta(minutes=PLAZO_RESPUESTA_MINUTOS)
-    vencidos = (db.query(models.Recojo)
-                .filter(models.Recojo.estado == "propuesto", models.Recojo.fecha_propuesto < limite)
-                .with_for_update(skip_locked=True).all())
-    for recojo in vencidos:
+    sin_respuesta = (models.Recojo.estado == "propuesto", models.Recojo.fecha_propuesto < limite)
+    ids = [fila.id for fila in db.query(models.Recojo.id).filter(*sin_respuesta).all()]
+    db.rollback()
+    pasados = 0
+    for recojo_id in ids:
+        recojo = (db.query(models.Recojo).filter(models.Recojo.id == recojo_id, *sin_respuesta)
+                  .with_for_update(skip_locked=True).populate_existing().first())
+        if recojo is None:
+            db.rollback()
+            continue
         # Un repartidor que ya no existe no frena la fila (ver logica_repartidores.pasar_propuestas_sin_respuesta).
         repartidor_id = recojo.repartidor_id if _repartidor_existe(db, recojo.repartidor_id) else None
         if repartidor_id and not db.query(models.RecojoRechazo).filter(
@@ -131,16 +161,24 @@ def pasar_recojos_sin_respuesta(db, ahora=None) -> int:
             db.add(models.RecojoRechazo(recojo_id=recojo.id, repartidor_id=repartidor_id, motivo=SIN_RESPUESTA))
         if repartidor_id and not tiene_otro_trabajo(db, repartidor_id, salvo_recojo=recojo.id):
             liberar_repartidor(db, repartidor_id)
+        dejar_sin_repartidor(recojo)
         db.flush()
-        proponer_recojo(db, recojo)
-    return len(vencidos)
+        proponer_recojo(db, recojo_id)
+        pasados += 1
+    return pasados
+
+
+def dejar_sin_repartidor(recojo) -> None:
+    recojo.estado, recojo.repartidor_id = "pendiente_asignacion", None
 
 
 def asignar_recojos_pendientes(db) -> None:
     """Red de seguridad del job periódico: vuelve a buscar repartidor para los recojos que se quedaron sin uno."""
-    for recojo in (db.query(models.Recojo).filter(models.Recojo.estado == "pendiente_asignacion")
-                   .order_by(models.Recojo.fecha_creacion).all()):
-        proponer_recojo(db, recojo)
+    ids = [fila.id for fila in db.query(models.Recojo.id).filter(models.Recojo.estado == "pendiente_asignacion")
+           .order_by(models.Recojo.fecha_creacion).all()]
+    db.rollback()
+    for recojo_id in ids:
+        proponer_recojo(db, recojo_id)
 
 
 def hay_vehiculo_para(db, peso_kg) -> bool:
@@ -151,15 +189,15 @@ def hay_vehiculo_para(db, peso_kg) -> bool:
     return db.query(models.Repartidor.id).filter(models.Repartidor.capacidad_maxima_kg >= peso_kg).first() is not None
 
 
-def sacos_de(producto: dict, peso_kg):
+def sacos_de(envio: dict, peso_kg):
     """Cuántos sacos son, si la cosecha se vende por saco (los kg por saco cambian con el alimento: salen de su unidad
     "saco"). None si no se vende por saco o no se sabe."""
-    saco = next((a for a in producto.get("unidades_alternativas") or [] if a.get("unidad") == "saco"), None)
+    saco = next((a for a in envio.get("unidades_alternativas") or [] if a.get("unidad") == "saco"), None)
     if not saco or not peso_kg:
         return None
     factor = float(saco.get("factor_a_base") or 0)
-    if (producto.get("unidad_medida") or "kg") != "kg":
-        factor *= float(producto.get("equivalencia_kg") or 0)
+    if (envio.get("unidad_medida") or "kg") != "kg":
+        factor *= float(envio.get("equivalencia_kg") or 0)
     return math.ceil(peso_kg / factor) if factor > 0 else None
 
 
@@ -229,16 +267,15 @@ def _liquidar_sin_romper(db, recojo) -> None:
         logger.error("No se pudo liquidar el recojo %s (queda para el reintento)", recojo.id, exc_info=True)
 
 
-def cerrar_por_llegada(db, producto_id) -> None:
-    """La cosecha ya se pesó en el almacén. Con repartidor de por medio (la cargó: asignado, recogido o en_almacen) el
-    recojo se completa y se liquida; si nadie la había recogido todavía (el agricultor la trajo igual) se anula sin
-    cobrar. Si la llevaba el agricultor, se completa. Idempotente: un segundo aviso no encuentra nada en curso."""
-    recojo = (db.query(models.Recojo)
-              .filter(models.Recojo.producto_id == producto_id, models.Recojo.estado.in_(ESTADOS_EN_CURSO))
-              .with_for_update().first())
+def cerrar_por_llegada(db, producto_id, envio_almacen_id=None) -> None:
+    """Ese envío ya se pesó en el almacén. Con repartidor de por medio (lo cargó: asignado, recogido o en_almacen) su
+    recojo se completa y se liquida; si nadie lo había recogido todavía (el agricultor lo trajo igual) se anula sin
+    cobrar. Si lo llevaba el agricultor, se completa. Idempotente: un segundo aviso no encuentra nada en curso, y nunca
+    cierra el recojo de otro envío del mismo producto."""
+    recojo = _en_curso(db, producto_id, envio_almacen_id).with_for_update().first()
     if not recojo:
-        logger.info("Producto %s: no tiene un recojo en curso; la llegada_almacen (repetida, o sin recojo) se ignora",
-                    producto_id)
+        logger.info("Producto %s: el envío al almacén %s no tiene un recojo en curso; su llegada (repetida, o sin recojo) "
+                    "se ignora", producto_id, envio_almacen_id)
         return
     ahora = datetime.utcnow()
     if recojo.modalidad == "repartidor" and recojo.estado in ("asignado", "recogido", "en_almacen"):
@@ -270,7 +307,6 @@ def reintentar_liquidaciones(db) -> None:
 
 
 def _responder_antes_de(recojo):
-    from datetime import timedelta
     if recojo.estado != "propuesto" or not recojo.fecha_propuesto:
         return None
     return recojo.fecha_propuesto + timedelta(minutes=PLAZO_RESPUESTA_MINUTOS)
@@ -283,6 +319,9 @@ def recojo_para_mostrar(db, recojo: models.Recojo) -> dict:
         "id": str(recojo.id),
         "producto_id": str(recojo.producto_id),
         "producto_nombre": recojo.producto_nombre,
+        "envio_almacen_id": str(recojo.envio_almacen_id) if recojo.envio_almacen_id else None,
+        "cantidad": recojo.cantidad,
+        "unidad_medida": recojo.unidad_medida,
         "productor_id": str(recojo.productor_id),
         "modalidad": recojo.modalidad,
         "estado": recojo.estado,

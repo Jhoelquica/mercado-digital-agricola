@@ -747,6 +747,30 @@ def test_la_primera_llegada_pone_el_stock_en_lo_recibido_y_usa_la_ruta_de_siempr
     assert client.get("/productos/envios-almacen", headers=AUTH).status_code == 403
 
 
+def test_el_admin_ve_cada_envio_con_su_producto_y_las_reservas_que_esperan(monkeypatch):
+    """La lista del almacén va por envío: también muestra el segundo de un producto que ya está a la venta."""
+    productor_id = uuid.uuid4()
+    registro = uuid.uuid4()
+    producto = _producto(productor_id=productor_id, stock=0, registro_produccion_id=registro)
+    _soy_productor(monkeypatch, productor_id)
+    envio_id = _mandar(producto.id, 80).json()["envio"]["id"]
+    for _ in range(2):
+        _como("comprador")
+        assert client.post(f"/productos/{producto.id}/reservar", headers=AUTH).status_code == 200
+    db = main.SessionLocal()
+    try:  # a esta ya se le avisó de una llegada anterior: no espera
+        db.add(main.models.Reserva(producto_id=producto.id, comprador_id=uuid.uuid4(), avisada_en=main.datetime.utcnow()))
+        db.commit()
+    finally:
+        db.close()
+
+    _como("admin")
+    [envio] = [e for e in client.get("/productos/envios-almacen", headers=AUTH).json() if e["id"] == envio_id]
+    assert (envio["producto_id"], envio["producto_nombre"], envio["productor_nombre"], envio["categoria"],
+            float(envio["precio"]), envio["registro_produccion_id"], envio["reservas"]) == (
+        str(producto.id), "Papa amarilla QA", "Productor QA", "tuberculo", 2.0, str(registro), 2)
+
+
 def test_la_llegada_por_producto_recibe_el_envio_que_viene_en_camino(monkeypatch):
     productor_id = uuid.uuid4()
     producto = _producto(productor_id=productor_id)
@@ -763,6 +787,42 @@ def test_la_llegada_por_producto_recibe_el_envio_que_viene_en_camino(monkeypatch
     nada = client.patch(f"/productos/{sin_envio.id}/confirmar-llegada-almacen", json={"cantidad_recibida": 1},
                         headers=AUTH)
     assert nada.status_code == 400 and nada.json()["detail"] == "Este producto no está en tránsito hacia el almacén"
+
+
+def _lo_que_viaja(producto_id):
+    return client.get(f"/productos/{producto_id}/envio-en-camino", headers=AUTH)
+
+
+def test_transporte_pregunta_que_viaja_con_el_token_del_agricultor(monkeypatch):
+    """De aquí salen el peso y el costo del recojo: es lo que manda, no lo que ya hay en el almacén."""
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id, unidad_medida="arroba", equivalencia_kg=11.5)
+    _soy_productor(monkeypatch, productor_id)
+    nada = _lo_que_viaja(producto.id)
+    assert nada.status_code == 409 and nada.json()["detail"] == "No tienes nada de esta cosecha en camino al almacén."
+
+    envio_id = _mandar(producto.id, 80).json()["envio"]["id"]
+    viaja = _lo_que_viaja(producto.id)
+    assert viaja.status_code == 200, viaja.text
+    assert viaja.json() == {"envio_almacen_id": envio_id, "cantidad": 80, "producto_id": str(producto.id),
+                            "nombre": "Papa amarilla QA", "productor_id": str(productor_id),
+                            "productor_nombre": "Productor QA", "unidad_medida": "arroba", "equivalencia_kg": 11.5,
+                            "unidades_alternativas": []}
+
+    _soy_productor(monkeypatch, uuid.uuid4())  # otro agricultor
+    assert _lo_que_viaja(producto.id).status_code == 403
+    assert _lo_que_viaja(uuid.uuid4()).status_code == 404
+    _como("comprador")
+    assert _lo_que_viaja(producto.id).status_code == 403
+
+
+def test_lo_que_viaja_de_un_producto_en_transito_sin_su_envio(monkeypatch):
+    # Cargado directo en la base: su fila de envío la crea la llegada (ver confirmar_llegada_almacen).
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id, estado="en_transito", stock=600)
+    _soy_productor(monkeypatch, productor_id)
+    viaja = _lo_que_viaja(producto.id).json()
+    assert (viaja["envio_almacen_id"], viaja["cantidad"]) == (None, 600)
 
 
 # ---------------------------------------------------------------- reservas de lo que viaja

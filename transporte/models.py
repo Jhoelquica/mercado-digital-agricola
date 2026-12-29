@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, Numeric, Integer, Float, Index
+from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, Numeric, Integer, Float, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from comun.database import Base
 
@@ -150,12 +150,23 @@ class EnvioRechazo(Base):
 
 
 class Recojo(Base):
-    """El tramo chacra -> almacén de una cosecha publicada (ver logica_recojos.py). modalidad "repartidor": se le
-    propone a un repartidor y lo cobra; "productor": la lleva el agricultor (fecha_estimada), sin costo."""
+    """El tramo chacra -> almacén de un envío (ver logica_recojos.py). modalidad "repartidor": se le propone a un
+    repartidor y lo cobra; "productor": lo lleva el agricultor (fecha_estimada), sin costo.
+
+    Es de un envío al almacén y no del producto: el mismo producto puede mandar varios (al publicar y con cada «Mandar al
+    almacén», en Productos), y la llegada de uno no cierra el recojo de otro. Un solo recojo en curso por envío: la base
+    lo impide aunque lleguen dos pedidos juntos (en una base de antes, migraciones.asegurar_indice_unico_de_recojos)."""
     __tablename__ = "recojos"
+    __table_args__ = (Index("uq_recojos_en_curso_por_envio", "envio_almacen_id", unique=True,
+                            postgresql_where=text("estado NOT IN ('completado', 'cancelado')")),)
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     producto_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    # El envío (EnvioAlmacen, en Productos) y lo que lleva, en la unidad del producto. Nulos en los de antes del
+    # 2026-12-28, que se cierran por el producto.
+    envio_almacen_id = Column(UUID(as_uuid=True), nullable=True)
+    cantidad = Column(Integer, nullable=True)
+    unidad_medida = Column(String, nullable=True)
     productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     # El usuario del agricultor (quien lo pidió): a él le llegan los avisos de cómo va su recojo.
     productor_usuario_id = Column(UUID(as_uuid=True), nullable=True)

@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import bindparam, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
@@ -29,7 +30,7 @@ from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MU
 from comun.database import Base, engine, SessionLocal, get_db
 import models
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import asegurar_indice_unico_de_envios
+from migraciones import asegurar_indice_unico_de_envios, asegurar_indice_unico_de_recojos
 from minio_client import subir_foto_entrega, subir_documento_transportista, leer_documento_transportista
 from comun.documentos import leer_documento_validado, limite_del_cuerpo
 from fastapi import Response
@@ -55,6 +56,7 @@ Base.metadata.create_all(bind=engine)
 # una columna nueva en models.py falla en cada consulta (ver migraciones.py).
 agregar_columnas_faltantes(engine, Base)
 asegurar_indice_unico_de_envios(engine)
+asegurar_indice_unico_de_recojos(engine)
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 # Un transportista de carga sube tres documentos: licencia, tarjeta de propiedad y SOAT.
@@ -1158,17 +1160,8 @@ class RecojoCrear(BaseModel):
     fecha_estimada: datetime | None = None
 
 
-def _producto_propio_en_transito(producto_id, productor: dict) -> dict:
-    producto = logica_recojos.pedir_producto(producto_id)
-    if str(producto.get("productor_id")) != str(productor["id"]):
-        raise HTTPException(status_code=403, detail="Esta cosecha no es tuya")
-    if producto.get("estado") != "en_transito":
-        raise HTTPException(status_code=409, detail="Solo se coordina cómo llega al almacén una cosecha publicada que todavía no llegó.")
-    return producto
-
-
-def _peso_conocido(producto: dict) -> float:
-    peso = logica_recojos.peso_kg_de(producto)
+def _peso_conocido(envio: dict) -> float:
+    peso = logica_recojos.peso_kg_de(envio)
     if not peso:
         raise HTTPException(status_code=422, detail="No sabemos cuánto pesa esta cosecha (su unidad no tiene equivalencia en kg): llévala tú.")
     return peso
@@ -1178,26 +1171,26 @@ def _peso_conocido(producto: dict) -> float:
 def cotizar_recojo(producto_id: uuid.UUID, latitud: float, longitud: float, db: Session = Depends(get_db),
                    usuario: dict = Depends(requiere_rol("productor")),
                    credenciales: HTTPAuthorizationCredentials = Depends(security)):
-    """Cuánto costaría que un repartidor recoja esta cosecha en ese punto (se le descuenta al agricultor al venderla).
-    hay_vehiculo (H8): si ningún vehículo registrado carga el peso, el agricultor lo sabe ANTES de pedirlo (el admin
-    tendrá que contratar uno y le dirá el flete)."""
-    productor = _resolver_productor_autenticado(credenciales.credentials)
-    producto = _producto_propio_en_transito(producto_id, productor)
-    peso = _peso_conocido(producto)
+    """Cuánto costaría que un repartidor recoja en ese punto lo que manda al almacén (se le descuenta al agricultor al
+    venderlo). hay_vehiculo (H8): si ningún vehículo registrado carga el peso, el agricultor lo sabe ANTES de pedirlo (el
+    admin tendrá que contratar uno y le dirá el flete)."""
+    envio = logica_recojos.pedir_envio_en_camino(producto_id, credenciales.credentials)
+    peso = _peso_conocido(envio)
     return {**logica_recojos.cotizar(latitud, longitud, peso), "hay_vehiculo": logica_recojos.hay_vehiculo_para(db, peso),
-            "sacos": logica_recojos.sacos_de(producto, peso)}
+            "sacos": logica_recojos.sacos_de(envio, peso)}
 
 
 @app.post("/recojos")
 def pedir_recojo(datos: RecojoCrear, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor")),
                  credenciales: HTTPAuthorizationCredentials = Depends(security)):
-    productor = _resolver_productor_autenticado(credenciales.credentials)
-    producto = _producto_propio_en_transito(datos.producto_id, productor)
-    en_curso = db.query(models.Recojo).filter(models.Recojo.producto_id == datos.producto_id,
-                                              models.Recojo.estado.in_(logica_recojos.ESTADOS_EN_CURSO)).first()
-    if en_curso:
-        raise HTTPException(status_code=409, detail="Esta cosecha ya tiene cómo llegar al almacén. Anúlalo primero si quieres cambiarlo.")
-    recojo = models.Recojo(producto_id=datos.producto_id, productor_id=productor["id"], producto_nombre=producto.get("nombre"),
+    """Cómo llega al almacén lo que mandó de esa cosecha (su envío en camino): lo lleva él o lo recoge un repartidor."""
+    envio = logica_recojos.pedir_envio_en_camino(datos.producto_id, credenciales.credentials)
+    ya_tiene = HTTPException(status_code=409, detail="Esta cosecha ya tiene cómo llegar al almacén. Anúlalo primero si quieres cambiarlo.")
+    if logica_recojos.en_curso_de(db, envio):
+        raise ya_tiene
+    recojo = models.Recojo(producto_id=datos.producto_id, envio_almacen_id=envio["envio_almacen_id"],
+                           cantidad=envio["cantidad"], unidad_medida=envio["unidad_medida"],
+                           productor_id=envio["productor_id"], producto_nombre=envio["nombre"],
                            productor_usuario_id=usuario.get("sub"),
                            modalidad=datos.modalidad, referencia=(datos.referencia or "").strip() or None)
     if datos.modalidad == "productor":
@@ -1206,7 +1199,7 @@ def pedir_recojo(datos: RecojoCrear, db: Session = Depends(get_db), usuario: dic
             raise HTTPException(status_code=422, detail="Di qué día la llevas al almacén (desde hoy y hasta dentro de dos meses).")
         recojo.fecha_estimada = datos.fecha_estimada
         recojo.estado = "en_camino"
-        db.add(recojo)
+        _guardar_recojo_nuevo(db, recojo, ya_tiene)
         db.commit()
         return logica_recojos.recojo_para_mostrar(db, recojo)
 
@@ -1215,24 +1208,33 @@ def pedir_recojo(datos: RecojoCrear, db: Session = Depends(get_db), usuario: dic
     telefono = re.sub(r"\D", "", datos.telefono or "")
     if not re.fullmatch(r"9\d{8}", telefono):
         raise HTTPException(status_code=422, detail="Deja un celular de 9 dígitos para que el repartidor te avise cuando llegue.")
-    peso = _peso_conocido(producto)
+    peso = _peso_conocido(envio)
     cotizacion = logica_recojos.cotizar(datos.latitud, datos.longitud, peso)
     recojo.latitud, recojo.longitud, recojo.telefono = datos.latitud, datos.longitud, telefono
     recojo.peso_kg, recojo.distancia_km, recojo.costo = peso, cotizacion["distancia_km"], cotizacion["total"]
-    recojo.sacos = logica_recojos.sacos_de(producto, peso)
+    recojo.sacos = logica_recojos.sacos_de(envio, peso)
     recojo.estado = "pendiente_asignacion"
-    db.add(recojo)
-    db.flush()
+    _guardar_recojo_nuevo(db, recojo, ya_tiene)
     if not logica_recojos.hay_vehiculo_para(db, peso):
         # H8: ningún vehículo registrado lo carga: los admins tienen que contratar uno (aviso en la app y al celular).
         # Va en la misma transacción que el recojo: la confirma proponer_recojo.
         logica_recojos.avisar_a_los_admins(db, {
             "evento": "recojo_sin_vehiculo", "recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id),
-            "producto_nombre": recojo.producto_nombre, "productor_nombre": producto.get("productor_nombre"),
+            "producto_nombre": recojo.producto_nombre, "productor_nombre": envio["productor_nombre"],
             "peso_kg": peso, "sacos": recojo.sacos, "distancia_km": recojo.distancia_km,
         })
-    logica_recojos.proponer_recojo(db, recojo)
+    logica_recojos.proponer_recojo(db, recojo.id)
     return logica_recojos.recojo_para_mostrar(db, recojo)
+
+
+def _guardar_recojo_nuevo(db: Session, recojo: models.Recojo, ya_tiene: HTTPException) -> None:
+    """Sin confirmar la transacción. El índice único frena a dos pedidos a la vez del mismo envío (un doble clic)."""
+    db.add(recojo)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise ya_tiene
 
 
 @app.get("/recojos/mios")
@@ -1319,8 +1321,9 @@ def rechazar_recojo(recojo_id: uuid.UUID, db: Session = Depends(get_db), usuario
     recojo, repartidor = _recojo_del_repartidor(db, recojo_id, usuario, "propuesto")
     db.add(models.RecojoRechazo(recojo_id=recojo.id, repartidor_id=repartidor.id))
     repartidor.estado_disponibilidad = "disponible"
+    logica_recojos.dejar_sin_repartidor(recojo)
     db.flush()
-    logica_recojos.proponer_recojo(db, recojo, excluir_id=repartidor.id)
+    logica_recojos.proponer_recojo(db, recojo.id, excluir_id=repartidor.id)
     intentar_resolver_envio_huerfano(db, excluir_id=repartidor.id)
     return {"mensaje": "Recojo rechazado"}
 

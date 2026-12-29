@@ -9,6 +9,7 @@ import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
 import { iconoCategoria, nombreCategoria, unidadCorta, unidadPlural } from '../../lib/productos';
+import { porLlevarAlAlmacen } from '../../lib/recojos';
 import { FORMAS_DE_VENTA } from '../../lib/reparto';
 import { MediaProducto, SkeletonProductos } from '../catalogo/TarjetasProducto';
 import { abrirModalCertificacion } from '../producto/ModalCertificacion';
@@ -128,15 +129,14 @@ export default function ProductosPage() {
   // Los publicados: en camino al almacén (en_transito) y a la venta (disponible).
   const publicados = lista.filter((p) => p.estado !== 'borrador' && p.estado !== 'cerrado');
   const cerrados = lista.filter((p) => p.estado === 'cerrado');
-  const enTransito = lista.filter((p) => p.estado === 'en_transito');
   function refrescar() {
     void queryClient.invalidateQueries({ queryKey: ['productor', 'mis-productos'] });
     void queryClient.invalidateQueries({ queryKey: ['productor', 'recojos'] });
   }
   return (
     <div className="productor-tab-panel active" data-tab-panel="productos">
-      {/* Cómo llega cada cosecha publicada al almacén: la lleva el agricultor o la recoge un repartidor. */}
-      {!misProductos.isLoading && <LlegadasAlmacen enTransito={enTransito} registros={registros.data ?? []} chacras={chacras.data ?? []} />}
+      {/* Cómo llega al almacén lo que mandó: lo lleva el agricultor o lo recoge un repartidor. */}
+      {!misProductos.isLoading && <LlegadasAlmacen porLlevar={porLlevarAlAlmacen(lista)} registros={registros.data ?? []} chacras={chacras.data ?? []} />}
 
       <div className="section-header inner">
         <h3><Texto clave="seccion.publicados">Mis productos publicados</Texto></h3>

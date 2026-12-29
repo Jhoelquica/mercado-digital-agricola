@@ -1,10 +1,10 @@
-// /admin/transito: productos publicados que todavía no llegan al almacén. Cómo llega cada uno (lo trae el agricultor, un
-// repartidor o un transporte contratado por el admin cuando ningún vehículo registrado la carga) y la confirmación de la
-// llegada con lo que pesó el almacén: desde ahí se puede comprar.
+// /admin/transito: lo que viene en camino al almacén, por envío (el de un producto recién publicado, o lo que su agricultor
+// mandó después). Cómo llega cada uno (lo trae el agricultor, un repartidor o un transporte contratado por el admin cuando
+// ningún vehículo registrado lo carga) y la confirmación de la llegada con lo que pesó el almacén: desde ahí se puede comprar.
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState, type FormEvent } from 'react';
 import { productores } from '../../api/productores';
-import { productos, type ProductoCatalogo } from '../../api/productos';
+import { productos, type EnvioParaRecibir } from '../../api/productos';
 import { recojos, type Recojo } from '../../api/recojos';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { manejarError, toast } from '../../components/Toast';
@@ -14,7 +14,7 @@ import { CODIGOS_UNIDADES, infoUnidad, nombreCategoria } from '../../lib/product
 import { datosTransporteContratado, evaluarCantidadLlegada, fechaHoraLegible, type CamposTransporteContratado } from '../../lib/reglas';
 import { formatearTelefono } from '../pedidos/estadoPedido';
 import { formatearFechaCorta } from '../productor/comun';
-import { EncabezadoSeccion, useProductosEnTransito, useRefrescarAdmin } from './comun';
+import { EncabezadoSeccion, useProductosEnTransito, useRefrescarAdmin, type LlegadaPendiente } from './comun';
 import { RetirosAlmacen } from './RetirosAlmacen';
 
 // H8 (validación con usuarios del 2026-10-13: 1600 kg de papa y solo una moto registrada): los datos del vehículo, el
@@ -152,23 +152,24 @@ function LlegadaEsperada({ r }: { r: Recojo | null }) {
   );
 }
 
-function FormLlegada({ p, declarada, unidad }: { p: ProductoCatalogo; declarada: number; unidad: string }) {
+function FormLlegada({ e, unidad }: { e: EnvioParaRecibir; unidad: string }) {
   const queryClient = useQueryClient();
+  const declarada = e.cantidad;
   const [cantidad, setCantidad] = useState(String(declarada));
   const [observaciones, setObservaciones] = useState('');
   const [enviando, setEnviando] = useState(false);
   const campo = useRef<HTMLInputElement>(null);
   const evaluacion = evaluarCantidadLlegada(cantidad, declarada, unidad);
-  const idCantidad = `llegada-cantidad-${p.id}`;
-  async function confirmar(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  const idCantidad = `llegada-cantidad-${e.id}`;
+  async function confirmar(evento: FormEvent<HTMLFormElement>) {
+    evento.preventDefault();
     if (evaluacion.cantidad === null) { campo.current?.focus(); return; }
     setEnviando(true);
     try {
-      await productos.confirmarLlegadaAlmacen(p.id, evaluacion.cantidad, observaciones.trim());
+      await productos.enviosAlmacen.confirmarLlegada(e.id, evaluacion.cantidad, observaciones.trim());
       toast(`Llegada confirmada: ${evaluacion.cantidad} ${unidad} ya se pueden comprar y se avisó a quienes lo reservaron 📦`);
       // Sale de la lista sin recargar toda la vista (el resumen de Inicio lee la misma lista).
-      queryClient.setQueryData<{ p: ProductoCatalogo }[]>(['admin', 'transito'], (lista) => lista?.filter((item) => String(item.p.id) !== String(p.id)));
+      queryClient.setQueryData<LlegadaPendiente[]>(['admin', 'transito'], (lista) => lista?.filter(({ envio }) => envio.id !== e.id));
       void queryClient.invalidateQueries({ queryKey: ['catalogo'] });
     } catch (err) {
       manejarError(err, 'confirmar la llegada al almacén');
@@ -176,15 +177,15 @@ function FormLlegada({ p, declarada, unidad }: { p: ProductoCatalogo; declarada:
     }
   }
   return (
-    <form className="form-llegada" data-producto-id={p.id} data-declarada={declarada} data-unidad={unidad} noValidate onSubmit={(e) => { void confirmar(e); }}>
+    <form className="form-llegada" data-producto-id={e.producto_id} data-declarada={declarada} data-unidad={unidad} noValidate onSubmit={(evento) => { void confirmar(evento); }}>
       <div className="form-llegada-campos">
         <label htmlFor={idCantidad}>Cantidad recibida ({unidad})
           <input ref={campo} id={idCantidad} type="number" name="cantidad" inputMode="numeric" min="1" max={declarada} step="1" required aria-describedby={`${idCantidad}-ayuda`}
-            aria-invalid={evaluacion.estado === 'error'} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
+            aria-invalid={evaluacion.estado === 'error'} disabled={enviando} value={cantidad} onChange={(evento) => setCantidad(evento.target.value)} />
           <span className={`form-llegada-ayuda ${evaluacion.estado}`} id={`${idCantidad}-ayuda`} role="status" aria-live="polite">{evaluacion.mensaje}</span>
         </label>
         <label>Observaciones (opcional)
-          <input type="text" name="observaciones" maxLength={300} placeholder="Ej.: 2 cajas golpeadas" autoComplete="off" disabled={enviando} value={observaciones} onChange={(e) => setObservaciones(e.target.value)} />
+          <input type="text" name="observaciones" maxLength={300} placeholder="Ej.: 2 cajas golpeadas" autoComplete="off" disabled={enviando} value={observaciones} onChange={(evento) => setObservaciones(evento.target.value)} />
         </label>
       </div>
       <div className="form-llegada-acciones">
@@ -211,26 +212,26 @@ function EtiquetaGeocerca({ registroId }: { registroId: string }) {
   );
 }
 
-function TarjetaProductoTransito({ p, reservas, recojo, indice }: { p: ProductoCatalogo; reservas: number; recojo: Recojo | null; indice: number }) {
-  const unidad = p.unidad_medida && CODIGOS_UNIDADES.includes(p.unidad_medida) ? infoUnidad(p.unidad_medida).etiqueta : (p.unidad_medida || 'kg');
-  const declarada = Math.max(Number(p.stock) || 0, 0);
+function TarjetaLlegada({ envio: e, recojo, indice }: LlegadaPendiente & { indice: number }) {
+  const unidad = CODIGOS_UNIDADES.includes(e.unidad_medida) ? infoUnidad(e.unidad_medida).etiqueta : e.unidad_medida;
   const dato = (etiqueta: string, valor: string | number) => <div className="perfil-dato"><span className="perfil-dato-label">{etiqueta}</span><span className="perfil-dato-valor">{valor}</span></div>;
   return (
-    <div className="pedido-card" style={{ animationDelay: `${Math.min(indice, 12) * 35}ms` }} data-producto-id={p.id}>
+    <div className="pedido-card" style={{ animationDelay: `${Math.min(indice, 12) * 35}ms` }} data-producto-id={e.producto_id} data-envio-id={e.id}>
       <div className="pedido-card-header">
-        <h4>{p.nombre}</h4>
+        <h4>{e.producto_nombre}</h4>
         <span className="pill pill-estado pill-en_transito"><i className="ti ti-truck" /> En tránsito</span>
       </div>
       <div className="perfil-datos-grid">
-        {dato('Productor', p.productor_nombre || '—')}
-        {dato('Categoría', nombreCategoria(p.categoria))}
-        {dato('Precio', formatearMoneda(p.precio))}
-        {dato('Declarado', `${declarada} ${unidad}`)}
-        {dato('Reservas', reservas)}
+        {dato('Productor', e.productor_nombre || '—')}
+        {dato('Categoría', nombreCategoria(e.categoria))}
+        {dato('Precio', formatearMoneda(e.precio))}
+        {dato('Declarado', `${e.cantidad} ${unidad}`)}
+        {dato('Reservas', e.reservas)}
       </div>
+      {!e.al_publicar && <p className="alm-admin-llega"><i className="ti ti-stack-push" aria-hidden="true" /> Ya se vende en el almacén: lo que llegue se suma a su stock.</p>}
       <LlegadaEsperada r={recojo} />
-      {p.registro_produccion_id && <EtiquetaGeocerca registroId={p.registro_produccion_id} />}
-      <FormLlegada p={p} declarada={declarada} unidad={unidad} />
+      {e.registro_produccion_id && <EtiquetaGeocerca registroId={e.registro_produccion_id} />}
+      <FormLlegada e={e} unidad={unidad} />
     </div>
   );
 }
@@ -244,7 +245,7 @@ export default function TransitoPage() {
       <EncabezadoSeccion icono="building-warehouse" titulo="Productos en tránsito" alRefrescar={() => { void refrescar('transito', 'retiros'); }} />
       <div id="productos-transito-lista" className="grid-admin">
         {consulta.isFetching && !consulta.data ? <SkeletonFilas cantidad={2} />
-          : lista.map((item, i) => <TarjetaProductoTransito key={`${item.p.id}-${item.recojo?.estado ?? ''}-${item.recojo?.transporte_contratado ? 'c' : ''}`} p={item.p} reservas={item.reservas} recojo={item.recojo} indice={i} />)}
+          : lista.map((item, i) => <TarjetaLlegada key={`${item.envio.id}-${item.recojo?.estado ?? ''}-${item.recojo?.transporte_contratado ? 'c' : ''}`} {...item} indice={i} />)}
       </div>
       {consulta.data && !lista.length && (
         <div id="productos-transito-empty" className="empty-state">

@@ -2320,7 +2320,6 @@ def test_un_envio_en_camion_que_se_cancela_al_crearse_no_sube_al_viaje(monkeypat
     pedido_id = uuid.uuid4()
     monkeypatch.setattr(rabbitmq_consumer, "_obtener_pedido", _pedido_en_camion)
     monkeypatch.setattr(logica_viajes, "_destino", lambda destino_id: None)
-    generar = rabbitmq_consumer._generar_pin_entrega
     consumidor = main.SessionLocal()
     confirmar = consumidor.commit
 
@@ -2331,7 +2330,6 @@ def test_un_envio_en_camion_que_se_cancela_al_crearse_no_sube_al_viaje(monkeypat
 
     consumidor.commit = confirmar_y_cancelar
     monkeypatch.setattr(rabbitmq_consumer, "SessionLocal", lambda: consumidor)
-    monkeypatch.setattr(rabbitmq_consumer, "_generar_pin_entrega", generar)
     rabbitmq_consumer.crear_envio_si_falta(pedido_id, adelanto=True)
     [envio] = _envios_de(pedido_id)
     assert (envio.estado, envio.viaje_id) == ("cancelado", None)
