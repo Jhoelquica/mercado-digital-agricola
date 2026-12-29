@@ -5,6 +5,7 @@ La base es la Postgres de pruebas. Productores, Pedidos, Certificación y Pagos 
 """
 import json
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -42,6 +43,7 @@ class Red:
     def __init__(self):
         self.productor_id, self.cuenta = str(uuid.uuid4()), str(uuid.uuid4())
         self.pedidos_caido, self.sin_cuenta, self.enviado, self.al_preguntar = False, False, [], None
+        self.pagos = 200  # lo que contesta Pagos a una devolución; None: no contesta
 
     def __enter__(self):
         return self
@@ -67,8 +69,13 @@ class Red:
             "destino_longitud": -74.2233, "costo_envio": 8.0, "peso_total_kg": 120.0, "requiere_vehiculo_grande": True,
             "items": [{"producto_id": str(uuid.uuid4()), "producto_nombre": "Papa nativa", "cantidad": 3, "unidad": "saco"}]})
 
-    def post(self, url, json=None, **kwargs):
+    def post(self, url, json=None, headers=None, **kwargs):
         self.enviado.append((url, json))
+        if url.endswith("/devolver-por-plazo"):
+            assert headers == {"X-Servicio-Secreto": logica_liquidacion_repartidor.TRANSPORTE_A_PAGOS_SECRETO}
+            if self.pagos is None:
+                raise httpx.ConnectError("Pagos caído")
+            return httpx.Response(self.pagos, json={"estado": "reembolsado"}, request=httpx.Request("POST", url))
         return self._responder("POST", url, {"mensaje": "ok"})
 
 
@@ -420,11 +427,16 @@ def test_su_lista_trae_lo_que_le_toca_llevar_con_a_quien_y_donde(red):
 # ---------------------------------------------------------------- cancelar
 
 @pytest.mark.parametrize("estado", ["por_confirmar", "confirmado"])
-def test_el_admin_lo_cancela_mientras_no_haya_salido(red, estado):
+def test_el_admin_lo_cancela_mientras_no_haya_salido_y_se_le_avisa_al_agricultor(red, bandeja, estado):
     pedido_id = _pagar(red)
     _cambiar(pedido_id, estado=estado, dia_entrega=_hoy() if estado == "confirmado" else None)
     _como("admin")
-    assert client.post(f"/envios/pedido/{pedido_id}/cancelar").json()["estado"] == "cancelado"
+    for _ in range(2):  # repetirlo no avisa otra vez
+        assert client.post(f"/envios/pedido/{pedido_id}/cancelar").json()["estado"] == "cancelado"
+    [aviso] = _avisos(bandeja, pedido_id, "entrega_cancelada")
+    assert (aviso["plazo"], aviso["usuario_id"]) == (None, red.cuenta)
+    trabajos.una_pasada()
+    assert _devoluciones(red, pedido_id) == []  # el dinero lo devuelve la cancelación del admin, no un plazo
     _como("productor")
     for hacer in (_confirmar, _salir, _entregar):
         resp = hacer(pedido_id)
@@ -457,6 +469,151 @@ def test_entregar_y_cancelar_a_la_vez_solo_gana_uno(red, bandeja):
         assert sorted((entregado, cancelado)) == [200, 409]
         assert _envio(pedido_id).estado == ("entregado" if entregado == 200 else "cancelado")
         assert _estados_avisados(bandeja, pedido_id) == (["entregado"] if entregado == 200 else [])
+
+
+# ---------------------------------------------------------------- los plazos
+
+PASADO = timedelta(seconds=-1)
+
+
+def _con_plazos(red, estado="por_confirmar", confirmar=timedelta(hours=12), entregar=timedelta(hours=48)) -> str:
+    """Un pedido directo en ese estado al que le falta ese tiempo para cada plazo."""
+    pedido_id, ahora = _pagar(red), datetime.utcnow()
+    _cambiar(pedido_id, estado=estado, confirmar_antes_de=ahora + confirmar, entregar_antes_de=ahora + entregar,
+             dia_entrega=None if estado == "por_confirmar" else _hoy())
+    return pedido_id
+
+
+def _devoluciones(red, pedido_id):
+    """Lo que se le pidió a Pagos que devuelva de ese pedido."""
+    return [datos for url, datos in red.enviado if url.endswith(f"/pagos/interno/{pedido_id}/devolver-por-plazo")]
+
+
+def _mas_lento(monkeypatch, modulo, nombre, segundos=0.05):
+    """Para que lo que corre a la vez llegue mientras este tiene la fila tomada."""
+    original = getattr(modulo, nombre)
+
+    def lento(*args, **kwargs):
+        time.sleep(segundos)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(modulo, nombre, lento)
+
+
+@pytest.mark.parametrize("estado, vence, plazo", [
+    ("por_confirmar", {"confirmar": PASADO}, "confirmacion"),
+    ("confirmado", {"confirmar": PASADO, "entregar": PASADO}, "entrega"),
+    ("en_camino", {"confirmar": PASADO, "entregar": PASADO}, "entrega"),
+])
+def test_el_plazo_que_vence_cancela_avisa_y_devuelve_una_sola_vez(red, bandeja, estado, vence, plazo):
+    vencido = _con_plazos(red, estado, **vence)
+    a_tiempo = _con_plazos(red, estado, confirmar=PASADO if estado != "por_confirmar" else timedelta(hours=12))
+    for _ in range(3):
+        trabajos.una_pasada()
+    envio = _envio(vencido)
+    assert (envio.estado, envio.plazo_vencido) == ("cancelado", plazo) and envio.devuelto_en
+    [aviso] = _avisos(bandeja, vencido, "entrega_cancelada")
+    assert (aviso["plazo"], aviso["usuario_id"], aviso["productor_id"]) == (plazo, red.cuenta, red.productor_id)
+    assert _devoluciones(red, vencido) == [{"plazo": plazo}]
+    assert (_envio(a_tiempo).estado, _devoluciones(red, a_tiempo), _avisos(bandeja, a_tiempo, "entrega_cancelada")) == (estado, [], [])
+    _como("productor")
+    for hacer in (_confirmar, _salir, _entregar):
+        resp = hacer(vencido)
+        assert resp.status_code == 409 and "se canceló" in resp.json()["detail"], resp.text
+
+
+def test_lo_entregado_lo_cancelado_y_lo_del_almacen_no_vencen(red):
+    estados = {_con_plazos(red, estado, confirmar=PASADO, entregar=PASADO): estado for estado in ("entregado", "cancelado")}
+    estados |= {_del_almacen(red, estado=estado): estado for estado in ("pendiente_entrega_directa", "en_camino")}
+    red.enviado.clear()
+    trabajos.una_pasada()
+    assert {pedido_id: _envio(pedido_id).estado for pedido_id in estados} == estados and red.enviado == []
+
+
+def test_tres_replicas_a_la_vez_no_cancelan_ni_avisan_ni_devuelven_dos_veces(red, bandeja, monkeypatch):
+    vencidos = [_con_plazos(red, "confirmado", entregar=PASADO) for _ in range(5)]
+    por_vencer = [_con_plazos(red, confirmar=timedelta(hours=1)) for _ in range(5)]
+    _mas_lento(monkeypatch, entrega_agricultor, "registrar_evento")
+    _mas_lento(monkeypatch, entrega_agricultor, "_pedir_la_devolucion")
+    for _ in range(2):
+        _a_la_vez(*[trabajos.una_pasada] * 3)
+    for pedido_id in vencidos:
+        assert (_envio(pedido_id).estado, len(_avisos(bandeja, pedido_id, "entrega_cancelada"))) == ("cancelado", 1)
+        assert _devoluciones(red, pedido_id) == [{"plazo": "entrega"}] and _envio(pedido_id).devuelto_en
+    for pedido_id in por_vencer:
+        assert (_envio(pedido_id).estado, len(_avisos(bandeja, pedido_id, "entrega_por_vencer"))) == ("por_confirmar", 1)
+
+
+@pytest.mark.parametrize("contesta", [None, 500, 409])
+def test_si_pagos_no_devuelve_se_reintenta_sin_cancelar_ni_avisar_otra_vez(red, bandeja, contesta):
+    pedidos, red.pagos = [_con_plazos(red, confirmar=PASADO) for _ in range(2)], contesta
+    trabajos.una_pasada()
+    intentos = [len(_devoluciones(red, pedido_id)) for pedido_id in pedidos]
+    assert intentos == ([1, 0] if contesta is None else [1, 1])  # si no contesta, no insiste con los demás
+    trabajos.una_pasada()
+    assert [len(_devoluciones(red, pedido_id)) for pedido_id in pedidos] == [1, 1]  # deja pasar un rato entre intentos
+    assert [(_envio(p).estado, _envio(p).devuelto_en) for p in pedidos] == [("cancelado", None)] * 2
+
+    red.pagos = 202  # la dejó a medias: la termina Pagos
+    for pedido_id in pedidos:
+        _cambiar(pedido_id, devolucion_intentada_en=datetime.utcnow() - entrega_agricultor.ENTRE_DEVOLUCIONES)
+    for _ in range(2):
+        trabajos.una_pasada()
+    for pedido_id in pedidos:
+        assert len(_devoluciones(red, pedido_id)) == 2 and _envio(pedido_id).devuelto_en
+        assert len(_avisos(bandeja, pedido_id, "entrega_cancelada")) == 1
+
+
+@pytest.mark.parametrize("primero", ["el agricultor", "el plazo"])
+def test_entregar_y_vencer_a_la_vez_solo_gana_uno(red, bandeja, monkeypatch, primero):
+    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO)
+    _como("productor")
+    # El que gana tiene la fila tomada cuando llega el otro.
+    _mas_lento(monkeypatch, *((main, "subir_foto_entrega") if primero == "el agricultor" else (entrega_agricultor, "registrar_evento")), 0.4)
+
+    def despues(hacer):
+        time.sleep(0.2)
+        return hacer()
+
+    entregar, vencer = lambda: _entregar(pedido_id).status_code, trabajos.una_pasada
+    if primero == "el agricultor":
+        respuesta, _ = _a_la_vez(entregar, lambda: despues(vencer))
+    else:
+        _, respuesta = _a_la_vez(vencer, lambda: despues(entregar))
+    trabajos.una_pasada()
+    gano = primero == "el agricultor"
+    assert (respuesta, _envio(pedido_id).estado) == ((200, "entregado") if gano else (409, "cancelado"))
+    assert _devoluciones(red, pedido_id) == ([] if gano else [{"plazo": "entrega"}])
+    assert _estados_avisados(bandeja, pedido_id) == (["entregado"] if gano else [])
+    assert len(_avisos(bandeja, pedido_id, "entrega_cancelada")) == (0 if gano else 1)
+
+
+@pytest.mark.parametrize("estado, plazo, cual", [
+    ("por_confirmar", "confirmacion", "confirmar"), ("confirmado", "entrega", "entregar"), ("en_camino", "entrega", "entregar")])
+def test_dos_horas_antes_se_le_avisa_que_el_plazo_vence_una_sola_vez(red, bandeja, estado, plazo, cual):
+    por_vencer = _con_plazos(red, estado, **{cual: timedelta(minutes=119)})
+    todavia_no = _con_plazos(red, estado, **{cual: timedelta(minutes=121)})
+    for _ in range(3):
+        trabajos.una_pasada()
+    [aviso] = _avisos(bandeja, por_vencer, "entrega_por_vencer")
+    envio = _envio(por_vencer)
+    assert (aviso["plazo"], aviso["vence_en"]) == (plazo, getattr(envio, f"{cual}_antes_de").isoformat())
+    assert (aviso["usuario_id"], envio.estado) == (red.cuenta, estado)
+    assert _avisos(bandeja, todavia_no, "entrega_por_vencer") == []
+
+
+def test_sin_saber_su_cuenta_no_se_le_avisa_pero_el_plazo_vence_igual(red, bandeja):
+    """Pedidos no contestó nunca: el comprador recupera su dinero igual."""
+    red.pedidos_caido = True
+    por_vencer, vencido = _con_plazos(red, confirmar=timedelta(hours=1)), _con_plazos(red, confirmar=PASADO)
+    trabajos.una_pasada()
+    assert _avisos(bandeja, por_vencer, "entrega_por_vencer") == _avisos(bandeja, vencido, "entrega_cancelada") == []
+    assert _envio(vencido).estado == "cancelado" and _devoluciones(red, vencido) == [{"plazo": "confirmacion"}]
+    red.pedidos_caido = False
+    for _ in range(2):
+        trabajos.una_pasada()
+    # Cuando se sabe, le llegan los dos avisos: el pedido y que está por vencer.
+    assert [len(_avisos(bandeja, por_vencer, tipo)) for tipo in ("pedido_por_entregar", "entrega_por_vencer")] == [1, 1]
 
 
 # ---------------------------------------------------------------- el pedido grande del almacén

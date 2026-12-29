@@ -9,18 +9,30 @@ Los dos se cierran como los del repartidor: con el código del comprador y una f
 ubicación del agricultor es opcional: nunca se muestra en vivo, y la del momento de entregar solo la ve el admin.
 
 Los plazos de un pedido directo corren desde que nace su envío, segundos después de aprobarse el pago: si ese aviso llega
-tarde por una caída nuestra, el agricultor no pierde tiempo.
+tarde por una caída nuestra, el agricultor no pierde tiempo. Si vence uno, el pedido se cancela y se devuelve todo, en tres
+pasos que se pueden repetir sin efectos dobles: aquí se cancela el envío (vencer_plazos), Pagos devuelve el dinero
+(devolver_lo_vencido) y, con su aviso, Pedidos cancela el pedido.
 """
+import logging
 from datetime import date, datetime, timedelta
 
+import httpx
 from fastapi import HTTPException
+from sqlalchemy import and_, or_
 
 import models
 from eventos import registrar_evento
+from logica_liquidacion_repartidor import PAGOS_URL, TRANSPORTE_A_PAGOS_SECRETO
 from logica_repartidores import _obtener_pedido
+
+logger = logging.getLogger("transporte.entrega_agricultor")
 
 PLAZO_CONFIRMAR = timedelta(hours=12)  # para decir qué día lo entrega
 PLAZO_ENTREGAR = timedelta(hours=48)   # para entregarlo
+AVISAR_ANTES = timedelta(hours=2)      # de que venza cada uno
+CONFIRMACION, ENTREGA = "confirmacion", "entrega"  # cómo se llama cada plazo, también en Pagos y en Pedidos
+ESPERA_A_PAGOS = 60                         # segundos: Pagos le pide cada devolución a Culqi antes de contestar
+ENTRE_DEVOLUCIONES = timedelta(minutes=2)   # más que ESPERA_A_PAGOS: nadie la repite mientras otro la está pidiendo
 HORAS_PERU = timedelta(hours=-5)       # Perú no cambia de hora: UTC-5 todo el año
 
 POR_CONFIRMAR, CONFIRMADO, EN_CAMINO = "por_confirmar", "confirmado", "en_camino"
@@ -99,6 +111,23 @@ def datos_del_aviso(envio) -> dict:
     }
 
 
+def _tomar(db, envio_id, *condiciones):
+    """El envío, bloqueado y vuelto a comprobar con lo que hay ahora. None si ya no cumple o si lo tiene otro: una réplica, o
+    quien lo está entregando en este momento."""
+    envio = (db.query(models.Envio).filter(models.Envio.id == envio_id, *condiciones)
+             .with_for_update(skip_locked=True).populate_existing().first())
+    if envio is None:
+        db.rollback()
+    return envio
+
+
+def _ids(db, *condiciones) -> list:
+    ids = [fila.id for fila in db.query(models.Envio.id).filter(*condiciones)
+           .order_by(models.Envio.fecha_creacion).limit(LOTE).all()]
+    db.rollback()
+    return ids
+
+
 def _sin_avisar():
     return (models.Envio.origen == models.ORIGEN_DIRECTO, models.Envio.productor_usuario_id.is_(None),
             models.Envio.estado.in_(DIRECTOS_EN_CURSO))
@@ -113,13 +142,10 @@ def avisar_pedido_nuevo(db, envio_id) -> bool:
     pedido = (_obtener_pedido(pedido_id) if pedido_id else None) or {}
     if not pedido.get("productor_usuario_id"):
         return False
-    envio = (db.query(models.Envio).filter(models.Envio.id == envio_id, *_sin_avisar())
-             .with_for_update(skip_locked=True).populate_existing().first())
+    envio = _tomar(db, envio_id, *_sin_avisar())
     if envio is None:  # otra réplica le está avisando, o ya le avisó
-        db.rollback()
         return False
     envio.productor_usuario_id = pedido["productor_usuario_id"]
-    db.flush()  # la cuenta, ya como la lee datos_del_aviso
     productos = [item["producto_nombre"] for item in pedido.get("items") or [] if item.get("producto_nombre")]
     registrar_evento(db, "pedido_por_entregar", {**datos_del_aviso(envio), "productos": productos})
     db.commit()
@@ -128,10 +154,100 @@ def avisar_pedido_nuevo(db, envio_id) -> bool:
 
 def avisar_pedidos_nuevos(db) -> int:
     """Los que se quedaron sin avisar porque Pedidos no contestó cuando nacieron. Devuelve a cuántos les avisó."""
-    pendientes = (db.query(models.Envio.id).filter(*_sin_avisar())
-                  .order_by(models.Envio.fecha_creacion).limit(LOTE).all())
-    db.rollback()
-    return sum(avisar_pedido_nuevo(db, envio_id) for (envio_id,) in pendientes)
+    return sum(avisar_pedido_nuevo(db, envio_id) for envio_id in _ids(db, *_sin_avisar()))
 
 
-PASOS = (avisar_pedidos_nuevos,)
+def avisar_que_se_cancelo(db, envio, plazo: str | None = None) -> None:
+    """Que ya no lo lleve, en la transacción que lo cancela: se le venció ese plazo o, sin plazo, lo canceló un admin. Si nunca
+    se supo su cuenta, tampoco supo que lo tenía."""
+    if envio.productor_usuario_id:
+        registrar_evento(db, "entrega_cancelada", {**datos_del_aviso(envio), "plazo": plazo})
+
+
+# ---------------------------------------------------------------- los plazos
+
+def _vencidos(ahora: datetime):
+    return (models.Envio.origen == models.ORIGEN_DIRECTO,
+            or_(and_(models.Envio.estado == POR_CONFIRMAR, models.Envio.confirmar_antes_de <= ahora),
+                and_(models.Envio.estado.in_((CONFIRMADO, EN_CAMINO)), models.Envio.entregar_antes_de <= ahora)))
+
+
+def vencer_plazos(db) -> int:
+    """Los que pasaron 12 h sin que dijera qué día, o 48 h sin entregarse (aunque ya haya salido): el envío se cancela y se le
+    avisa. Bloquea la misma fila que la entrega: o se entregó o venció, nunca las dos cosas. Devuelve cuántos vencieron."""
+    condiciones, cuantos = _vencidos(datetime.utcnow()), 0
+    for envio_id in _ids(db, *condiciones):
+        envio = _tomar(db, envio_id, *condiciones)
+        if envio is None:
+            continue
+        plazo = CONFIRMACION if envio.estado == POR_CONFIRMAR else ENTREGA
+        envio.estado, envio.plazo_vencido = "cancelado", plazo
+        avisar_que_se_cancelo(db, envio, plazo)
+        db.commit()
+        cuantos += 1
+    return cuantos
+
+
+def avisar_por_vencer(db) -> int:
+    """Un aviso al agricultor AVISAR_ANTES de que venza cada plazo, una sola vez. Devuelve cuántos dejó."""
+    ahora, cuantos = datetime.utcnow(), 0
+    for plazo, estados, vence, avisado in (
+            (CONFIRMACION, (POR_CONFIRMAR,), models.Envio.confirmar_antes_de, models.Envio.aviso_confirmar_en),
+            (ENTREGA, (CONFIRMADO, EN_CAMINO), models.Envio.entregar_antes_de, models.Envio.aviso_entregar_en)):
+        envios = (db.query(models.Envio)
+                  .filter(models.Envio.origen == models.ORIGEN_DIRECTO, models.Envio.estado.in_(estados),
+                          models.Envio.productor_usuario_id.isnot(None), avisado.is_(None),
+                          vence > ahora, vence <= ahora + AVISAR_ANTES)
+                  .order_by(vence).with_for_update(skip_locked=True).limit(LOTE).all())
+        for envio in envios:
+            setattr(envio, avisado.key, ahora)
+            registrar_evento(db, "entrega_por_vencer", {**datos_del_aviso(envio), "plazo": plazo,
+                                                        "vence_en": getattr(envio, vence.key).isoformat()})
+        db.commit()
+        cuantos += len(envios)
+    return cuantos
+
+
+def _por_devolver():
+    return (models.Envio.plazo_vencido.isnot(None), models.Envio.devuelto_en.is_(None),
+            or_(models.Envio.devolucion_intentada_en.is_(None),
+                models.Envio.devolucion_intentada_en < datetime.utcnow() - ENTRE_DEVOLUCIONES))
+
+
+def devolver_lo_vencido(db) -> int:
+    """Le pide a Pagos que devuelva lo de cada envío que venció. Se anota el intento y se suelta la fila antes de llamar: las
+    otras réplicas no lo repiten, y nada queda bloqueado mientras contesta. Si no sale, se reintenta (Pagos no devuelve dos
+    veces). Devuelve cuántos quedaron en manos de Pagos."""
+    cuantos = 0
+    for envio_id in _ids(db, *_por_devolver()):
+        envio = _tomar(db, envio_id, *_por_devolver())
+        if envio is None:
+            continue
+        envio.devolucion_intentada_en = datetime.utcnow()
+        pedido_id, plazo = envio.pedido_id, envio.plazo_vencido
+        db.commit()
+        try:
+            tomada = _pedir_la_devolucion(pedido_id, plazo)
+        except httpx.RequestError as error:
+            logger.error("Pedido %s: Pagos no contestó la devolución por el plazo vencido (%s); se reintenta", pedido_id, error)
+            break  # con los demás pasaría lo mismo
+        if tomada:
+            db.query(models.Envio).filter(models.Envio.id == envio_id).update({"devuelto_en": datetime.utcnow()})
+            db.commit()
+            cuantos += 1
+    return cuantos
+
+
+def _pedir_la_devolucion(pedido_id, plazo: str) -> bool:
+    with httpx.Client() as client:
+        resp = client.post(f"{PAGOS_URL}/pagos/interno/{pedido_id}/devolver-por-plazo", json={"plazo": plazo},
+                           headers={"X-Servicio-Secreto": TRANSPORTE_A_PAGOS_SECRETO}, timeout=ESPERA_A_PAGOS)
+    if resp.status_code in (200, 202):  # 202: quedó a medias, y la termina Pagos
+        return True
+    logger.error("Pedido %s: Pagos no devolvió lo del plazo vencido (%s, %s); se reintenta", pedido_id, resp.status_code,
+                 resp.text[:200])
+    return False
+
+
+# Primero los que no dependen de otro servicio: que uno no conteste no atrasa los plazos ni sus avisos.
+PASOS = (vencer_plazos, avisar_por_vencer, devolver_lo_vencido, avisar_pedidos_nuevos)

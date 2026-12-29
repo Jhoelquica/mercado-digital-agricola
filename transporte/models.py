@@ -86,6 +86,14 @@ class Envio(Base):
     confirmar_antes_de = Column(DateTime, nullable=True)
     entregar_antes_de = Column(DateTime, nullable=True)
     dia_entrega = Column(Date, nullable=True)  # el que eligió, en hora de Perú
+    # Cuándo se le avisó que cada plazo está por vencer: una sola vez.
+    aviso_confirmar_en = Column(DateTime, nullable=True)
+    aviso_entregar_en = Column(DateTime, nullable=True)
+    # Si se canceló porque dejó vencer un plazo: cuál ("confirmacion" o "entrega", como en Pagos), y cuándo se le pidió a
+    # Pagos la devolución por última vez y cuándo la tomó.
+    plazo_vencido = Column(String, nullable=True)
+    devolucion_intentada_en = Column(DateTime, nullable=True)
+    devuelto_en = Column(DateTime, nullable=True)
 
     @property
     def es_directo(self) -> bool:

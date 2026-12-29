@@ -108,8 +108,9 @@ export const usePagosPorHacer = () => useQuery({
 });
 
 // ---- pedidos pagados sin entregar
+// "cancelado": su envío ya se canceló y falta devolver el dinero (repetirlo retoma lo que falte).
 export const ENVIOS_QUE_SE_PUEDEN_CANCELAR = ['pendiente', 'pendiente_asignacion', 'propuesto', 'asignado', 'esperando_camion', 'pendiente_entrega_directa',
-  'por_confirmar', 'confirmado'];
+  'por_confirmar', 'confirmado', 'cancelado'];
 
 export function textoEnvioSinEntregar(envio: EnvioDetalle | null): { texto: string; alerta?: boolean } {
   if (!envio) return { texto: 'Todavía sin envío', alerta: true };

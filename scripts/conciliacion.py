@@ -19,7 +19,10 @@ Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene l
  11. pagos aprobados (o con el adelanto pagado) de un pedido que su comprador canceló sin pagar: ese pedido es final, sus
      productos ya volvieron al catálogo y no sale, así que hay que devolver el dinero. Se ve en Pedidos (cancelado con
      fecha y sin motivo) o en Pagos (el pago tiene cancelado_en). No espera a ningún evento: nada lo arregla solo. Un
-     pedido así no cuenta además en las reglas 1 ni 5 (no hay que confirmarlo ni crearle un envío).
+     pedido así no cuenta además en las reglas 1 ni 5 (no hay que confirmarlo ni crearle un envío);
+ 12. pedidos directos a los que se les venció un plazo (12 h para confirmar, 48 h para entregar) hace más de
+     MINUTOS_EN_PROCESO minutos y siguen en curso o sin devolver: el trabajo de plazos de Transporte no corre, o Pagos no
+     toma la devolución.
 
 Aparte (no es una inconsistencia, es trabajo atrasado): transferencias_en_revision_hace_mucho(), las que llevan más de
 HORAS_MAX_REVISION horas esperando al admin, y devoluciones_a_mano_sin_hacer(), lo pagado por transferencia que hay que
@@ -161,6 +164,7 @@ def inconsistencias(consultar) -> list:
             hallazgos.append((6, f"envío '{estado_envio}' del pedido {pedido_id} sin la entrega anotada en Pagos"))
     hallazgos.extend(_recojos_sin_terminar(consultar))
     hallazgos.extend(_en_proceso_hace_mucho(consultar))
+    hallazgos.extend(_plazos_sin_devolver(consultar))
     estados_de_pago = {fila[0]: fila[1] for fila in consultar("pagos", "SELECT pedido_id, estado FROM pagos")}
     for pedido_id, (estado, _) in sorted(pedidos.items()):
         if estado in PAGO_ESPERADO and estados_de_pago.get(pedido_id) not in PAGO_ESPERADO[estado]:
@@ -238,6 +242,21 @@ def _en_proceso_hace_mucho(consultar) -> list:
     return hallazgos
 
 
+def _plazos_sin_devolver(consultar) -> list:
+    """Regla 12: los pedidos directos con un plazo vencido hace más de MINUTOS_EN_PROCESO minutos que siguen en curso, o que
+    ya se cancelaron y Pagos no tomó su devolución (a los que sí tomó y quedaron a medias los cubre la regla 8)."""
+    vencio = f"< timezone('utc', now()) - interval '{MINUTOS_EN_PROCESO} minutes'"
+    filas = consultar("transporte", (
+        "SELECT pedido_id, estado, coalesce(plazo_vencido, '') FROM envios WHERE origen = 'directo' AND ("
+        f"(estado = 'por_confirmar' AND confirmar_antes_de {vencio}) OR "
+        f"(estado IN ('confirmado', 'en_camino') AND entregar_antes_de {vencio}) OR "
+        "(plazo_vencido IS NOT NULL AND devuelto_en IS NULL AND CASE plazo_vencido WHEN 'confirmacion' THEN confirmar_antes_de "
+        f"ELSE entregar_antes_de END {vencio})) ORDER BY pedido_id"))
+    return [(12, f"pedido directo {pedido_id} con el plazo vencido hace más de {MINUTOS_EN_PROCESO} minutos y "
+                 + (f"sin devolver (se canceló por el de {plazo})" if plazo else f"su envío todavía en '{estado}'"))
+            for pedido_id, estado, plazo in filas]
+
+
 def bandejas(consultar) -> list:
     """[(servicio, pendientes, segundos del más antiguo)] de cada bandeja de salida (None si el servicio todavía no la
     tiene)."""
@@ -265,6 +284,7 @@ REGLAS = {
     9: "Pedido confirmado o entregado sin el pago aprobado",
     10: "Pedido pendiente con el pago rechazado, vencido o cancelado (bloquea al comprador), o en revisión con el pago rechazado",
     11: "Pago aprobado con el pedido cancelado por el comprador (no sale: hay que devolver el dinero)",
+    12: f"Pedido directo con un plazo vencido hace más de {MINUTOS_EN_PROCESO} minutos, sin cancelar o sin devolver",
 }
 
 

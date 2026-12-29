@@ -1552,6 +1552,8 @@ def cancelar_envio_de_pedido(pedido_id: uuid.UUID, solo_revisar: bool = False, d
             repartidor.estado_disponibilidad = "disponible"
     if viaje and viaje.estado == "listo" and logica_viajes.sacos_cargados(db, viaje) < viaje.sacos_para_salir:
         viaje.estado = "abierto"  # sin esos sacos ya no junta lo necesario para salir
+    if cancelado.anterior in entrega_agricultor.DIRECTOS_EN_CURSO:
+        entrega_agricultor.avisar_que_se_cancelo(db, db.get(models.Envio, cancelado.id))
     db.commit()
     if repartidor_id:
         intentar_resolver_envio_huerfano(db)
