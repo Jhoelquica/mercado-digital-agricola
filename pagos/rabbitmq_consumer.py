@@ -92,7 +92,8 @@ def _procesar_mensaje(ch, method, properties, body):
             # lo que hizo la primera.
             db.query(models.Pago.id).filter(models.Pago.pedido_id == datos["pedido_id"]).with_for_update().first()
             if not db.query(models.EntregaPedido).filter(models.EntregaPedido.pedido_id == datos["pedido_id"]).first():
-                db.add(models.EntregaPedido(pedido_id=datos["pedido_id"], estado=datos["estado"], fecha=datetime.utcnow()))
+                db.add(models.EntregaPedido(pedido_id=datos["pedido_id"], estado=datos["estado"], fecha=datetime.utcnow(),
+                                            productor_id=datos.get("productor_id")))  # solo si lo llevó el agricultor
                 db.commit()
             else:
                 logger.info("Pedido %s: su entrega ya estaba registrada; el envio_actualizado '%s' se ignora",
@@ -101,8 +102,8 @@ def _procesar_mensaje(ch, method, properties, body):
             db.rollback()
         finally:
             db.close()
-        # Lo que entrega el propio agricultor se le liquida recién ahora. Aparte de la entrega, que ya quedó anotada: si
-        # esto falla no se pierde, lo retoma el reintento de liquidaciones.
+        # Lo que gana el agricultor por llevarlo él mismo se le liquida recién ahora. Aparte de la entrega, que ya quedó
+        # anotada: si esto falla no se pierde, lo retoma el reintento de liquidaciones.
         en_su_sesion_sin_lanzar(lambda sesion: liquidar_al_entregar(sesion, datos["pedido_id"]),
                                 f"La liquidación del pedido {datos['pedido_id']} al entregarse", logger)
 

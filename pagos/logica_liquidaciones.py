@@ -128,31 +128,51 @@ def _liquidar_venta_directa(db: Session, pago: models.Pago) -> None:
     if db.query(models.Liquidacion.id).filter(models.Liquidacion.pedido_id == pago.pedido_id,
                                               es_la_venta_del_agricultor()).first():
         return
-    ahora = datetime.utcnow()
-
-    def liquidar(monto, concepto=None):
-        monto_bruto, comision, monto_neto = calcular_comision_y_neto(monto)
-        descuento = Decimal("0") if concepto else _cobrar_recojos_pendientes(db, pago.productor_id, monto_neto)
-        db.add(models.Liquidacion(
-            pedido_id=pago.pedido_id, beneficiario_tipo="productor", beneficiario_id=pago.productor_id,
-            monto_bruto=monto_bruto, comision_plataforma=comision, monto_neto=monto_neto - descuento,
-            descuento_recojo=descuento or None, concepto=concepto, estado="pendiente",
-            fecha_creacion=ahora, fecha_limite=ahora + timedelta(hours=24),
-        ))
-
-    liquidar(sum((Decimal(str(item["precio_unitario"])) * item["cantidad"] for item in json.loads(pago.items or "[]")),
-                 Decimal("0")))
+    venta = sum((Decimal(str(item["precio_unitario"])) * item["cantidad"] for item in json.loads(pago.items or "[]")),
+                Decimal("0"))
+    _anotar_al_agricultor(db, pago, pago.productor_id, venta)
     if pago.costo_envio:
-        liquidar(Decimal(str(pago.costo_envio)), CONCEPTO_ENVIO)
+        _anotar_al_agricultor(db, pago, pago.productor_id, pago.costo_envio, CONCEPTO_ENVIO)
+
+
+def _anotar_al_agricultor(db: Session, pago: models.Pago, productor_id, monto, concepto=None) -> None:
+    """Lo que gana por la venta (sin concepto), menos lo que debe por recojos, o por llevar el pedido (CONCEPTO_ENVIO)."""
+    monto_bruto, comision, monto_neto = calcular_comision_y_neto(Decimal(str(monto)))
+    descuento = Decimal("0") if concepto else _cobrar_recojos_pendientes(db, productor_id, monto_neto)
+    ahora = datetime.utcnow()
+    db.add(models.Liquidacion(
+        pedido_id=pago.pedido_id, beneficiario_tipo="productor", beneficiario_id=productor_id,
+        monto_bruto=monto_bruto, comision_plataforma=comision, monto_neto=monto_neto - descuento,
+        descuento_recojo=descuento or None, concepto=concepto, estado="pendiente",
+        fecha_creacion=ahora, fecha_limite=ahora + timedelta(hours=24),
+    ))
+
+
+def liquidar_envio_del_agricultor(db: Session, pago: models.Pago) -> None:
+    """Un pedido del almacén que llevó el propio agricultor, porque ningún repartidor podía cargarlo: el envío que pagó el
+    comprador es para él, con la misma comisión (la venta ya se le liquidó al pagarse). Bloquea la fila del pago, como
+    _liquidar_venta_directa: si dos réplicas lo intentan a la vez, la segunda ya ve lo que hizo la primera."""
+    pago = db.query(models.Pago).filter(models.Pago.id == pago.id).with_for_update().populate_existing().one()
+    entrega = db.query(models.EntregaPedido).filter(models.EntregaPedido.pedido_id == pago.pedido_id).first()
+    if entrega is None or entrega.productor_id is None or not pago.costo_envio:
+        return
+    if pago.estado != "aprobado":
+        logger.error("Pedido %s: el agricultor lo entregó con el pago en '%s': no se le liquida el envío. Revisar a mano",
+                     pago.pedido_id, pago.estado)
+        return
+    if db.query(models.Liquidacion.id).filter(models.Liquidacion.pedido_id == pago.pedido_id,
+                                              models.Liquidacion.concepto == CONCEPTO_ENVIO).first():
+        return
+    _anotar_al_agricultor(db, pago, entrega.productor_id, pago.costo_envio, CONCEPTO_ENVIO)
 
 
 def liquidar_al_entregar(db: Session, pedido_id) -> None:
-    """Al llegar la entrega de un pedido (rabbitmq_consumer.py): si lo llevó el propio agricultor, su venta y su envío se
-    liquidan ahora. Las de un pedido del almacén ya existen desde que se pagó. Si falla, lo retoma el reintento."""
-    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id,
-                                        models.Pago.origen == models.ORIGEN_DIRECTO).first()
+    """Al llegar la entrega de un pedido (rabbitmq_consumer.py), lo que gana el agricultor que lo llevó él mismo: la venta y
+    el envío de uno directo, o el envío de uno del almacén. Con un repartidor no hay nada que hacer aquí: la venta se
+    liquidó al pagarse y su envío lo pide Transporte. Si falla, lo retoma el reintento."""
+    pago = db.query(models.Pago).filter(models.Pago.pedido_id == pedido_id).first()
     if pago is not None:
-        crear_liquidaciones(db, pago)
+        (crear_liquidaciones if pago.es_directo else liquidar_envio_del_agricultor)(db, pago)
         db.commit()
 
 
@@ -265,6 +285,21 @@ def pagos_sin_liquidaciones(db: Session):
     return (
         db.query(models.Pago)
         .filter(models.Pago.estado == "aprobado", ~ya_liquidada, or_(del_almacen, entregado))
+        .order_by(models.Pago.fecha_creacion.asc())
+        .all()
+    )
+
+
+def envios_del_agricultor_sin_liquidar(db: Session):
+    """Los pagos de pedidos del almacén que llevó el propio agricultor y todavía no tienen liquidado ese envío. (En los
+    directos la venta y el envío se liquidan juntos: ver pagos_sin_liquidaciones.)"""
+    ya_liquidado = exists().where(models.Liquidacion.pedido_id == models.Pago.pedido_id,
+                                  models.Liquidacion.concepto == CONCEPTO_ENVIO)
+    return (
+        db.query(models.Pago)
+        .join(models.EntregaPedido, models.EntregaPedido.pedido_id == models.Pago.pedido_id)
+        .filter(models.EntregaPedido.productor_id.isnot(None), models.Pago.estado == "aprobado", models.Pago.costo_envio > 0,
+                or_(models.Pago.origen.is_(None), models.Pago.origen != models.ORIGEN_DIRECTO), ~ya_liquidado)
         .order_by(models.Pago.fecha_creacion.asc())
         .all()
     )

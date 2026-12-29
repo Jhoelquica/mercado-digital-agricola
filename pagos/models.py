@@ -234,6 +234,8 @@ class EntregaPedido(Base):
     pedido_id = Column(UUID(as_uuid=True), primary_key=True)
     estado = Column(String, nullable=False)  # entregado | en_agencia
     fecha = Column(DateTime, nullable=False, default=datetime.utcnow)
+    # El agricultor que lo llevó él mismo: ese envío se le paga a él. Nulo si lo llevó un repartidor.
+    productor_id = Column(UUID(as_uuid=True), nullable=True)
 
 
 class PagoBeneficiario(Base):

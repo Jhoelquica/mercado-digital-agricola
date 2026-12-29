@@ -6,6 +6,7 @@ Los pedidos que entrega el propio agricultor («En ChakraShop, lo entrego yo»; 
 - Su venta y su envío se le liquidan a él recién cuando entrega: ni el cobro, ni la conciliación, ni el admin, ni el
   reintento de liquidaciones los crean antes. Los dos caben en el mismo pedido (la clave única lleva el concepto).
 - Lo que debe por recojos se descuenta de esa venta, una sola vez, aunque la entrega llegue repetida o a la vez.
+- También cobra el envío de un pedido del almacén que llevó él mismo porque ningún repartidor podía cargarlo.
 - El stock que vuelve (o que se reserva otra vez) es el de su oferta directa, no el del almacén.
 - Si se le vence un plazo, Transporte pide la devolución: solo de un pedido directo que no se entregó, una sola vez. Lo
   pagado por transferencia se devuelve a mano, con aviso a los admins y al comprador.
@@ -15,6 +16,7 @@ Mismo andamiaje que test_main.py: Postgres real, y Culqi, Productos y Pedidos si
 import json
 import logging
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
@@ -110,8 +112,8 @@ def _pedido_pagado(metodo="tarjeta", **cambios) -> dict:
     return evento
 
 
-def _entregar(pedido_id, estado="entregado"):
-    _recibir({"evento": "envio_actualizado", "pedido_id": pedido_id, "estado": estado})
+def _entregar(pedido_id, estado="entregado", **lo_llevo):
+    _recibir({"evento": "envio_actualizado", "pedido_id": pedido_id, "estado": estado, **lo_llevo})
 
 
 def _liquidaciones(pedido_id):
@@ -290,15 +292,13 @@ def test_lo_que_debe_por_recojos_se_descuenta_al_entregar_de_la_venta_y_no_del_e
     assert _aplicado(deuda) == 30.0
 
 
-def test_la_misma_entrega_a_la_vez_en_varias_replicas_se_liquida_y_descuenta_una_sola_vez():
-    evento = _pedido_pagado()
-    deuda = _debe_un_recojo(evento["productor_id"], 25)
+def _en_cuatro_replicas(hacer):
     juntos, errores = threading.Barrier(4), []
 
     def replica():
         try:
             juntos.wait()
-            _entregar(evento["pedido_id"])
+            hacer()
         except Exception as error:  # noqa: BLE001 - se mira abajo
             errores.append(error)
 
@@ -307,8 +307,13 @@ def test_la_misma_entrega_a_la_vez_en_varias_replicas_se_liquida_y_descuenta_una
         hilo.start()
     for hilo in hilos:
         hilo.join()
-
     assert errores == []
+
+
+def test_la_misma_entrega_a_la_vez_en_varias_replicas_se_liquida_y_descuenta_una_sola_vez():
+    evento = _pedido_pagado()
+    deuda = _debe_un_recojo(evento["productor_id"], 25)
+    _en_cuatro_replicas(lambda: _entregar(evento["pedido_id"]))
     ganado = _liquidaciones(evento["pedido_id"])
     assert set(ganado) == {None, "envio"}
     assert (float(ganado[None].monto_neto), float(ganado[None].descuento_recojo)) == (65.0, 25.0) and _aplicado(deuda) == 25.0
@@ -346,6 +351,76 @@ def test_el_envio_de_un_pedido_directo_no_se_le_paga_a_un_repartidor():
     pedir = lambda pedido: client.post("/pagos/interno/liquidar-repartidor", json={**cuerpo, "pedido_id": pedido["pedido_id"]}, headers=DE_TRANSPORTE)
     assert pedir(directo).status_code == 409 and _liquidaciones(directo["pedido_id"]) == {}
     assert pedir(del_almacen).status_code == 200 and set(_liquidaciones(del_almacen["pedido_id"])) == {None}
+
+
+# ---------------------------------------------------------------- el pedido grande del almacén que llevó el agricultor
+
+def _del_almacen_vendido(**cambios) -> tuple[str, str]:
+    """Un pedido del almacén ya pagado, con la venta del agricultor ya liquidada: (pedido_id, productor_id)."""
+    pedido_id, productor_id = _pedido_pagado(origen="almacen", productor_id=None, **cambios)["pedido_id"], str(uuid.uuid4())
+    _con_db(lambda db: db.add(_liquidacion(pedido_id, productor_id)))
+    return pedido_id, productor_id
+
+
+def _envios_sin_liquidar():
+    return _con_db(lambda db: {str(p.pedido_id) for p in logica_liquidaciones.envios_del_agricultor_sin_liquidar(db)})
+
+
+def test_si_lo_llevo_el_agricultor_el_envio_es_para_el_menos_la_comision(monkeypatch):
+    pedido_id, productor_id = _del_almacen_vendido()
+    deuda = _debe_un_recojo(productor_id, 30)
+    _entregar(pedido_id, "en_camino", productor_id=productor_id)  # salió: todavía nada
+    assert set(_liquidaciones(pedido_id)) == {None}
+    for _ in range(3):  # el evento puede llegar repetido
+        _entregar(pedido_id, productor_id=productor_id)
+    _reintentar()
+
+    ganado = _liquidaciones(pedido_id)
+    assert set(ganado) == {None, "envio"} and _montos(ganado["envio"]) == (8.0, 0.8, 7.2)
+    assert (str(ganado["envio"].beneficiario_id), ganado["envio"].beneficiario_tipo) == (productor_id, "productor")
+    assert float(ganado[None].monto_neto) == 9.0 and _aplicado(deuda) == 0  # la venta queda como estaba; lo del recojo sale de otra venta
+    monkeypatch.setattr(main, "_beneficiario_autenticado", lambda usuario, token: {
+        "tipo": "productor", "id": uuid.UUID(productor_id), "nombre": "QA", "usuario_id": str(uuid.uuid4())})
+    movimientos = client.get("/ganancias/me", headers=CON_TOKEN).json()["movimientos"]
+    assert {(m["concepto"], m["estado"], m["monto_neto"]) for m in movimientos} == {("venta", "por_cobrar", 9.0), ("envio", "por_cobrar", 7.2)}
+
+
+def _errores(caplog, pedido_id):
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR and pedido_id in r.getMessage()]
+
+
+def test_si_lo_llevo_un_repartidor_el_envio_no_es_para_el_agricultor(caplog):
+    pedido_id, _ = _del_almacen_vendido()
+    _entregar(pedido_id)
+    _reintentar()
+    assert set(_liquidaciones(pedido_id)) == {None} and pedido_id not in _envios_sin_liquidar()
+    assert _errores(caplog, pedido_id) == []
+
+
+def test_un_envio_gratis_del_almacen_no_deja_una_ganancia_en_cero():
+    pedido_id, productor_id = _del_almacen_vendido(costo_envio=0)
+    _entregar(pedido_id, productor_id=productor_id)
+    assert set(_liquidaciones(pedido_id)) == {None} and pedido_id not in _envios_sin_liquidar()
+
+
+def test_el_envio_que_llevo_se_le_paga_una_sola_vez_aunque_la_entrega_llegue_a_varias_replicas(monkeypatch, caplog):
+    pedido_id, productor_id = _del_almacen_vendido()
+    calcular = logica_liquidaciones.calcular_comision_y_neto
+    # Más lento: las otras réplicas llegan mientras la primera lo está liquidando.
+    monkeypatch.setattr(logica_liquidaciones, "calcular_comision_y_neto", lambda monto: (time.sleep(0.1), calcular(monto))[1])
+    _en_cuatro_replicas(lambda: _entregar(pedido_id, productor_id=productor_id))
+    assert set(_liquidaciones(pedido_id)) == {None, "envio"}  # _liquidaciones comprueba que no haya dos
+    assert _errores(caplog, pedido_id) == []  # se turnan: ninguna choca con la clave única
+
+
+def test_si_falla_al_entregar_el_reintento_le_paga_el_envio(monkeypatch):
+    pedido_id, productor_id = _del_almacen_vendido()
+    with monkeypatch.context() as roto:
+        roto.setattr(logica_liquidaciones, "calcular_comision_y_neto", MagicMock(side_effect=RuntimeError("boom")))
+        _entregar(pedido_id, productor_id=productor_id)  # el mensaje se confirma igual
+    assert set(_liquidaciones(pedido_id)) == {None} and pedido_id in _envios_sin_liquidar()
+    _reintentar()
+    assert float(_liquidaciones(pedido_id)["envio"].monto_neto) == 7.2 and pedido_id not in _envios_sin_liquidar()
 
 
 # ---------------------------------------------------------------- el reintento y la clave única

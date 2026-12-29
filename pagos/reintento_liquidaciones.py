@@ -11,9 +11,10 @@ arriba) y esa infraestructura sería sobre-ingeniería acá.
 
 Un pedido que entrega el propio agricultor se liquida al entregarse: hasta entonces no le falta nada y este job no lo
 toca (pagos_sin_liquidaciones no lo trae y crear_liquidaciones tampoco lo liquidaría). Si la liquidación falló justo al
-entregar, la retoma como a los demás.
+entregar, la retoma como a los demás. También retoma el envío de un pedido del almacén que llevó el propio agricultor
+(envios_del_agricultor_sin_liquidar).
 
-Reutiliza EXACTAMENTE crear_liquidaciones/pagos_sin_liquidaciones de logica_liquidaciones.py — no
+Reutiliza EXACTAMENTE las funciones de logica_liquidaciones.py — no
 hay lógica de cálculo ni de query duplicada acá, solo el bucle que decide CUÁNDO reintentar.
 """
 import time
@@ -23,7 +24,8 @@ import logging
 from sqlalchemy.exc import IntegrityError
 
 from comun.database import SessionLocal
-from logica_liquidaciones import crear_liquidaciones, pagos_sin_liquidaciones
+from logica_liquidaciones import (crear_liquidaciones, envios_del_agricultor_sin_liquidar, liquidar_envio_del_agricultor,
+                                  pagos_sin_liquidaciones)
 
 INTERVALO_SEGUNDOS = 120
 
@@ -31,19 +33,20 @@ logger = logging.getLogger("pagos.reintento_liquidaciones")
 
 
 def reintentar_liquidaciones_pendientes(db):
-    """Un ciclo completo: busca los pagos "aprobado" con la venta sin liquidar y reintenta
-    crear_liquidaciones() para cada uno — si uno sigue fallando, no interrumpe el procesamiento
+    """Un ciclo completo: busca los pagos "aprobado" con la venta (o el envío que llevó el agricultor) sin
+    liquidar y lo reintenta para cada uno — si uno sigue fallando, no interrumpe el procesamiento
     de los demás (cada intento tiene su propio try/except y su propio commit/rollback)."""
-    pendientes = pagos_sin_liquidaciones(db)
+    pendientes = ([(pago, crear_liquidaciones) for pago in pagos_sin_liquidaciones(db)]
+                  + [(pago, liquidar_envio_del_agricultor) for pago in envios_del_agricultor_sin_liquidar(db)])
     if not pendientes:
         logger.info("Reintento de liquidaciones: 0 pagos pendientes de liquidar.")
         return
 
     resueltos = 0
     fallidos = []
-    for pago in pendientes:
+    for pago, liquidar in pendientes:
         try:
-            crear_liquidaciones(db, pago)
+            liquidar(db, pago)
             db.commit()
             resueltos += 1
         except IntegrityError:  # otra réplica la creó a la vez: la clave única dejó pasar solo una

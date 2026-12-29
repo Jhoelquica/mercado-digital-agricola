@@ -81,6 +81,8 @@ def mensaje_envio(datos):
     else:
         if estado == "asignado":
             return "Un repartidor aceptó tu pedido y lo va a recoger del almacén."
+        if estado == "en_camino" and datos.get("productor_id"):  # no hay repartidor: lo lleva el propio agricultor
+            return "El agricultor ya salió a llevarte tu pedido. Ten a mano tu código de entrega de 4 dígitos: te lo pedirá al entregártelo."
         if estado == "en_camino":
             return "Tu pedido va en camino. Ten a mano tu código de entrega de 4 dígitos: el repartidor te lo pedirá."
         if estado == "entregado":
