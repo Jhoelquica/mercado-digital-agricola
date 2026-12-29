@@ -2162,3 +2162,221 @@ def test_cancelar_y_salir_a_la_vez_solo_gana_uno():
     final = _envio_recargado(envio.id).estado
     assert sorted(resultados.values()) == [200, 409], resultados
     assert final == ("cancelado" if resultados["cancelar"] == 200 else "en_camino")
+
+
+# ---- El pedido se cancela antes de que exista su envío (el pago_confirmado que lo crea todavía está en la cola) ----
+import rabbitmq_consumer  # noqa: E402
+import logica_viajes  # noqa: E402
+
+
+@pytest.fixture
+def propuestos(monkeypatch):
+    """A qué envíos se les buscó repartidor al crearlos."""
+    llamadas = []
+    monkeypatch.setattr(rabbitmq_consumer, "proponer_envio_a_repartidor", lambda envio_id, db: llamadas.append(envio_id))
+    monkeypatch.setattr(rabbitmq_consumer, "_obtener_pedido", lambda pedido_id: None)
+    return llamadas
+
+
+def _envios_de(pedido_id):
+    db = main.SessionLocal()
+    try:
+        return db.query(main.models.Envio).filter(main.models.Envio.pedido_id == pedido_id).all()
+    finally:
+        db.close()
+
+
+def test_cancelar_un_pedido_sin_envio_impide_que_nazca_despues(propuestos):
+    pedido_id = uuid.uuid4()
+    resp = _cancelar_envio_del_pedido(pedido_id)
+    assert resp.status_code == 200 and resp.json()["estado"] == "cancelado" and resp.json()["cancelable"] is True
+
+    assert rabbitmq_consumer.crear_envio_si_falta(pedido_id) is None  # el pago_confirmado llega recién ahora
+    [envio] = _envios_de(pedido_id)
+    assert envio.estado == "cancelado" and str(envio.id) == resp.json()["envio_id"]
+    assert propuestos == []
+    assert _cancelar_envio_del_pedido(pedido_id).status_code == 200  # repetirlo no hace nada
+    assert len(_envios_de(pedido_id)) == 1
+
+
+def test_solo_revisar_un_pedido_sin_envio_no_deja_nada(propuestos):
+    pedido_id = uuid.uuid4()
+    _auth(str(uuid.uuid4()), rol="admin")
+    resp = client.post(f"/envios/pedido/{pedido_id}/cancelar", params={"solo_revisar": "true"})
+    assert resp.status_code == 200 and resp.json() == {"envio_id": None, "estado": None, "cancelable": True}
+    assert _envios_de(pedido_id) == []
+    rabbitmq_consumer.crear_envio_si_falta(pedido_id)
+    assert len(propuestos) == 1
+
+
+def test_cancelar_mientras_se_esta_creando_el_envio_no_deja_dos(propuestos, monkeypatch):
+    # El consumidor ya miró que no había envío cuando el admin cancela: solo el índice único puede frenarlo.
+    pedido_id = uuid.uuid4()
+
+    def cancelar_justo_ahora(pid):
+        assert _cancelar_envio_del_pedido(pid).status_code == 200
+
+    monkeypatch.setattr(rabbitmq_consumer, "_obtener_pedido", cancelar_justo_ahora)
+    assert rabbitmq_consumer.crear_envio_si_falta(pedido_id) is None
+    assert [e.estado for e in _envios_de(pedido_id)] == ["cancelado"]
+    assert propuestos == []
+
+
+def test_cancelar_y_crear_el_envio_a_la_vez_siempre_queda_cancelado(monkeypatch):
+    monkeypatch.setattr(rabbitmq_consumer, "_obtener_pedido", lambda pid: None)
+    monkeypatch.setattr(logica_repartidores, "_obtener_pedido", lambda pid: None)
+    _auth(str(uuid.uuid4()), rol="admin")
+    for _ in range(8):
+        pedido_id, salida, estados = uuid.uuid4(), _hilos.Barrier(2, timeout=10), []
+
+        def crear():
+            salida.wait()
+            rabbitmq_consumer.crear_envio_si_falta(pedido_id)
+
+        def cancelar():
+            salida.wait()
+            estados.append(client.post(f"/envios/pedido/{pedido_id}/cancelar").status_code)
+
+        hilos = [_hilos.Thread(target=crear), _hilos.Thread(target=cancelar)]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join(timeout=30)
+        assert estados == [200]
+        assert [e.estado for e in _envios_de(pedido_id)] == ["cancelado"]
+
+
+# ---- Nada revive un envío cancelado ----
+def _esperar_a_que_alguien_espere_una_fila(segundos=10):
+    """Hasta que otra transacción quede esperando una fila tomada (así se sabe que la petición ya llegó a la base)."""
+    import time
+    from sqlalchemy import text
+    limite = time.monotonic() + segundos
+    with main.engine.connect() as conexion:
+        while time.monotonic() < limite:
+            if conexion.execute(text("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                                     "WHERE NOT l.granted AND a.datname = current_database()")).scalar():
+                return True
+            conexion.rollback()
+            time.sleep(0.05)
+    return False
+
+
+def test_rechazar_una_propuesta_que_se_esta_cancelando_no_la_revive(monkeypatch):
+    monkeypatch.setattr(main, "proponer_envio_a_repartidor", MagicMock())
+    monkeypatch.setattr(main, "intentar_resolver_envio_huerfano", MagicMock())
+    usuario = str(uuid.uuid4())
+    envio = _crear_envio_directo(_crear_repartidor_directo(usuario_id=usuario).id, estado="propuesto")
+    _auth(usuario)
+    cancelacion = main.SessionLocal()
+    respuestas = []
+    try:
+        cancelacion.query(main.models.Envio).filter(main.models.Envio.id == envio.id).with_for_update().one().estado = "cancelado"
+        cancelacion.flush()  # la cancelación tiene la fila y todavía no confirmó
+        hilo = _hilos.Thread(target=lambda: respuestas.append(client.post(f"/envios/{envio.id}/rechazar").status_code))
+        hilo.start()
+        assert _esperar_a_que_alguien_espere_una_fila()
+        cancelacion.commit()
+        hilo.join(timeout=30)
+    finally:
+        cancelacion.close()
+    assert _envio_recargado(envio.id).estado == "cancelado"
+    assert respuestas == [409]
+
+
+def test_una_propuesta_vencida_que_se_cancela_a_mitad_del_ciclo_no_revive(monkeypatch):
+    _sin_otras_propuestas_vencidas()
+    from datetime import datetime, timedelta
+    envios = [_crear_envio_directo(_crear_repartidor_directo().id, estado="propuesto") for _ in range(2)]
+    db = main.SessionLocal()
+    try:
+        db.query(main.models.Envio).filter(main.models.Envio.id.in_([e.id for e in envios])).update(
+            {"fecha_propuesta": datetime.utcnow() - timedelta(hours=2)}, synchronize_session=False)
+        db.commit()
+        vistos = []
+
+        def al_pasar_la_primera(envio_id, _db):
+            vistos.append(envio_id)
+            if len(vistos) == 1:  # mientras el ciclo trabaja con la primera, el admin cancela la otra
+                otra = next(e for e in envios if e.id != envio_id)
+                assert _cancelar_envio_del_pedido(otra.pedido_id).status_code == 200
+
+        monkeypatch.setattr(logica_repartidores, "proponer_envio_a_repartidor", al_pasar_la_primera)
+        monkeypatch.setattr(main, "intentar_resolver_envio_huerfano", MagicMock())
+        assert logica_repartidores.pasar_propuestas_sin_respuesta(db) == 1
+    finally:
+        db.close()
+    assert sorted(_envio_recargado(e.id).estado for e in envios) == ["cancelado", "pendiente_asignacion"]
+    for envio in envios:
+        _borrar_rechazos(envio.id)
+
+
+def _pedido_en_camion(pedido_id):
+    return {"id": str(pedido_id), "modalidad_envio": "camion", "destino_lejano_id": str(uuid.uuid4()), "sacos": 60,
+            "destino_ciudad": "Lima"}
+
+
+def test_un_envio_en_camion_que_se_cancela_al_crearse_no_sube_al_viaje(monkeypatch):
+    pedido_id = uuid.uuid4()
+    monkeypatch.setattr(rabbitmq_consumer, "_obtener_pedido", _pedido_en_camion)
+    monkeypatch.setattr(logica_viajes, "_destino", lambda destino_id: None)
+    generar = rabbitmq_consumer._generar_pin_entrega
+    consumidor = main.SessionLocal()
+    confirmar = consumidor.commit
+
+    def confirmar_y_cancelar():  # el admin cancela justo después de que el envío queda creado
+        confirmar()
+        consumidor.commit = confirmar
+        assert _cancelar_envio_del_pedido(pedido_id).status_code == 200
+
+    consumidor.commit = confirmar_y_cancelar
+    monkeypatch.setattr(rabbitmq_consumer, "SessionLocal", lambda: consumidor)
+    monkeypatch.setattr(rabbitmq_consumer, "_generar_pin_entrega", generar)
+    rabbitmq_consumer.crear_envio_si_falta(pedido_id, adelanto=True)
+    [envio] = _envios_de(pedido_id)
+    assert (envio.estado, envio.viaje_id) == ("cancelado", None)
+
+
+def test_un_envio_en_camion_cancelado_mientras_se_le_busca_viaje_no_sube(monkeypatch):
+    monkeypatch.setattr(logica_viajes, "_destino", lambda destino_id: None)
+    envio = _crear_envio_directo(None, estado="esperando_camion")
+    db = main.SessionLocal()
+    try:
+        # Los sueltos que hayan dejado otras pruebas no cuentan aquí.
+        db.query(main.models.Envio).filter(main.models.Envio.modalidad_envio == "camion", main.models.Envio.viaje_id.is_(None),
+                                           main.models.Envio.estado == "esperando_camion").update(
+            {"estado": "cancelado"}, synchronize_session=False)
+        db.query(main.models.Envio).filter(main.models.Envio.id == envio.id).update({"modalidad_envio": "camion"})
+        db.commit()
+
+        def pedir_y_cancelar(pedido_id):
+            assert _cancelar_envio_del_pedido(pedido_id).status_code == 200
+            return _pedido_en_camion(pedido_id)
+
+        assert logica_viajes.asignar_envios_de_camion_sin_viaje(db, pedir_y_cancelar) == 0
+    finally:
+        db.close()
+    final = _envio_recargado(envio.id)
+    assert (final.estado, final.viaje_id) == ("cancelado", None)
+
+
+def test_un_viaje_con_un_envio_cancelado_se_completa_y_libera_al_transportista():
+    transportista = _crear_repartidor_directo()
+    db = main.SessionLocal()
+    try:
+        viaje = main.models.Viaje(destino_lejano_id=uuid.uuid4(), capacidad_sacos=100, sacos_para_salir=80, estado="llegado",
+                                  transportista_id=transportista.id)
+        db.add(viaje)
+        db.query(main.models.Repartidor).filter(main.models.Repartidor.id == transportista.id).update(
+            {"estado_disponibilidad": "ocupado"})
+        db.commit()
+        for estado in ("entregado", "cancelado"):
+            db.add(main.models.Envio(pedido_id=uuid.uuid4(), estado=estado, modalidad_envio="camion", viaje_id=viaje.id))
+        db.commit()
+        main._cerrar_viaje_si_termino(db, viaje.id)
+        db.refresh(viaje)
+        assert viaje.estado == "completado"
+        assert db.query(main.models.Repartidor).filter(
+            main.models.Repartidor.id == transportista.id).one().estado_disponibilidad == "disponible"
+    finally:
+        db.close()

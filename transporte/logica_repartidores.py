@@ -70,10 +70,13 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
     # repartidor, y el job periódico de envíos huérfanos) intentan asignar el MISMO envío casi
     # al mismo tiempo, el segundo se queda esperando en esta línea hasta que el primero termine
     # (commit/rollback) y libere el lock — recién ahí sigue, con el estado ya actualizado.
+    # populate_existing: quien llama suele tener este envío ya cargado en la sesión, y sin esto SQLAlchemy devuelve esa
+    # copia, con el estado de ANTES de esperar (un envío cancelado mientras tanto volvía a proponerse).
     envio = (
         db.query(models.Envio)
         .filter(models.Envio.id == envio_id)
         .with_for_update()
+        .populate_existing()
         .first()
     )
     if not envio:
@@ -149,7 +152,7 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
     # un envío distinto, no nos quedamos esperando por él — pasamos al siguiente disponible. Sin
     # esto, dos envíos distintos podrían terminar asignados al mismo repartidor (el problema
     # espejo del que se protege arriba, ahora del lado del repartidor en vez del envío).
-    repartidor = query.with_for_update(skip_locked=True).first()
+    repartidor = query.with_for_update(skip_locked=True).populate_existing().first()
 
     if not repartidor:
         # Entrega directa SOLO si: el peso se conoce (si no, ni siquiera se filtró por capacidad
@@ -250,7 +253,7 @@ def reofrecer_entregas_directas(db) -> int:
         # Con el envío bloqueado: si el agricultor justo lo marcó como entregado, ya no está en entrega directa y no se toca.
         envio = (db.query(models.Envio).filter(models.Envio.id == envio_id,
                                                models.Envio.estado == "pendiente_entrega_directa")
-                 .with_for_update().first())
+                 .with_for_update().populate_existing().first())
         if not envio:
             db.rollback()
             continue
@@ -286,14 +289,21 @@ def _repartidor_existe(db, repartidor_id) -> bool:
 def pasar_propuestas_sin_respuesta(db, ahora=None) -> int:
     """Las propuestas de envío que el repartidor no respondió a tiempo pasan al siguiente: queda anotado que no
     respondió (va al final de la fila para ese envío), se le libera si no tiene otro trabajo y se vuelve a buscar
-    repartidor. Las de antes de esta regla (sin fecha_propuesta) cuentan desde que se creó el envío."""
+    repartidor. Las de antes de esta regla (sin fecha_propuesta) cuentan desde que se creó el envío.
+    De a una: cada una se bloquea y se vuelve a comprobar recién al tocarla, porque el commit de la anterior suelta todas
+    las filas y mientras tanto otra réplica pudo pasarla, el repartidor aceptarla o el admin cancelarla. Devuelve cuántas
+    pasó."""
     ahora = ahora or datetime.utcnow()
     limite = ahora - timedelta(minutes=PLAZO_RESPUESTA_MINUTOS)
-    vencidas = (db.query(models.Envio)
-                .filter(models.Envio.estado == "propuesto",
-                        func.coalesce(models.Envio.fecha_propuesta, models.Envio.fecha_creacion) < limite)
-                .with_for_update(skip_locked=True).all())
-    for envio in vencidas:
+    sin_respuesta = (models.Envio.estado == "propuesto",
+                     func.coalesce(models.Envio.fecha_propuesta, models.Envio.fecha_creacion) < limite)
+    pasadas = 0
+    for (envio_id,) in db.query(models.Envio.id).filter(*sin_respuesta).order_by(models.Envio.fecha_creacion).all():
+        envio = (db.query(models.Envio).filter(models.Envio.id == envio_id, *sin_respuesta)
+                 .with_for_update(skip_locked=True).populate_existing().first())
+        if envio is None:
+            db.rollback()
+            continue
         # Si el repartidor ya no existe (se borró su cuenta) no hay a quién anotarle la falta de respuesta: la propuesta
         # pasa igual al siguiente. Sin esto, la clave foránea del rechazo tumbaba el ciclo entero y ninguna otra
         # propuesta vencida avanzaba.
@@ -309,6 +319,7 @@ def pasar_propuestas_sin_respuesta(db, ahora=None) -> int:
         envio.estado = "pendiente_asignacion"
         envio.repartidor_id = None
         db.commit()
-        print(f"[Transporte] Envío {envio.id}: sin respuesta del repartidor en {PLAZO_RESPUESTA_MINUTOS} min, se ofrece al siguiente")
-        proponer_envio_a_repartidor(envio.id, db)
-    return len(vencidas)
+        print(f"[Transporte] Envío {envio_id}: sin respuesta del repartidor en {PLAZO_RESPUESTA_MINUTOS} min, se ofrece al siguiente")
+        proponer_envio_a_repartidor(envio_id, db)
+        pasadas += 1
+    return pasadas

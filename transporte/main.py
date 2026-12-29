@@ -16,6 +16,7 @@ from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, F
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import bindparam, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
@@ -418,7 +419,8 @@ def rechazar_propuesta(envio_id: str, db: Session = Depends(get_db), usuario: di
     if not repartidor:
         raise HTTPException(status_code=404, detail="Aún no tienes un perfil de repartidor")
 
-    envio = db.query(models.Envio).filter(models.Envio.id == envio_id).first()
+    # Bloqueada, como al aceptar: si el admin la cancela a la vez, rechazarla no la revive.
+    envio = db.query(models.Envio).filter(models.Envio.id == envio_id).with_for_update().first()
     if not envio:
         raise HTTPException(status_code=404, detail="Envío no encontrado")
     if str(envio.repartidor_id) != str(repartidor.id):
@@ -472,11 +474,13 @@ def eliminar_envio(envio_id: str, db: Session = Depends(get_db), x_servicio_secr
     return {"mensaje": "Envío eliminado"}
 
 def _cerrar_viaje_si_termino(db: Session, viaje_id):
-    """Cuando el último envío de un viaje se entrega, el viaje se completa y el transportista queda libre."""
+    """Cuando el último envío de un viaje se entrega, el viaje se completa y el transportista queda libre. Uno cancelado
+    conserva su viaje_id, pero ya no hay nada que entregar: no cuenta."""
     viaje = db.query(models.Viaje).filter(models.Viaje.id == viaje_id).first()
     if not viaje:
         return
-    pendientes = db.query(models.Envio).filter(models.Envio.viaje_id == viaje_id, models.Envio.estado != "entregado").count()
+    pendientes = db.query(models.Envio).filter(models.Envio.viaje_id == viaje_id,
+                                               models.Envio.estado.notin_(("entregado", "cancelado"))).count()
     if pendientes:
         return
     viaje.estado = "completado"
@@ -1441,16 +1445,18 @@ def cancelar_envio_de_pedido(pedido_id: uuid.UUID, solo_revisar: bool = False, d
     dinero): el envío se cancela solo si todavía no salió, en un UPDATE condicional (WHERE estado IN cancelables): si el
     repartidor lo sacó justo antes, no se cancela (409) y Pedidos no devuelve nada. Las transiciones del repartidor
     bloquean la fila y no pisan un envío cancelado. Con solo_revisar=true no cambia nada, solo dice si se puede. Libera
-    al repartidor que lo tenía propuesto o asignado y saca sus sacos del camión. Repetirlo no hace nada."""
+    al repartidor que lo tenía propuesto o asignado y saca sus sacos del camión. Repetirlo no hace nada.
+    Si el pedido todavía no tiene envío, deja uno cancelado (_dejar_envio_cancelado)."""
     previo = db.query(models.Envio.id, models.Envio.estado).filter(models.Envio.pedido_id == pedido_id).first()
-    if not previo or previo.estado == "cancelado":
-        db.rollback()
-        return {"envio_id": str(previo.id) if previo else None, "estado": previo.estado if previo else None, "cancelable": True}
     if solo_revisar:
         db.rollback()
-        if previo.estado not in ESTADOS_ENVIO_CANCELABLES:
+        if previo and previo.estado not in (*ESTADOS_ENVIO_CANCELABLES, "cancelado"):
             raise HTTPException(status_code=409, detail=_ya_salio(previo.estado))
-        return {"envio_id": str(previo.id), "estado": previo.estado, "cancelable": True}
+        return {"envio_id": str(previo.id) if previo else None, "estado": previo.estado if previo else None, "cancelable": True}
+    if previo is None:
+        nuevo_id = _dejar_envio_cancelado(db, pedido_id)
+        if nuevo_id:
+            return {"envio_id": str(nuevo_id), "estado": "cancelado", "cancelable": True}
     cancelado = db.execute(text(
         "UPDATE envios e SET estado = 'cancelado' "
         "FROM (SELECT id, estado AS anterior FROM envios WHERE pedido_id = :pedido FOR UPDATE) v "
@@ -1460,10 +1466,10 @@ def cancelar_envio_de_pedido(pedido_id: uuid.UUID, solo_revisar: bool = False, d
         {"pedido": pedido_id, "cancelables": list(ESTADOS_ENVIO_CANCELABLES)}).first()
     if cancelado is None:
         db.rollback()
-        actual = db.query(models.Envio.estado).filter(models.Envio.pedido_id == pedido_id).scalar()
-        if actual == "cancelado":
-            return {"envio_id": str(previo.id), "estado": "cancelado", "cancelable": True}
-        raise HTTPException(status_code=409, detail=_ya_salio(actual))
+        actual = db.query(models.Envio.id, models.Envio.estado).filter(models.Envio.pedido_id == pedido_id).first()
+        if actual.estado == "cancelado":
+            return {"envio_id": str(actual.id), "estado": "cancelado", "cancelable": True}
+        raise HTTPException(status_code=409, detail=_ya_salio(actual.estado))
     repartidor_id = cancelado.repartidor_id if cancelado.anterior in ("propuesto", "asignado") else None
     viaje = (db.query(models.Viaje).filter(models.Viaje.id == cancelado.viaje_id).with_for_update().first()
              if cancelado.viaje_id else None)
@@ -1477,6 +1483,17 @@ def cancelar_envio_de_pedido(pedido_id: uuid.UUID, solo_revisar: bool = False, d
     if repartidor_id:
         intentar_resolver_envio_huerfano(db)
     return {"envio_id": str(cancelado.id), "estado": "cancelado", "cancelable": True}
+
+
+def _dejar_envio_cancelado(db: Session, pedido_id):
+    """El pedido se cancela antes de tener envío: el pago_confirmado que lo crea todavía está en la cola. Se deja uno ya
+    cancelado para que ese mensaje, cuando llegue, no cree uno para un pedido cancelado (crear_envio_si_falta no toca un
+    envío que ya existe, y el índice único de envios.pedido_id no deja crear otro). Devuelve su id, o None si el envío
+    nació justo antes: ese se cancela por el camino de siempre."""
+    nuevo_id = db.execute(insert(models.Envio).values(pedido_id=pedido_id, estado="cancelado")
+                          .on_conflict_do_nothing().returning(models.Envio.id)).scalar()
+    db.commit()
+    return nuevo_id
 
 
 def _ya_salio(estado: str) -> str:

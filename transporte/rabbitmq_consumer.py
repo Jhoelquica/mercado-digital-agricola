@@ -65,6 +65,14 @@ def crear_envio_si_falta(pedido_id, adelanto=False):
                 print(f"[Transporte] Otra entrega del mismo pago creó el envío del pedido {pedido_id} a la vez: lo sigue ella")
                 return None
         if envio.modalidad_envio == "camion":
+            # Bloqueado y vuelto a comprobar: el admin pudo cancelarlo justo después de creado, u otra entrega del mismo
+            # pago ya lo subió.
+            envio = (db.query(models.Envio).filter(models.Envio.id == envio.id, models.Envio.estado == "pendiente")
+                     .with_for_update().populate_existing().first())
+            if envio is None:
+                db.rollback()
+                logger.info("Pedido %s: su envío en camión cambió mientras se creaba; no se toca", pedido_id)
+                return None
             envio.estado = "esperando_camion"
             if pedido:
                 logica_viajes.sumar_a_viaje(db, envio, pedido)

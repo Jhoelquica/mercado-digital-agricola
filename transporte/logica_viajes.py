@@ -91,16 +91,20 @@ def resumen_de_viaje(db, viaje) -> dict:
 def asignar_envios_de_camion_sin_viaje(db, obtener_pedido) -> int:
     """Red de seguridad del job periódico: envíos en camión que no se pudieron subir a un viaje (Pedidos no respondió
     al crearlos). Devuelve cuántos subió."""
-    sueltos = (
-        db.query(models.Envio)
-        .filter(models.Envio.modalidad_envio == "camion", models.Envio.viaje_id.is_(None),
-                models.Envio.estado == "esperando_camion")
-        .all()
-    )
+    sin_viaje = (models.Envio.modalidad_envio == "camion", models.Envio.viaje_id.is_(None),
+                 models.Envio.estado == "esperando_camion")
     subidos = 0
-    for envio in sueltos:
-        pedido = obtener_pedido(envio.pedido_id)
-        if pedido and sumar_a_viaje(db, envio, pedido):
+    for envio_id, pedido_id in db.query(models.Envio.id, models.Envio.pedido_id).filter(*sin_viaje).all():
+        db.rollback()  # no se espera a Pedidos con la transacción abierta
+        pedido = obtener_pedido(pedido_id)
+        if not pedido:
+            continue
+        # Bloqueado y vuelto a comprobar: mientras Pedidos respondía, el admin pudo cancelarlo u otra réplica subirlo.
+        envio = (db.query(models.Envio).filter(models.Envio.id == envio_id, *sin_viaje)
+                 .with_for_update(skip_locked=True).populate_existing().first())
+        if envio and sumar_a_viaje(db, envio, pedido):
             db.commit()
             subidos += 1
+        else:
+            db.rollback()
     return subidos
