@@ -147,6 +147,13 @@ def _procesar_mensaje(ch, method, properties, body):
             logica_recojos.cerrar_por_llegada(db, datos["producto_id"], datos.get("envio_almacen_id"))
         finally:
             db.close()
+    elif datos.get("evento") == logica_recojos.ENVIO_BAJADO:
+        # Productos bajó un envío que no tenía recojo: si justo se pidió uno, lleva la cantidad de antes.
+        db = SessionLocal()
+        try:
+            logica_recojos.seguir_envio_bajado(db, datos)
+        finally:
+            db.close()
 
     ch.basic_ack(delivery_tag=method.delivery_tag)
 

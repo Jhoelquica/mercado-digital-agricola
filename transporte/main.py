@@ -38,6 +38,7 @@ import re
 import entrega_agricultor
 import logica_viajes
 import logica_recojos
+from comun.unidades import con_unidad
 import trabajos
 from logica_repartidores import proponer_envio_a_repartidor, intentar_resolver_envio_huerfano, PLAZO_RESPUESTA_MINUTOS, tiene_otro_trabajo
 from logica_repartidores import reofrecer_entregas_directas
@@ -1227,7 +1228,7 @@ def cotizar_recojo(producto_id: uuid.UUID, latitud: float, longitud: float, db: 
     """Cuánto costaría que un repartidor recoja en ese punto lo que manda al almacén (se le descuenta al agricultor al
     venderlo). hay_vehiculo (H8): si ningún vehículo registrado carga el peso, el agricultor lo sabe ANTES de pedirlo (el
     admin tendrá que contratar uno y le dirá el flete)."""
-    envio = logica_recojos.pedir_envio_en_camino(producto_id, credenciales.credentials)
+    envio = logica_recojos.lo_que_manda(db, producto_id, credenciales.credentials)
     peso = _peso_conocido(envio)
     return {**logica_recojos.cotizar(latitud, longitud, peso), "hay_vehiculo": logica_recojos.hay_vehiculo_para(db, peso),
             "sacos": logica_recojos.sacos_de(envio, peso)}
@@ -1237,7 +1238,7 @@ def cotizar_recojo(producto_id: uuid.UUID, latitud: float, longitud: float, db: 
 def pedir_recojo(datos: RecojoCrear, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor")),
                  credenciales: HTTPAuthorizationCredentials = Depends(security)):
     """Cómo llega al almacén lo que mandó de esa cosecha (su envío en camino): lo lleva él o lo recoge un repartidor."""
-    envio = logica_recojos.pedir_envio_en_camino(datos.producto_id, credenciales.credentials)
+    envio = logica_recojos.lo_que_manda(db, datos.producto_id, credenciales.credentials)
     ya_tiene = HTTPException(status_code=409, detail="Esta cosecha ya tiene cómo llegar al almacén. Anúlalo primero si quieres cambiarlo.")
     if logica_recojos.en_curso_de(db, envio):
         raise ya_tiene
@@ -1299,10 +1300,27 @@ def mis_recojos(db: Session = Depends(get_db), usuario: dict = Depends(requiere_
     return [logica_recojos.recojo_para_mostrar(db, r) for r in recojos]
 
 
+@app.get("/recojos/en-curso")
+def hay_recojo_en_curso(producto_id: uuid.UUID, envio_almacen_id: uuid.UUID, db: Session = Depends(get_db),
+                        usuario: dict = Depends(requiere_rol("productor"))):
+    """Si ese envío al almacén ya tiene cómo llegar. Lo pregunta Productos, con el token del agricultor, antes de bajar un
+    envío por su cuenta: si tiene recojo, la orden es de Transporte."""
+    envio = {"producto_id": producto_id, "envio_almacen_id": envio_almacen_id}
+    return {"en_curso": logica_recojos.en_curso_de(db, envio) is not None}
+
+
 def _recojo_o_404(db: Session, recojo_id) -> models.Recojo:
-    recojo = db.query(models.Recojo).filter(models.Recojo.id == recojo_id).with_for_update().first()
+    """Con su fila tomada, y como está ahora aunque esta sesión ya la hubiera leído."""
+    recojo = db.query(models.Recojo).filter(models.Recojo.id == recojo_id).with_for_update().populate_existing().first()
     if not recojo:
         raise HTTPException(status_code=404, detail="Recojo no encontrado")
+    return recojo
+
+
+def _recojo_del_agricultor(db: Session, recojo_id, productor: dict) -> models.Recojo:
+    recojo = _recojo_o_404(db, recojo_id)
+    if str(recojo.productor_id) != str(productor["id"]):
+        raise HTTPException(status_code=403, detail="Este recojo no es tuyo")
     return recojo
 
 
@@ -1310,26 +1328,65 @@ def _recojo_o_404(db: Session, recojo_id) -> models.Recojo:
 def cancelar_recojo(recojo_id: uuid.UUID, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("productor")),
                     credenciales: HTTPAuthorizationCredentials = Depends(security)):
     productor = _resolver_productor_autenticado(credenciales.credentials)
-    recojo = _recojo_o_404(db, recojo_id)
-    if str(recojo.productor_id) != str(productor["id"]):
-        raise HTTPException(status_code=403, detail="Este recojo no es tuyo")
+    recojo = _recojo_del_agricultor(db, recojo_id, productor)
     if recojo.estado not in logica_recojos.ESTADOS_CANCELABLES:
         raise HTTPException(status_code=409, detail="El repartidor ya recogió tu cosecha: ya no se puede anular.")
-    liberado = recojo.repartidor_id if recojo.estado in ("propuesto", "asignado") else None
-    logica_recojos.liberar_repartidor(db, liberado)
-    contratado_en_camino = logica_recojos.es_contratado(recojo) and recojo.estado == "asignado"
-    recojo.estado = "cancelado"
-    recojo.motivo_cancelacion = "Lo anuló el agricultor."
-    if contratado_en_camino:
-        # H8: el conductor contratado no tiene la app: el admin tiene que avisarle que ya no vaya.
-        logica_recojos.avisar_a_los_admins(db, {
-            "evento": "recojo_anulado_contratado", "recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id),
-            "producto_nombre": recojo.producto_nombre, "transportista_nombre": recojo.transportista_nombre,
-            "transportista_telefono": recojo.transportista_telefono,
-        })
+    liberado = logica_recojos.anular(db, recojo, logica_recojos.LO_ANULO)
     db.commit()
     if liberado:
         intentar_resolver_envio_huerfano(db)
+    return logica_recojos.recojo_para_mostrar(db, recojo)
+
+
+class RecojoBajar(BaseModel):
+    cantidad: int = Field(ge=0)  # lo que manda ahora, en la unidad del producto; 0: ya no manda nada
+
+
+def _recojo_que_se_puede_bajar(db: Session, recojo_id, productor: dict, cantidad: int) -> models.Recojo:
+    """Con su fila tomada. Uno que ya lleva esa cantidad pasa: es una orden repetida."""
+    recojo = _recojo_del_agricultor(db, recojo_id, productor)
+    if logica_recojos.ya_estaba_bajado(recojo, cantidad) or recojo.estado in logica_recojos.ESTADOS_CANCELABLES:
+        return recojo
+    if recojo.estado in logica_recojos.ESTADOS_EN_CURSO:
+        raise HTTPException(status_code=409, detail="Ya recogieron tu cosecha: ya no puedes bajar lo que mandas.")
+    raise HTTPException(status_code=409, detail="Este recojo ya no está en curso. Actualiza la página.")
+
+
+@app.post("/recojos/{recojo_id}/bajar")
+def bajar_lo_que_mando(recojo_id: uuid.UUID, datos: RecojoBajar, db: Session = Depends(get_db),
+                       usuario: dict = Depends(requiere_rol("productor")),
+                       credenciales: HTTPAuthorizationCredentials = Depends(security)):
+    """«Bajar lo que mando al almacén» (decisiones del 2026-12-21): mientras la cosecha la tenga él, el agricultor puede
+    mandar menos. Se puede hasta que la recojan (la misma ventana que para anular el recojo) o, si la lleva él, hasta que el
+    admin confirme la llegada. Con 0 se anulan el envío y su recojo. Los sin recojo los baja Productos.
+    La fila del recojo se bloquea recién al final: lo que pesa y lo que cuesta ahora se pregunta antes, sin filas tomadas, y
+    marcarlo «recogido» a la vez se turna con esto (quien llega segundo ve lo que hizo el primero)."""
+    productor = _resolver_productor_autenticado(credenciales.credentials)
+    recojo = _recojo_que_se_puede_bajar(db, recojo_id, productor, datos.cantidad)
+    if logica_recojos.ya_estaba_bajado(recojo, datos.cantidad):
+        return logica_recojos.recojo_para_mostrar(db, recojo)
+    db.expunge(recojo)  # como está ahora, para calcular; lo que sigue espera a otros servicios sin nada tomado
+    db.rollback()
+    envio = logica_recojos.pedir_envio_en_camino(recojo.producto_id, credenciales.credentials)
+    if envio["envio_almacen_id"] is None or str(recojo.envio_almacen_id or envio["envio_almacen_id"]) != envio["envio_almacen_id"]:
+        raise HTTPException(status_code=409, detail="Ese envío ya no está en camino al almacén. Actualiza la página.")
+    campos = logica_recojos.recalcular(recojo, envio, datos.cantidad)
+
+    recojo = _recojo_que_se_puede_bajar(db, recojo_id, productor, datos.cantidad)
+    if logica_recojos.ya_estaba_bajado(recojo, datos.cantidad):
+        return logica_recojos.recojo_para_mostrar(db, recojo)
+    manda = recojo.cantidad if recojo.cantidad is not None else envio["cantidad"]
+    if datos.cantidad > manda:
+        raise HTTPException(status_code=422, detail=f"Solo puedes bajar lo que mandas (ahora, {con_unidad(manda, envio['unidad_medida'])}). "
+                                                    f"Para mandar más, haz otro envío cuando este llegue.")
+    recojo.envio_almacen_id = envio["envio_almacen_id"]  # los recojos de antes no lo guardaban
+    liberado = logica_recojos.bajar(db, recojo, datos.cantidad, envio, campos)
+    logica_recojos.publicar_que_bajo(db, recojo)
+    db.commit()
+    if liberado:
+        intentar_resolver_envio_huerfano(db)
+    elif recojo.estado == "pendiente_asignacion":  # con menos peso, quizá ahora sí hay quién lo cargue
+        logica_recojos.proponer_recojo(db, recojo.id)
     return logica_recojos.recojo_para_mostrar(db, recojo)
 
 
@@ -1426,9 +1483,12 @@ def contratar_transporte(recojo_id: uuid.UUID, datos: TransporteContratado, db: 
                          usuario: dict = Depends(requiere_rol("admin"))):
     """El admin asigna el camión que consiguió: el recojo queda "asignado" (sin repartidor de la app), con el flete
     acordado como costo, y el agricultor recibe quién va, cuándo y cuánto cuesta (si no está de acuerdo, puede anularlo
-    antes de que lo recojan). Si estaba ofrecido a un repartidor que no respondió, se le libera."""
+    antes de que lo recojan). Si estaba ofrecido a un repartidor que no respondió, se le libera.
+    Uno ya contratado se puede acordar de nuevo hasta que la recojan (el agricultor bajó lo que manda, cambió el conductor
+    o el día): el agricultor recibe otra vez cómo quedó."""
     recojo = _recojo_o_404(db, recojo_id)
-    if recojo.modalidad != "repartidor" or recojo.estado not in ("pendiente_asignacion", "propuesto"):
+    se_acuerda_de_nuevo = logica_recojos.es_contratado(recojo) and recojo.estado == "asignado"
+    if recojo.modalidad != "repartidor" or (recojo.estado not in ("pendiente_asignacion", "propuesto") and not se_acuerda_de_nuevo):
         raise HTTPException(status_code=409, detail="Este recojo ya tiene quién lo recoja o ya no está en curso. Actualiza la lista.")
     telefono = re.sub(r"\D", "", datos.telefono)
     if not re.fullmatch(r"9\d{8}", telefono):

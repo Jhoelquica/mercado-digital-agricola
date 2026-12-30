@@ -111,13 +111,21 @@ def _como_repartidor(repartidor):
     main.app.dependency_overrides[verificar_token] = lambda: {"sub": str(repartidor.usuario_id), "rol": "repartidor"}
 
 
-def _llega_al_almacen(mundo, envio_almacen_id=None):
-    """El admin pesó en el almacén ese envío (el que viaja ahora, si no se dice otro)."""
-    aviso = {"evento": "llegada_almacen", "producto_id": mundo["producto_id"], "cantidad_recibida": 400,
-             "envio_almacen_id": envio_almacen_id or mundo["envio"]["envio_almacen_id"]}
+def _llega_de_productos(aviso):
     canal = MagicMock()
     rabbitmq_consumer._procesar_mensaje(canal, MagicMock(), None, json.dumps(aviso).encode())
     canal.basic_ack.assert_called_once()
+
+
+def _llega_al_almacen(mundo, envio_almacen_id=None):
+    """El admin pesó en el almacén ese envío (el que viaja ahora, si no se dice otro)."""
+    _llega_de_productos({"evento": "llegada_almacen", "producto_id": mundo["producto_id"], "cantidad_recibida": 400,
+                         "envio_almacen_id": envio_almacen_id or mundo["envio"]["envio_almacen_id"]})
+
+
+def _aviso_de_anulado(recojo_id, mundo, repartidor, motivo):
+    return {"evento": "recojo_anulado", "recojo_id": recojo_id, "producto_id": mundo["producto_id"],
+            "usuario_id": str(repartidor.usuario_id), "producto_nombre": "Papa amarilla QA", "motivo": motivo}
 
 
 def test_el_recojo_se_propone_al_repartidor_mas_chico_que_carga_el_peso(mundo):
@@ -202,6 +210,7 @@ def test_el_agricultor_anula_antes_de_que_lo_recojan_y_libera_al_repartidor(mund
     _como(str(uuid.uuid4()), "productor")
     assert client.post(f"/recojos/{recojo_id}/cancelar").json()["estado"] == "cancelado"
     assert _disponibilidad(repartidor.id) == "disponible"
+    assert mundo["avisos"] == [_aviso_de_anulado(recojo_id, mundo, repartidor, "Lo anuló el agricultor.")]
 
     otro = _pedir(mundo).json()["id"]  # anulado, ya puede pedir otro
     _como_repartidor(repartidor)
@@ -220,7 +229,9 @@ def test_si_la_cosecha_llega_antes_de_recogerla_el_recojo_se_anula_sin_cobrar(mu
     fila = _fila(recojo_id)
     assert fila.estado == "cancelado" and "antes de que la recogieran" in fila.motivo_cancelacion
     assert _disponibilidad(repartidor.id) == "disponible" and mundo["liquidados"] == []
-    assert [a["estado"] for a in mundo["avisos"]] == ["cancelado"]
+    al_repartidor, al_agricultor = mundo["avisos"]
+    assert al_repartidor == _aviso_de_anulado(recojo_id, mundo, repartidor, fila.motivo_cancelacion)
+    assert (al_agricultor["usuario_id"], al_agricultor["estado"]) == (AGRICULTOR, "cancelado")
 
 
 def test_si_la_lleva_el_agricultor_dice_cuando_y_no_cuesta_nada(mundo):
@@ -315,7 +326,6 @@ def test_el_admin_contrata_un_camion_y_el_recojo_se_completa_al_pesarlo(mundo):
     recojo = resp.json()
     assert (recojo["estado"], recojo["costo"], recojo["repartidor"]) == ("asignado", 350.0, None)
     assert recojo["transporte_contratado"]["placa"] == "ABC-123" and recojo["transporte_contratado"]["telefono"] == "987654321"
-    assert contratar().status_code == 409  # ya tiene quién lo recoja
     aviso = mundo["avisos"][-1]
     assert (aviso["estado"], aviso["contratado"], aviso["repartidor_nombre"], aviso["transportista_placa"], aviso["costo"]) == (
         "asignado", True, "Juan Quispe", "ABC-123", 350.0)
@@ -343,6 +353,16 @@ def test_si_el_agricultor_anula_el_camion_contratado_se_avisa_a_los_admins(mundo
     assert client.post(f"/recojos/{recojo_id}/cancelar").json()["estado"] == "cancelado"
     [aviso] = [a for a in mundo["avisos"] if a["evento"] == "recojo_anulado_contratado"]
     assert (aviso["transportista_nombre"], aviso["transportista_telefono"]) == ("Juan Quispe", "987654321")
+
+
+def test_el_que_ya_acepto_un_repartidor_no_se_contrata(mundo):
+    repartidor = _repartidor(1000)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    _como(str(uuid.uuid4()), "admin")
+    assert client.post(f"/recojos/{recojo_id}/transporte-contratado", json=_camion(400)).status_code == 409
+    assert _fila(recojo_id).repartidor_id == repartidor.id
 
 
 def test_un_recojo_ofrecido_a_un_repartidor_tambien_se_puede_contratar_y_lo_libera(mundo):
@@ -537,3 +557,295 @@ def test_el_indice_de_los_recojos_se_crea_en_una_base_de_antes():
     assert migraciones.asegurar_indice_unico_de_recojos(main.engine) is True
     assert migraciones.asegurar_indice_unico_de_recojos(main.engine) is True  # repetirlo no hace nada
     assert existe() == 1
+
+
+# ============ «Bajar lo que mando al almacén», mientras la cosecha la tenga él ============
+
+@pytest.fixture
+def con_tarifa(mundo, monkeypatch):
+    """Recoger 1 kg cuesta 10 céntimos: el costo cambia con el peso."""
+    monkeypatch.setattr(logica_recojos, "cotizar", lambda lat, lng, peso: {"distancia_km": 6.5, "peso_kg": peso, "total": peso / 10})
+    return mundo
+
+
+def _bajar(recojo_id, cantidad, usuario_id=AGRICULTOR):
+    _como(usuario_id, "productor")
+    return client.post(f"/recojos/{recojo_id}/bajar", json={"cantidad": cantidad})
+
+
+def _avisos(mundo, evento):
+    return [a for a in mundo["avisos"] if a["evento"] == evento]
+
+
+def _lo_que_se_le_dijo_a_productos(mundo):
+    """Las cantidades de envio_almacen_bajado, en orden (la hora de cada una es la del momento)."""
+    bajados = _avisos(mundo, "envio_almacen_bajado")
+    for bajado in bajados:
+        assert set(bajado) == {"evento", "envio_almacen_id", "producto_id", "cantidad", "bajado_en"}
+        assert (bajado["envio_almacen_id"], bajado["producto_id"]) == (mundo["envio"]["envio_almacen_id"], mundo["producto_id"])
+        assert abs((datetime.utcnow() - datetime.fromisoformat(bajado["bajado_en"])).total_seconds()) < 60
+    return [bajado["cantidad"] for bajado in bajados]
+
+
+def test_bajar_recalcula_el_recojo_y_avisa_al_repartidor(con_tarifa):
+    mundo = con_tarifa
+    mundo["envio"]["unidades_alternativas"] = [{"unidad": "saco", "factor_a_base": 50}]
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    for paso in ("propuesto", "asignado"):  # antes y después de aceptarlo
+        recojo = _bajar(recojo_id, 300 if paso == "propuesto" else 120).json()
+        assert recojo["estado"] == paso and recojo["repartidor"]["id"] == str(repartidor.id)
+        if paso == "propuesto":
+            assert (recojo["cantidad"], recojo["peso_kg"], recojo["sacos"], recojo["costo"]) == (300, 300.0, 6, 30.0)
+            _como_repartidor(repartidor)
+            assert client.post(f"/recojos/{recojo_id}/aceptar").json()["costo"] == 30.0
+    assert (recojo["cantidad"], recojo["peso_kg"], recojo["sacos"], recojo["costo"]) == (120, 120.0, 3, 12.0)
+
+    comun = {"evento": "recojo_bajado", "recojo_id": recojo_id, "producto_id": mundo["producto_id"],
+             "usuario_id": str(repartidor.usuario_id), "producto_nombre": "Papa amarilla QA", "unidad_medida": "kg"}
+    assert _avisos(mundo, "recojo_bajado") == [
+        {**comun, "cantidad_antes": 400, "cantidad": 300, "peso_kg": 300.0, "sacos": 6},
+        {**comun, "cantidad_antes": 300, "cantidad": 120, "peso_kg": 120.0, "sacos": 3}]
+    assert _lo_que_se_le_dijo_a_productos(mundo) == [300, 120]  # la cantidad nueva, no la diferencia
+
+
+def test_despues_de_recogida_ya_no_se_baja(con_tarifa):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    for paso in ("recogido", "en-almacen"):
+        _como_repartidor(repartidor)
+        assert client.post(f"/recojos/{recojo_id}/{paso}").status_code == 200
+        for cantidad in (300, 0):
+            resp = _bajar(recojo_id, cantidad)
+            assert (resp.status_code, resp.json()["detail"]) == (409, "Ya recogieron tu cosecha: ya no puedes bajar lo que mandas.")
+    assert (_fila(recojo_id).cantidad, _lo_que_se_le_dijo_a_productos(mundo)) == (400, [])
+
+
+def test_bajar_a_cero_anula_el_recojo_libera_al_repartidor_y_le_avisa(con_tarifa):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    for _ in range(2):  # la segunda es la misma orden repetida: contesta igual y no avisa de nuevo
+        resp = _bajar(recojo_id, 0)
+        assert (resp.status_code, resp.json()["estado"], resp.json()["cantidad"]) == (200, "cancelado", 0)
+    motivo = "El agricultor ya no manda esta cosecha al almacén."
+    assert _fila(recojo_id).motivo_cancelacion == motivo and _disponibilidad(repartidor.id) == "disponible"
+    assert _avisos(mundo, "recojo_anulado") == [_aviso_de_anulado(recojo_id, mundo, repartidor, motivo)]
+    assert _lo_que_se_le_dijo_a_productos(mundo) == [0]
+    main.intentar_resolver_envio_huerfano.assert_called_once()  # el repartidor quedó libre: puede tomar otro trabajo
+
+    # Productos se entera unos segundos después y todavía contesta 400: pedir otro recojo ya no vale.
+    for resp in (_pedir(mundo), client.get(f"/recojos/cotizacion?producto_id={mundo['producto_id']}&latitud=-13.1&longitud=-74.25")):
+        assert (resp.status_code, resp.json()["detail"]) == (409, "No tienes nada de esta cosecha en camino al almacén.")
+    assert _bajar(recojo_id, 100).status_code == 409
+
+
+def test_un_recojo_nuevo_del_mismo_envio_lleva_lo_que_ya_se_bajo(con_tarifa):
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+    assert _bajar(recojo_id, 250).status_code == 200
+    assert client.post(f"/recojos/{recojo_id}/cancelar").status_code == 200
+    otro = _pedir(mundo).json()  # Productos todavía contesta 400
+    assert (otro["cantidad"], otro["peso_kg"], otro["costo"]) == (250, 250.0, 25.0)
+
+
+def test_si_la_lleva_el_puede_bajar_hasta_que_llegue(con_tarifa):
+    mundo = con_tarifa
+    manana = (datetime.utcnow() + timedelta(days=1)).replace(microsecond=0).isoformat()
+    recojo_id = _pedir(mundo, modalidad="productor", fecha_estimada=manana).json()["id"]
+    for cantidad in (350, 90):
+        recojo = _bajar(recojo_id, cantidad).json()
+        assert (recojo["estado"], recojo["cantidad"], recojo["costo"], recojo["peso_kg"]) == ("en_camino", cantidad, None, None)
+    assert [a["evento"] for a in mundo["avisos"]] == ["envio_almacen_bajado"] * 2  # no hay a quién más avisarle
+    assert _lo_que_se_le_dijo_a_productos(mundo) == [350, 90]
+    _llega_al_almacen(mundo)
+    resp = _bajar(recojo_id, 50)
+    assert (resp.status_code, resp.json()["detail"]) == (409, "Este recojo ya no está en curso. Actualiza la página.")
+
+
+def test_con_camion_contratado_se_avisa_a_los_admins_y_se_acuerda_de_nuevo(mundo, monkeypatch):
+    peso = _mas_pesado_que_todo_vehiculo(mundo)
+    recojo_id = _pedir(mundo).json()["id"]
+    contratar = lambda **c: client.post(f"/recojos/{recojo_id}/transporte-contratado", json=_camion(peso, **c))
+    _como(str(uuid.uuid4()), "admin")
+    assert contratar().status_code == 200
+    monkeypatch.setattr(logica_recojos, "cotizar", lambda *a: pytest.fail("el flete lo acuerda el admin: no se cotiza"))
+
+    recojo = _bajar(recojo_id, 1000).json()
+    assert (recojo["estado"], recojo["cantidad"], recojo["peso_kg"], recojo["sacos"], recojo["costo"]) == ("asignado", 1000, 1000.0, 20, 350.0)
+    assert _avisos(mundo, "recojo_bajado_contratado") == [{
+        "evento": "recojo_bajado_contratado", "recojo_id": recojo_id, "producto_id": mundo["producto_id"],
+        "producto_nombre": "Papa amarilla QA", "transportista_nombre": "Juan Quispe", "transportista_telefono": "987654321",
+        "flete": 350.0, "cantidad_antes": peso, "cantidad": 1000, "unidad_medida": "kg", "peso_kg": 1000.0, "sacos": 20}]
+    assert _avisos(mundo, "recojo_bajado") == []
+
+    _como(str(uuid.uuid4()), "admin")
+    resp = contratar(flete=220, capacidad_kg=1200, capacidad_sacos=None)  # el mismo conductor, con el flete nuevo
+    assert (resp.status_code, resp.json()["costo"], resp.json()["estado"]) == (200, 220.0, "asignado")
+    al_agricultor = _avisos(mundo, "recojo_actualizado")[-1]
+    assert (al_agricultor["usuario_id"], al_agricultor["costo"]) == (AGRICULTOR, 220.0)
+    assert client.post(f"/recojos/{recojo_id}/recogido-contratado").status_code == 200
+    assert contratar(flete=100).status_code == 409
+    assert _bajar(recojo_id, 500).status_code == 409
+
+
+def test_bajar_a_cero_con_camion_contratado_avisa_a_los_admins(mundo):
+    peso = _mas_pesado_que_todo_vehiculo(mundo)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como(str(uuid.uuid4()), "admin")
+    client.post(f"/recojos/{recojo_id}/transporte-contratado", json=_camion(peso))
+    assert _bajar(recojo_id, 0).json()["estado"] == "cancelado"
+    [aviso] = _avisos(mundo, "recojo_anulado_contratado")
+    assert aviso["transportista_nombre"] == "Juan Quispe" and _avisos(mundo, "recojo_bajado_contratado") == []
+
+
+def test_solo_se_baja_y_solo_lo_suyo(con_tarifa, monkeypatch):
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+    antes = len(mundo["avisos"])
+    resp = _bajar(recojo_id, 401)
+    assert resp.status_code == 422 and "Solo puedes bajar lo que mandas (ahora, 400 kg)" in resp.json()["detail"]
+    assert _bajar(recojo_id, 400).status_code == 200  # ya son 400: no cambia nada
+    assert _bajar(recojo_id, -1).status_code == 422
+    assert _bajar(uuid.uuid4(), 100).status_code == 404
+    for rol in ("comprador", "repartidor", "admin"):
+        _como(str(uuid.uuid4()), rol)
+        assert client.post(f"/recojos/{recojo_id}/bajar", json={"cantidad": 100}).status_code == 403
+    monkeypatch.setattr(main, "_resolver_productor_autenticado", lambda token: {"id": str(uuid.uuid4())})
+    assert _bajar(recojo_id, 100).status_code == 403
+    assert _fila(recojo_id).cantidad == 400 and len(mundo["avisos"]) == antes
+
+
+def test_no_se_baja_un_envio_que_ya_llego(con_tarifa):
+    # El admin ya confirmó la llegada en Productos y su aviso todavía no se procesó aquí.
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+    el_suyo = mundo["envio"]
+    mundo["envio"] = None
+    assert _bajar(recojo_id, 100).status_code == 409
+    mundo["envio"] = {**el_suyo, "envio_almacen_id": str(uuid.uuid4())}  # y ya mandó otro
+    resp = _bajar(recojo_id, 0)
+    assert (resp.status_code, resp.json()["detail"]) == (409, "Ese envío ya no está en camino al almacén. Actualiza la página.")
+    assert (_fila(recojo_id).cantidad, mundo["avisos"]) == (400, [])
+
+
+def test_con_menos_peso_se_le_ofrece_a_quien_si_lo_carga(con_tarifa):
+    mundo = con_tarifa
+    moto = _repartidor(60)
+    recojo_id = _pedir(mundo).json()["id"]
+    assert _fila(recojo_id).estado == "pendiente_asignacion"
+    recojo = _bajar(recojo_id, 50).json()
+    assert (recojo["estado"], recojo["repartidor"]["id"]) == ("propuesto", str(moto.id))
+    assert _avisos(mundo, "recojo_bajado") == []  # a quien se lo ofrecen recién no le bajó nada
+
+
+def test_si_lo_recogen_mientras_se_calcula_ya_no_se_baja(con_tarifa, monkeypatch):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+
+    def justo_lo_recogen(lat, lng, peso):
+        _como_repartidor(repartidor)
+        assert client.post(f"/recojos/{recojo_id}/recogido").status_code == 200
+        return {"distancia_km": 6.5, "total": peso / 10}
+
+    monkeypatch.setattr(logica_recojos, "cotizar", justo_lo_recogen)
+    assert _bajar(recojo_id, 300).status_code == 409
+    fila = _fila(recojo_id)
+    assert (fila.estado, fila.cantidad, float(fila.costo)) == ("recogido", 400, 40.0)
+    assert _lo_que_se_le_dijo_a_productos(mundo) == [] and _avisos(mundo, "recojo_bajado") == []
+
+
+@pytest.mark.parametrize("cantidad", [300, 0])
+def test_quien_marca_recogido_mientras_se_baja_espera_y_ve_lo_que_quedo(con_tarifa, monkeypatch, cantidad):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    publicar = logica_recojos.publicar_que_bajo
+    recogido = []
+
+    def con_la_fila_tomada(db, recojo):
+        def recoger():
+            sesion = main.SessionLocal()
+            try:
+                recogido.append(main.marcar_recogido(uuid.UUID(recojo_id), sesion, {"sub": str(repartidor.usuario_id), "rol": "repartidor"}))
+            except HTTPException as error:
+                recogido.append(error.status_code)
+            finally:
+                sesion.close()
+        hilo = threading.Thread(target=recoger)
+        hilo.start()
+        hilo.join(0.7)
+        assert hilo.is_alive()  # espera a que termine de bajar
+        mundo["hilo"] = hilo
+        publicar(db, recojo)
+
+    monkeypatch.setattr(logica_recojos, "publicar_que_bajo", con_la_fila_tomada)
+    assert _bajar(recojo_id, cantidad).status_code == 200
+    mundo["hilo"].join(10)
+    [recojo] = recogido
+    if cantidad:
+        assert (recojo["estado"], recojo["cantidad"], recojo["costo"]) == ("recogido", 300, 30.0)
+    else:  # ya no hay nada que recoger
+        assert recojo == 409
+    assert _fila(recojo_id).estado == ("recogido" if cantidad else "cancelado")
+
+
+def _bajado_en_productos(mundo, cantidad):
+    _llega_de_productos({**mundo["envio"], "evento": "envio_almacen_bajado", "cantidad": cantidad, "evento_id": str(uuid.uuid4())})
+
+
+def test_si_productos_lo_bajo_solo_y_justo_se_pidio_el_recojo_se_baja_tambien(con_tarifa):
+    # Productos preguntó, no había recojo y bajó el envío; entretanto se pidió uno con la cantidad de antes.
+    mundo = con_tarifa
+    _bajado_en_productos(mundo, 300)  # lo normal: sin recojo, no hay nada que hacer
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    for _ in range(2):  # repetido, no baja otra vez
+        _bajado_en_productos(mundo, 300)
+        fila = _fila(recojo_id)
+        assert (fila.estado, fila.cantidad, fila.peso_kg, float(fila.costo)) == ("propuesto", 300, 300.0, 30.0)
+    [aviso] = mundo["avisos"]  # a él, y nada más: Productos ya lo sabe
+    assert (aviso["evento"], aviso["usuario_id"], aviso["cantidad"]) == ("recojo_bajado", str(repartidor.usuario_id), 300)
+    _bajado_en_productos(mundo, 350)  # uno viejo, que llega tarde
+    assert _fila(recojo_id).cantidad == 300
+
+    _bajado_en_productos(mundo, 0)
+    assert _fila(recojo_id).estado == "cancelado" and _disponibilidad(repartidor.id) == "disponible"
+
+
+def test_si_productos_lo_bajo_solo_y_ya_lo_recogieron_no_se_toca(con_tarifa, caplog):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    client.post(f"/recojos/{recojo_id}/recogido")
+    _bajado_en_productos(mundo, 300)
+    assert (_fila(recojo_id).estado, _fila(recojo_id).cantidad) == ("recogido", 400)
+    assert "ya va en camino con más" in caplog.text
+
+
+def test_productos_pregunta_si_ese_envio_tiene_recojo(mundo):
+    def tiene(envio_almacen_id=None):
+        resp = client.get(f"/recojos/en-curso?producto_id={mundo['producto_id']}"
+                          f"&envio_almacen_id={envio_almacen_id or mundo['envio']['envio_almacen_id']}")
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+    _como(AGRICULTOR, "productor")
+    assert tiene() == {"en_curso": False}
+    recojo_id = _pedir(mundo).json()["id"]
+    assert (tiene(), tiene(uuid.uuid4())) == ({"en_curso": True}, {"en_curso": False})
+    client.post(f"/recojos/{recojo_id}/cancelar")
+    assert tiene() == {"en_curso": False}
+    _como(str(uuid.uuid4()), "comprador")
+    assert client.get(f"/recojos/en-curso?producto_id={mundo['producto_id']}&envio_almacen_id={uuid.uuid4()}").status_code == 403

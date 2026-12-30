@@ -51,7 +51,7 @@ CON_DOCUMENTOS = ("usuarios", "transporte")
 # Los que publican eventos: siempre por su bandeja de salida (comun/bandeja_salida.py).
 CON_BANDEJA_DE_SALIDA = ("productos", "pedidos", "transporte", "pagos")
 # Los que escriben cantidades con su unidad en un aviso, un mensaje o un bloque de la cadena.
-CON_UNIDADES = ("productores", "productos", "notificaciones")
+CON_UNIDADES = ("productores", "productos", "transporte", "notificaciones")
 # Los que leen el interruptor de la venta directa (comun/venta_directa.py).
 CON_VENTA_DIRECTA = ("productos", "pedidos")
 

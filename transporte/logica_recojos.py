@@ -13,6 +13,12 @@ Se completa recién cuando el admin pesa ese envío en el almacén (evento llega
 le liquida al repartidor y el agricultor queda debiendo el recojo, que Pagos le descuenta de sus siguientes ventas. Si la
 cosecha llega sin que nadie la haya recogido (el agricultor la trajo igual), el recojo se anula sin cobrar nada.
 
+«Bajar lo que mando al almacén» (2026-12-21): mientras la cosecha la tenga él, el agricultor puede mandar menos, o nada.
+Si el envío ya tiene recojo, la orden llega aquí, porque solo Transporte sabe si ya la recogieron: se recalcula el recojo
+y se publica envio_almacen_bajado con la cantidad NUEVA (no la diferencia, así un repetido no baja dos veces), que
+Productos sigue. Si no tiene recojo, el envío lo baja Productos solo y publica el mismo evento, por si justo alguien pidió
+el recojo con la cantidad de antes. Los dos lados solo bajan, nunca suben: los eventos se pueden cruzar sin deshacer nada.
+
 Transporte contratado (H8 de la validación con usuarios del 2026-10-13: 1600 kg de papa y solo una moto registrada): si
 ningún vehículo registrado carga el peso, se avisa a los admins y el agricultor lo sabe desde la cotización. El admin
 contrata un camión y lo asigna (conductor, celular, placa, capacidad en kg y sacos, día y hora, flete acordado): el
@@ -27,7 +33,7 @@ from datetime import datetime, timedelta
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, case, or_
+from sqlalchemy import and_, case, func, or_
 
 import models
 from eventos import registrar_evento
@@ -40,8 +46,12 @@ TRANSPORTE_A_PAGOS_SECRETO = os.getenv("TRANSPORTE_A_PAGOS_SECRETO") or sys.exit
 
 # Los que todavía están en curso: un envío no puede tener dos a la vez.
 ESTADOS_EN_CURSO = ("pendiente_asignacion", "propuesto", "asignado", "recogido", "en_almacen", "en_camino")
-# Hasta acá el agricultor puede anularlo (todavía nadie cargó su cosecha).
+# Hasta acá el agricultor puede anularlo, o mandar menos (todavía nadie cargó su cosecha).
 ESTADOS_CANCELABLES = ("pendiente_asignacion", "propuesto", "asignado", "en_camino")
+
+ENVIO_BAJADO = "envio_almacen_bajado"  # el evento con la cantidad nueva: lo publican Transporte y Productos
+LO_ANULO = "Lo anuló el agricultor."
+YA_NO_LO_MANDA = "El agricultor ya no manda esta cosecha al almacén."
 
 logger = logging.getLogger("transporte.recojos")
 
@@ -61,6 +71,17 @@ def pedir_envio_en_camino(producto_id, token: str) -> dict:
     if resp.status_code != 200:
         raise no_responde
     return resp.json()
+
+
+def lo_que_manda(db, producto_id, token: str) -> dict:
+    """pedir_envio_en_camino contando lo que ya se bajó aquí, que Productos sabe unos segundos después (por el evento). Un
+    envío nunca vuelve a subir: vale lo menos que haya llevado un recojo suyo."""
+    envio = pedir_envio_en_camino(producto_id, token)
+    menor = (db.query(func.min(models.Recojo.cantidad))
+             .filter(models.Recojo.envio_almacen_id == envio["envio_almacen_id"]).scalar() if envio["envio_almacen_id"] else None)
+    if menor == 0:
+        raise HTTPException(status_code=409, detail="No tienes nada de esta cosecha en camino al almacén.")
+    return envio if menor is None else {**envio, "cantidad": min(menor, envio["cantidad"])}
 
 
 def en_curso_de(db, envio: dict):
@@ -211,6 +232,111 @@ def avisar_a_los_admins(db, evento: dict) -> None:
     registrar_evento(db, evento["evento"], evento)
 
 
+def avisar_al_repartidor(db, recojo: models.Recojo, evento: str, **datos) -> None:
+    """Lo que cambió de un recojo que tiene un repartidor (aceptado o por responder). Va a la bandeja de salida: sale con
+    el commit de la transacción de `db`."""
+    repartidor = (db.query(models.Repartidor).filter(models.Repartidor.id == recojo.repartidor_id).first()
+                  if recojo.repartidor_id else None)
+    if repartidor is None:
+        return
+    registrar_evento(db, evento, {"recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id),
+                                  "usuario_id": str(repartidor.usuario_id), "producto_nombre": recojo.producto_nombre, **datos})
+
+
+def anular(db, recojo: models.Recojo, motivo: str):
+    """Anula un recojo que todavía nadie cargó, con su fila ya bloqueada: deja libre al repartidor y le avisa que ya no
+    vaya o, si el transporte es contratado, avisa a los admins (H8: ese conductor no tiene la app, se lo tienen que decir
+    ellos). Sin commit. Devuelve el repartidor que quedó libre, si había uno."""
+    liberado = recojo.repartidor_id if recojo.estado in ("propuesto", "asignado") else None
+    if liberado:
+        liberar_repartidor(db, liberado)
+        avisar_al_repartidor(db, recojo, "recojo_anulado", motivo=motivo)
+    if es_contratado(recojo) and recojo.estado == "asignado":
+        avisar_a_los_admins(db, {
+            "evento": "recojo_anulado_contratado", "recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id),
+            "producto_nombre": recojo.producto_nombre, "transportista_nombre": recojo.transportista_nombre,
+            "transportista_telefono": recojo.transportista_telefono,
+        })
+    recojo.estado = "cancelado"
+    recojo.motivo_cancelacion = motivo
+    return liberado
+
+
+def ya_estaba_bajado(recojo: models.Recojo, cantidad: int) -> bool:
+    """Si ya lleva esa cantidad (0: ya se anuló por eso): la orden es repetida y no hay nada que cambiar."""
+    en_eso = recojo.estado in ESTADOS_EN_CURSO or (cantidad == 0 and recojo.estado == "cancelado")
+    return en_eso and recojo.cantidad == cantidad
+
+
+def recalcular(recojo: models.Recojo, envio: dict, cantidad: int) -> dict:
+    """Los campos del recojo que cambian al llevar `cantidad`: cuánto pesa, cuántos sacos son y cuánto cuesta. El flete de
+    un transporte contratado no se toca: lo acuerda el admin. Espera a Pedidos: se llama sin filas tomadas."""
+    peso = peso_kg_de({**envio, "cantidad": cantidad})
+    if recojo.modalidad != "repartidor" or not peso:
+        return {}
+    campos = {"peso_kg": peso, "sacos": sacos_de(envio, peso)}
+    if not es_contratado(recojo):
+        cotizacion = cotizar(recojo.latitud, recojo.longitud, peso)
+        campos.update(costo=cotizacion["total"], distancia_km=cotizacion["distancia_km"])
+    return campos
+
+
+def bajar(db, recojo: models.Recojo, cantidad: int, envio: dict, campos: dict):
+    """El recojo pasa a llevar `cantidad`, menos que antes (campos: ver recalcular), con su fila ya bloqueada y sin commit.
+    Con 0 se anula. Avisa a quien iba a recogerla: el repartidor o, si es contratado, los admins, para que acuerden el flete
+    de nuevo. Devuelve el repartidor que quedó libre, si lo hubo."""
+    antes = recojo.cantidad if recojo.cantidad is not None else envio["cantidad"]
+    recojo.cantidad = cantidad
+    if cantidad == 0:
+        return anular(db, recojo, YA_NO_LO_MANDA)
+    contratado = es_contratado(recojo)
+    for campo, valor in campos.items():
+        if not (contratado and campo == "costo"):  # se pudo contratar mientras se cotizaba: vale el flete acordado
+            setattr(recojo, campo, valor)
+    carga = {"cantidad_antes": antes, "cantidad": cantidad, "unidad_medida": recojo.unidad_medida or envio["unidad_medida"],
+             "peso_kg": recojo.peso_kg, "sacos": recojo.sacos}
+    if contratado:
+        avisar_a_los_admins(db, {
+            "evento": "recojo_bajado_contratado", "recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id),
+            "producto_nombre": recojo.producto_nombre, "transportista_nombre": recojo.transportista_nombre,
+            "transportista_telefono": recojo.transportista_telefono, "flete": float(recojo.costo), **carga,
+        })
+    else:
+        avisar_al_repartidor(db, recojo, "recojo_bajado", **carga)
+    return None
+
+
+def publicar_que_bajo(db, recojo: models.Recojo) -> None:
+    """Productos baja el envío a la cantidad que lleva ahora su recojo."""
+    registrar_evento(db, ENVIO_BAJADO, {
+        "envio_almacen_id": str(recojo.envio_almacen_id), "producto_id": str(recojo.producto_id),
+        "cantidad": recojo.cantidad, "bajado_en": datetime.utcnow().isoformat()})
+
+
+def seguir_envio_bajado(db, envio: dict) -> None:
+    """Productos bajó solo ese envío, que al mirarlo no tenía recojo. Si entretanto se pidió uno con la cantidad de antes, se
+    baja también (envio: lo que viaja ahora, como en pedir_envio_en_camino). Lo normal es que no haya nada que hacer."""
+    cantidad = envio["cantidad"]
+    en_curso = _en_curso(db, envio["producto_id"], envio["envio_almacen_id"])
+    recojo = en_curso.first()
+    if recojo is None:
+        return
+    db.expunge(recojo)
+    db.rollback()  # recalcular espera a Pedidos: sin transacción abierta
+    recojo_id, campos = recojo.id, recalcular(recojo, envio, cantidad)
+    recojo = en_curso.filter(models.Recojo.id == recojo_id).with_for_update().populate_existing().first()
+    if recojo is None or (recojo.cantidad or 0) <= cantidad:
+        db.rollback()
+        return
+    if recojo.estado not in ESTADOS_CANCELABLES:
+        db.rollback()
+        logger.warning("El envío al almacén %s bajó a %s y su recojo %s ya va en camino con más: lo muestra la conciliación",
+                       envio["envio_almacen_id"], cantidad, recojo_id)
+        return
+    bajar(db, recojo, cantidad, envio, campos)
+    db.commit()
+
+
 def liberar_repartidor(db, repartidor_id) -> None:
     repartidor = db.query(models.Repartidor).filter(models.Repartidor.id == repartidor_id).first() if repartidor_id else None
     if repartidor and repartidor.estado_disponibilidad == "ocupado":
@@ -288,9 +414,7 @@ def cerrar_por_llegada(db, producto_id, envio_almacen_id=None) -> None:
         _liquidar_sin_romper(db, recojo)
         return
     if recojo.modalidad == "repartidor":
-        liberar_repartidor(db, recojo.repartidor_id)
-        recojo.estado = "cancelado"
-        recojo.motivo_cancelacion = "La cosecha llegó al almacén antes de que la recogieran."
+        anular(db, recojo, "La cosecha llegó al almacén antes de que la recogieran.")
     else:
         recojo.estado = "completado"
     recojo.fecha_completado = ahora

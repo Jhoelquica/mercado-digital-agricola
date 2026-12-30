@@ -86,7 +86,7 @@ def red(monkeypatch):
     monkeypatch.setattr(main, "subir_foto_entrega", lambda *a, **kw: "http://minio/entrega.jpg")
     # La base se reusa entre corridas: lo que dejaron otras pruebas no se lleva los avisos ni a los repartidores de esta.
     _con_db(lambda db: (
-        db.query(models.Envio).filter(models.Envio.estado.in_((*entrega_agricultor.EN_CURSO, "pendiente_asignacion")))
+        db.query(models.Envio).filter(models.Envio.estado.notin_(("entregado", "cancelado")))
           .update({"estado": "cancelado"}, synchronize_session=False),
         db.query(models.Repartidor).update({"estado_disponibilidad": "desconectado"}, synchronize_session=False)))
     yield simulada
