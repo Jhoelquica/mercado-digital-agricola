@@ -43,13 +43,19 @@ el mapa del detalle carga sus teselas.
 Las demás pruebas de `e2e/` usan las cuentas de `.env.qa` (no se sube) y comparan textos normalizados (`e2e/comun.mjs`).
 Corren contra Vite (`BASE=http://localhost:5173`, por defecto) o contra el clúster (`BASE=http://localhost:8000`).
 Solo leen: `e2e:admin` (las 11 pantallas del admin a 375 y 1280 px), `e2e:notificaciones` y `e2e:viajes` (API
-simulada). **Escriben datos reales en el clúster local:** `e2e:siembra`, `e2e:ya-coseche`, `e2e:borrador`, `e2e:recojo`, `e2e:entrega`
+simulada). **Escriben datos reales en el clúster local:** `e2e:siembra`, `e2e:ya-coseche`, `e2e:borrador`, `e2e:entrega`
 (Yape, o `MEDIO=tarjeta`), `e2e:transferencia-viaje`, `e2e:camion-saldo` y `e2e:reclamo-pagos`; cada una dice al
 empezar qué crea. La tarjeta de prueba de Culqi se lee de `QA_CULQI_TARJETA` en `.env.qa`.
 
 `e2e:compras` compra del almacén con Yape, con tarjeta y con transferencia (Culqi en modo de prueba): la de Yape se
 entrega, y las otras dos las cancela el admin, una con devolución de Culqi y la otra a mano. Revisa las ganancias, el
 descuento de los recojos, el stock y los avisos. Al terminar, también si falla, borra lo que creó (necesita `kubectl`).
+
+`e2e:almacen` recorre lo que el agricultor manda al almacén, con una cosecha propia: un transporte contratado, un
+repartidor y él mismo, mandando menos antes de que la recojan (se acuerda otra vez el flete, cambia el costo, se avisa a
+quien corresponde) y sacando de ahí lo que vende por su cuenta. Después, un pedido que ningún vehículo carga: lo lleva él,
+con el código del comprador y una foto, y cobra la venta y el envío. También borra lo que creó. No la corras a la vez que
+`e2e:compras`: las dos miran los mismos repartidores y los mismos descuentos del agricultor.
 
 `e2e:contorno` dibuja el contorno de la chacra CH-01 del agricultor QA en el editor satelital, lo guarda, lo comprueba en
 la tarjeta y en Mi perfil y al final lo quita (no deja datos). Con el contorno guardado abre, como visitante sin sesión,

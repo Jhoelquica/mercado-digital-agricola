@@ -9,9 +9,11 @@
 // Cada pedido se cierra antes de hacer el siguiente, para que el envío siempre le toque a qa-repartidor. Al terminar (o si
 // falla) borra lo que creó y deja el stock, los descuentos y al repartidor como estaban.
 //   npm run e2e:compras        (PRODUCTO=<id> compra otro; CAPTURAS=<carpeta> guarda capturas a 1280 y a 390)
-import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
-import { API, BASE, contiene, fotoDePrueba, iniciarSesionApi, leerEnvQa, marcador, pagarConCulqi, sesionDelFrontend, sqlEnLaBase, texto, vigilarErrores, vigilarPendientes } from './comun.mjs';
+import {
+  API, BASE, borrarPedidos, contiene, enLista, fotoDePrueba, hastaQue, iniciarSesionApi, leerEnvQa, marcador, pagarConCulqi, sesionDelFrontend, sqlEnLaBase, texto, vigilarErrores,
+  vigilarPendientes,
+} from './comun.mjs';
 
 const KILOS = 10;
 const UBICACION = { latitude: -13.1588, longitude: -74.2232 };
@@ -30,12 +32,6 @@ console.log(`   ${producto.nombre} a S/ ${producto.precio} × ${KILOS} kg · qa-
 if (libre !== 'disponible') throw new Error('qa-repartidor está ocupado: libéralo antes, o el envío le tocará a otra persona');
 
 const soles = (n) => `S/ ${Number(n).toFixed(2)}`;
-const esperar = (ms) => new Promise((r) => { setTimeout(r, ms); });
-async function hastaQue(leer, listo, { segundos = 25, cada = 700 } = {}) {
-  let valor = await leer();
-  for (const fin = Date.now() + segundos * 1000; !listo(valor) && Date.now() < fin; valor = await leer()) await esperar(cada);
-  return valor;
-}
 
 // Lo que ninguna pantalla muestra se mira en la base (solo lectura).
 const enElStock = () => Number(sqlEnLaBase('productos', `select stock from productos where id='${producto.id}';`)[0]);
@@ -294,34 +290,18 @@ async function todo() {
 // ---- Dejar todo como estaba
 function limpiar() {
   if (!pedidos.length) return;
-  const ids = pedidos.map((id) => `'${id}'`).join(',');
-  const enTexto = `cuerpo like any (array[${pedidos.map((id) => `'%${id}%'`).join(',')}])`;
-  const vendidos = Number(sqlEnLaBase('pagos', `select count(*) from pagos where pedido_id in (${ids}) and estado not in ('reembolsado', 'rechazado', 'cancelado');`)[0]);
-  const constancias = sqlEnLaBase('pagos', `select constancia_objeto from pagos where pedido_id in (${ids}) and constancia_objeto is not null;`).map((o) => `pagos-constancias/${o}`);
-  const fotos = sqlEnLaBase('transporte', `select foto_entrega_url from envios where pedido_id in (${ids}) and foto_entrega_url is not null;`).map((u) => u.replace(/^https?:\/\/[^/]+\//, ''));
-  sqlEnLaBase('transporte', `begin; delete from envio_rechazos where envio_id in (select id from envios where pedido_id in (${ids})); delete from envios where pedido_id in (${ids}); delete from eventos_salientes where ${enTexto};
-    update repartidores r set estado_disponibilidad = 'disponible' where r.estado_disponibilidad = 'ocupado'
-      and r.id in (${repartidoresIniciales.filter((r) => r.endsWith('|disponible')).map((r) => `'${r.split('|')[0]}'`).join(',')})
-      and not exists (select 1 from envios e where e.repartidor_id = r.id and e.estado not in ('entregado', 'cancelado'))
-      and not exists (select 1 from recojos c where c.repartidor_id = r.id and c.estado not in ('completado', 'cancelado')); commit;`);
-  sqlEnLaBase('pagos', `begin; delete from liquidaciones where pedido_id in (${ids}); delete from intentos_pago where pedido_id in (${ids}); delete from extensiones_plazo where pago_id in (select id from pagos where pedido_id in (${ids}));
-    delete from entregas_pedido where pedido_id in (${ids}); delete from devoluciones_stock where pedido_id in (${ids}); delete from eventos_salientes where ${enTexto}; delete from pagos where pedido_id in (${ids});
-    ${descuentosIniciales.map(([id, aplicado]) => `update descuentos_productor set aplicado = ${aplicado} where id = '${id}';`).join(' ')} commit;`);
-  // El bloque de la entrega es el último de la cadena del producto: quitarlo la deja como estaba. Uno del medio no se toca.
-  sqlEnLaBase('certificacion', `begin; delete from certificados_pedido where pedido_id in (${ids});
-    delete from bloques b where b.producto_id = '${producto.id}' and b.evento = 'verificado_punto_venta' and b.datos = any (array[${pedidos.map((id) => `'pedido ${id} entregado'`).join(',')}])
-      and b.indice = (select max(indice) from bloques where producto_id = b.producto_id); commit;`);
-  sqlEnLaBase('notificaciones', `delete from notificaciones where pedido_id in (${ids});`);
-  sqlEnLaBase('pedidos', `begin; delete from pedido_items where pedido_id in (${ids}); delete from eventos_salientes where ${enTexto}; delete from pedidos where id in (${ids}); commit;`);
-  if (vendidos) sqlEnLaBase('productos', `update productos set stock = stock + ${vendidos * KILOS} where id = '${producto.id}';`);
-  const objetos = [...constancias, ...fotos];
-  if (objetos.length) {
-    execFileSync('kubectl', ['--context', process.env.CONTEXTO || 'docker-desktop', 'exec', 'deploy/minio', '--', 'sh', '-c',
-      `mc alias set qa http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; for o in "$@"; do mc rm "qa/$o"; done; mc alias rm qa >/dev/null`, 'sh', ...objetos], { stdio: ['ignore', 'ignore', 'inherit'] });
-  }
-  const quedan = [['pagos', 'pagos', 'pedido_id'], ['pagos', 'liquidaciones', 'pedido_id'], ['pedidos', 'pedidos', 'id'], ['transporte', 'envios', 'pedido_id'], ['notificaciones', 'notificaciones', 'pedido_id'], ['certificacion', 'certificados_pedido', 'pedido_id']]
-    .map(([base, tabla, columna]) => Number(sqlEnLaBase(base, `select count(*) from ${tabla} where ${columna} in (${ids});`)[0])).reduce((s, n) => s + n, 0);
+  const vendidos = Number(sqlEnLaBase('pagos', `select count(*) from pagos where pedido_id in (${enLista(pedidos)}) and estado not in ('reembolsado', 'rechazado', 'cancelado');`)[0]);
+  const quedan = borrarPedidos(pedidos);
   ok('limpieza: no queda nada de los pedidos de prueba', quedan === 0, quedan);
+  sqlEnLaBase('transporte', `update repartidores r set estado_disponibilidad = 'disponible' where r.estado_disponibilidad = 'ocupado'
+    and r.id in (${enLista(repartidoresIniciales.filter((r) => r.endsWith('|disponible')).map((r) => r.split('|')[0]))})
+    and not exists (select 1 from envios e where e.repartidor_id = r.id and e.estado not in ('entregado', 'cancelado'))
+    and not exists (select 1 from recojos c where c.repartidor_id = r.id and c.estado not in ('completado', 'cancelado'));`);
+  sqlEnLaBase('pagos', descuentosIniciales.map(([id, aplicado]) => `update descuentos_productor set aplicado = ${aplicado} where id = '${id}';`).join(' '));
+  // El bloque de la entrega es el último de la cadena del producto: quitarlo la deja como estaba. Uno del medio no se toca.
+  sqlEnLaBase('certificacion', `delete from bloques b where b.producto_id = '${producto.id}' and b.evento = 'verificado_punto_venta' and b.datos = any (array[${pedidos.map((id) => `'pedido ${id} entregado'`).join(',')}])
+    and b.indice = (select max(indice) from bloques where producto_id = b.producto_id);`);
+  if (vendidos) sqlEnLaBase('productos', `update productos set stock = stock + ${vendidos * KILOS} where id = '${producto.id}';`);
   ok('limpieza: los repartidores quedan como estaban', JSON.stringify(repartidores()) === JSON.stringify(repartidoresIniciales), repartidores());
   ok('limpieza: el stock y los descuentos quedan como estaban', enElStock() === stockInicial && JSON.stringify(descuentosDelAgricultor()) === JSON.stringify(descuentosIniciales), { stock: [stockInicial, enElStock()], descuentos: descuentosDelAgricultor() });
 }

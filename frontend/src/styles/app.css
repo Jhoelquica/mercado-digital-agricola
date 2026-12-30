@@ -368,6 +368,11 @@ a.perfil-acceso { text-decoration: none; }
   .mandar-menos-acciones .fuera-btn { flex: 1 1 140px; }
 }
 
+/* El icono a un lado y el texto al otro, aunque el aviso ocupe varias líneas o lleve un enlace en el medio. */
+.alm-admin-llega { position: relative; display: block; padding-left: 38px; }
+.alm-admin-llega > i { position: absolute; top: 12px; left: 13px; }
+.alm-admin-llega small { display: block; margin-top: 4px; }
+
 /* El camión contratado: cambiar lo acordado y marcar que ya la recogió, uno al lado del otro; el formulario, a lo ancho. */
 .alm-admin-contratado { display: flex; flex-wrap: wrap; column-gap: 8px; }
 .alm-admin-contratado > .btn { margin-left: 0; }

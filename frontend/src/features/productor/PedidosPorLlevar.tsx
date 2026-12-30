@@ -5,22 +5,28 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router';
+import type { ProductoMio } from '../../api/productos';
 import type { EnvioPorEntregar } from '../../api/transporte';
 import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
-import { unidadPlural } from '../../lib/productos';
+import { cantidadCon } from '../../lib/productos';
 import { formatearKg } from '../checkout/lejanos';
 import { ContactoComprador, FormEntrega, PasosDelEnvio } from '../envios/EntregaConCodigo';
 import { enlaceMapaOsm, montoQueGana, useAlmacen, useCondicionesPago } from '../repartidor/comun';
-import { usePedidosPorLlevar } from './comun';
+import { useMisProductos, usePedidosPorLlevar } from './comun';
 
-const numero = (valor: number) => valor.toLocaleString('es-PE', { maximumFractionDigits: 2 });
+// «3,100 kg», «2 sacos». Sin unidad, lo compraron en la unidad base del producto: la dice el suyo.
+type Linea = NonNullable<NonNullable<EnvioPorEntregar['pedido']>['items']>[number];
+function cuantoLleva({ cantidad, unidad, producto_id }: Linea, misProductos: ProductoMio[]) {
+  const enUnidad = unidad || misProductos.find((p) => p.id === producto_id)?.unidad_medida;
+  return enUnidad ? cantidadCon(cantidad ?? 0, enUnidad) : (cantidad ?? 0).toLocaleString('es-PE', { maximumFractionDigits: 2 });
+}
 
 function EnlaceMapa({ latitud, longitud, children }: { latitud?: number | null; longitud?: number | null; children: string }) {
   if (latitud == null || longitud == null) return null;
   return <a className="por-llevar-mapa" href={enlaceMapaOsm(latitud, longitud)} target="_blank" rel="noopener"><i className="ti ti-map-pin" aria-hidden="true" /> {children} <i className="ti ti-external-link" aria-hidden="true" /></a>;
 }
 
-function TarjetaPorLlevar({ envio, indice }: { envio: EnvioPorEntregar; indice: number }) {
+function TarjetaPorLlevar({ envio, indice, misProductos }: { envio: EnvioPorEntregar; indice: number; misProductos: ProductoMio[] }) {
   const queryClient = useQueryClient();
   const [abierto, setAbierto] = useState(false);
   const { data: condiciones } = useCondicionesPago();
@@ -52,7 +58,7 @@ function TarjetaPorLlevar({ envio, indice }: { envio: EnvioPorEntregar; indice: 
           <section aria-label="Qué llevas">
             <h5><i className="ti ti-package" aria-hidden="true" /> Qué llevas</h5>
             <ul>
-              {(pedido.items ?? []).map((i, n) => <li key={n}><strong>{numero(i.cantidad ?? 0)} {unidadPlural(i.unidad, i.cantidad ?? 0)}</strong> de {i.producto_nombre || 'producto'}</li>)}
+              {(pedido.items ?? []).map((i, n) => <li key={n}><strong>{cuantoLleva(i, misProductos)}</strong> de {i.producto_nombre || 'producto'}</li>)}
             </ul>
             {pedido.peso_total_kg != null && <p className="muted">Pesa {formatearKg(pedido.peso_total_kg)} en total.</p>}
             <EnlaceMapa latitud={almacen?.latitud} longitud={almacen?.longitud}>Recógelo en el almacén</EnlaceMapa>
@@ -77,6 +83,7 @@ function TarjetaPorLlevar({ envio, indice }: { envio: EnvioPorEntregar; indice: 
 
 export function PedidosPorLlevar() {
   const { data: envios = [], isError, refetch } = usePedidosPorLlevar();
+  const { data: misProductos = [] } = useMisProductos(envios.length > 0);
   if (isError) {
     return (
       <p className="envio-aviso espera" role="alert">
@@ -90,7 +97,7 @@ export function PedidosPorLlevar() {
     <section id="pedidos-por-llevar" aria-labelledby="por-llevar-titulo">
       <div className="section-header inner"><h3 id="por-llevar-titulo"><i className="ti ti-truck-delivery" aria-hidden="true" /> Pedidos que llevas tú</h3></div>
       <p className="muted">Pesan más de lo que puede cargar un repartidor, así que los llevas tú: el envío que pagó el comprador es para ti. Lo cobras en <Link to="/productor/ganancias">Mis ganancias</Link>.</p>
-      <div className="por-llevar-lista">{envios.map((e, i) => <TarjetaPorLlevar key={e.id} envio={e} indice={i} />)}</div>
+      <div className="por-llevar-lista">{envios.map((e, i) => <TarjetaPorLlevar key={e.id} envio={e} indice={i} misProductos={misProductos} />)}</div>
     </section>
   );
 }

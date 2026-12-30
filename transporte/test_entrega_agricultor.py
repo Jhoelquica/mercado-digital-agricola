@@ -33,6 +33,7 @@ client = TestClient(main.app)
 FOTO = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + bytes(40)  # los primeros bytes de un JPEG de verdad
 AL_ENTREGAR = {"latitud": "-13.158712", "longitud": "-74.223345"}
 COMPRADOR = str(uuid.uuid4())
+PRODUCTO = str(uuid.uuid4())
 
 
 # ---------------------------------------------------------------- andamiaje
@@ -67,7 +68,7 @@ class Red:
             "productor_id": self.productor_id, "productor_usuario_id": None if self.sin_cuenta else self.cuenta,
             "comprador_nombre": "Rosa Quispe", "comprador_telefono": "987654321", "destino_latitud": -13.1587,
             "destino_longitud": -74.2233, "costo_envio": 8.0, "peso_total_kg": 120.0, "requiere_vehiculo_grande": True,
-            "items": [{"producto_id": str(uuid.uuid4()), "producto_nombre": "Papa nativa", "cantidad": 3, "unidad": "saco"}]})
+            "items": [{"producto_id": PRODUCTO, "producto_nombre": "Papa nativa", "cantidad": 3, "unidad": None}]})
 
     def post(self, url, json=None, headers=None, **kwargs):
         self.enviado.append((url, json))
@@ -415,7 +416,7 @@ def test_su_lista_trae_lo_que_le_toca_llevar_con_a_quien_y_donde(red):
     assert lista[0]["pedido"] == {
         "comprador_nombre": "Rosa Quispe", "comprador_telefono": "987654321", "destino_latitud": -13.1587,
         "destino_longitud": -74.2233, "costo_envio": 8.0, "peso_total_kg": 120.0,
-        "items": [{"producto_nombre": "Papa nativa", "cantidad": 3.0, "unidad": "saco"}]}
+        "items": [{"producto_id": PRODUCTO, "producto_nombre": "Papa nativa", "cantidad": 3.0, "unidad": None}]}
     red.pedidos_caido = True  # la lista sale igual, sin esos datos
     assert [(e["pedido_id"], e["pedido"]) for e in client.get("/envios/por-entregar").json()] == [
         (urgente, None), (directo, None), (grande, None)]

@@ -62,6 +62,16 @@ export function marcador() {
   return { ok, cerrar };
 }
 
+// ---- esperar
+export const esperar = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+// Vuelve a leer hasta que el valor sirva (los servicios se avisan por eventos: tardan unos segundos). Devuelve el último.
+export async function hastaQue(leer, listo = Boolean, { segundos = 25, cada = 700 } = {}) {
+  let valor = await leer();
+  for (const fin = Date.now() + segundos * 1000; !listo(valor) && Date.now() < fin; valor = await leer()) await esperar(cada);
+  return valor;
+}
+
 // ---- limpieza de lo que crea una prueba
 // El DELETE de limpieza de pruebas de un servicio (p. ej. `/productos/<id>` en productos, puerto 8002). Lo protege
 // QA_LIMPIEZA_SECRETO y el gateway no lo deja pasar desde fuera: se llama DENTRO del pod con kubectl exec, así el
@@ -90,6 +100,39 @@ export function sqlEnLaBase(servicio, consulta, contexto = process.env.CONTEXTO 
     'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qtAf -'], { input: consulta, encoding: 'utf8' }).split(/\r?\n/).filter(Boolean);
 }
 
+export const enLista = (ids) => ids.map((id) => `'${id}'`).join(',');
+// Los eventos de una bandeja de salida que nombran alguno de esos ids.
+export const losQueNombran = (ids) => `cuerpo like any (array[${ids.map((id) => `'%${id}%'`).join(',')}])`;
+
+// Borra archivos de MinIO. Cada uno es «bucket/objeto», o la dirección con que quedó guardada la foto.
+export function borrarDeMinio(archivos, contexto = process.env.CONTEXTO || 'docker-desktop') {
+  const rutas = archivos.filter(Boolean).map((a) => a.replace(/^https?:\/\/[^/]+\//, ''));
+  if (!rutas.length) return;
+  execFileSync('kubectl', ['--context', contexto, 'exec', 'deploy/minio', '--', 'sh', '-c',
+    `mc alias set qa http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; for o in "$@"; do mc rm "qa/$o"; done; mc alias rm qa >/dev/null`, 'sh', ...rutas], { stdio: ['ignore', 'ignore', 'inherit'] });
+}
+
+// Borra de cada servicio lo que dejaron esos pedidos de prueba, con sus constancias y sus fotos de entrega. Devuelve cuántas
+// filas quedan: 0. Lo que cambiaron en algo que ya existía (stock, descuentos del agricultor, repartidores, el bloque de la
+// entrega) lo repone cada prueba, que sabe cómo estaba.
+export function borrarPedidos(pedidos) {
+  if (!pedidos.length) return 0;
+  const ids = enLista(pedidos);
+  const archivos = [
+    ...sqlEnLaBase('pagos', `select 'pagos-constancias/' || constancia_objeto from pagos where pedido_id in (${ids}) and constancia_objeto is not null;`),
+    ...sqlEnLaBase('transporte', `select foto_entrega_url from envios where pedido_id in (${ids}) and foto_entrega_url is not null;`)];
+  sqlEnLaBase('transporte', `begin; delete from envio_rechazos where envio_id in (select id from envios where pedido_id in (${ids})); delete from envios where pedido_id in (${ids});
+    delete from eventos_salientes where ${losQueNombran(pedidos)}; commit;`);
+  sqlEnLaBase('pagos', `begin; delete from liquidaciones where pedido_id in (${ids}); delete from intentos_pago where pedido_id in (${ids}); delete from extensiones_plazo where pago_id in (select id from pagos where pedido_id in (${ids}));
+    delete from entregas_pedido where pedido_id in (${ids}); delete from devoluciones_stock where pedido_id in (${ids}); delete from eventos_salientes where ${losQueNombran(pedidos)}; delete from pagos where pedido_id in (${ids}); commit;`);
+  sqlEnLaBase('certificacion', `delete from certificados_pedido where pedido_id in (${ids});`);
+  sqlEnLaBase('notificaciones', `delete from notificaciones where pedido_id in (${ids});`);
+  sqlEnLaBase('pedidos', `begin; delete from pedido_items where pedido_id in (${ids}); delete from eventos_salientes where ${losQueNombran(pedidos)}; delete from pedidos where id in (${ids}); commit;`);
+  borrarDeMinio(archivos);
+  return [['pagos', 'pagos', 'pedido_id'], ['pagos', 'liquidaciones', 'pedido_id'], ['pedidos', 'pedidos', 'id'], ['transporte', 'envios', 'pedido_id'], ['notificaciones', 'notificaciones', 'pedido_id'], ['certificacion', 'certificados_pedido', 'pedido_id']]
+    .map(([base, tabla, columna]) => Number(sqlEnLaBase(base, `select count(*) from ${tabla} where ${columna} in (${ids});`)[0])).reduce((s, n) => s + n, 0);
+}
+
 // ---- sesión y API
 export async function iniciarSesionApi(email, password) {
   const r = await fetch(`${API}/usuarios/usuarios/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
@@ -97,7 +140,8 @@ export async function iniciarSesionApi(email, password) {
   const { access_token: token } = await r.json();
   const carga = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
   const api = async (ruta, opciones = {}) => {
-    const resp = await fetch(`${API}${ruta}`, { ...opciones, headers: { Authorization: `Bearer ${token}`, ...(opciones.body ? { 'Content-Type': 'application/json' } : {}), ...opciones.headers } });
+    const enJson = opciones.body && !(opciones.body instanceof FormData); // un FormData pone él mismo su Content-Type
+    const resp = await fetch(`${API}${ruta}`, { ...opciones, headers: { Authorization: `Bearer ${token}`, ...(enJson ? { 'Content-Type': 'application/json' } : {}), ...opciones.headers } });
     const datos = await resp.json().catch(() => null);
     return opciones.conEstado ? { estado: resp.status, datos } : datos;
   };

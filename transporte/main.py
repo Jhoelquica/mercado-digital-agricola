@@ -202,8 +202,10 @@ class PropuestaSalida(EnvioSalida):
 
 
 class LineaPorEntregar(BaseModel):
+    producto_id: uuid.UUID | None = None
     producto_nombre: str | None = None
     cantidad: float | None = None
+    # None: en la unidad base del producto. Cuál es lo sabe Productos, y el agricultor la tiene en los suyos (producto_id).
     unidad: str | None = None
 
 

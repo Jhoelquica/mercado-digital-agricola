@@ -199,6 +199,8 @@ export interface components {
         };
         /** LineaPorEntregar */
         LineaPorEntregar: {
+            /** Producto Id */
+            producto_id?: string | null;
             /** Producto Nombre */
             producto_nombre?: string | null;
             /** Cantidad */
