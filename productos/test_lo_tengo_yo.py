@@ -11,6 +11,9 @@ lote (decisiones del usuario del 2026-12-21).
 - El borrador puede mandar 0 al almacén; publicar crea el primer envío al almacén (o, con 0, pasa directo a la venta).
 - POST /productos/{id}/envios-almacen («Mandar al almacén»): solo de lo que le queda y uno en camino a la vez. Su llegada
   suma al stock y sella su propio bloque, con la merma si llegó menos; nunca se recibe más de lo mandado.
+- «Bajar lo que mando al almacén» (envios_almacen.py): mientras la cosecha la tenga él. Con recojo manda Transporte y
+  Productos lo sigue por su evento; sin recojo, POST /productos/envios-almacen/{id}/bajar. Lo que baja vuelve a «Te queda
+  por vender» y con 0 se anula.
 - Reservas de lo que viaja solo con el almacén en 0; el aviso de llegada, solo a las que esperan.
 - El sello «En venta directa del agricultor» en la cadena: una vez por oferta, solo cuando de verdad sale a la venta.
 
@@ -20,6 +23,7 @@ Certificación simulados.
 import json
 import threading
 import uuid
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +31,7 @@ from fastapi.testclient import TestClient
 import main
 import migraciones
 import ofertas
+import rabbitmq_consumer
 from comun.auth import verificar_token
 from comun.bandeja_salida import EventoSaliente
 
@@ -63,13 +68,16 @@ class _Respuesta:
 
 
 class _OtrosServicios:
-    """Productores simulado (GET /productores/me devuelve siempre el mismo perfil) y Pedidos (si ese agricultor entrega).
-    Con entregas=None, Pedidos no responde. Anota cuántas veces se le preguntó a Pedidos."""
+    """Productores simulado (GET /productores/me devuelve siempre el mismo perfil), Pedidos (si ese agricultor entrega) y
+    Transporte (si el envío ya tiene recojo). Con entregas=None o recojo=None, ese servicio no responde. Anota cuántas veces
+    se le preguntó a Pedidos y a Transporte."""
 
     def __init__(self, productor_id):
         self._productor_id = productor_id
         self.entregas = {"entrega": True, "pausada": False}
+        self.recojo = False
         self.preguntas = 0
+        self.preguntas_a_transporte = []
         self.mientras_pregunta = lambda: None
 
     def __enter__(self):
@@ -79,6 +87,13 @@ class _OtrosServicios:
         return False
 
     def get(self, url, **kwargs):
+        if url.endswith("/recojos/en-curso"):
+            assert kwargs["headers"] == AUTH
+            self.preguntas_a_transporte.append(kwargs["params"])
+            self.mientras_pregunta()
+            if self.recojo is None:
+                raise main.httpx.ConnectError("Transporte no responde")
+            return _Respuesta(200, {"en_curso": self.recojo})
         if not url.endswith("/entregas/perfil/estado"):
             return _Respuesta(200, {"id": str(self._productor_id), "nombre": "Productor QA"})
         self.preguntas += 1
@@ -219,6 +234,10 @@ def _ofrecer(producto_id, cantidad):
 
 def _mandar(producto_id, cantidad):
     return client.post(f"/productos/{producto_id}/envios-almacen", json={"cantidad": cantidad}, headers=AUTH)
+
+
+def _bajar(envio_id, cantidad):
+    return client.post(f"/productos/envios-almacen/{envio_id}/bajar", json={"cantidad": cantidad}, headers=AUTH)
 
 
 def _vender_fuera(producto_id, cantidad):
@@ -747,6 +766,303 @@ def test_la_primera_llegada_pone_el_stock_en_lo_recibido_y_usa_la_ruta_de_siempr
     assert client.get("/productos/envios-almacen", headers=AUTH).status_code == 403
 
 
+# ---------------------------------------------------------------- «Bajar lo que mando al almacén»
+
+def _viajando(productor_id, cantidad=600, **valores):
+    """Recién publicado: su primer envío va en camino con `cantidad`. Devuelve (producto, id del envío)."""
+    producto = _producto(productor_id=productor_id, estado="en_transito", stock=cantidad,
+                         **{"cantidad_publicada": cantidad, **valores})
+    migraciones.crear_envios_de_los_que_viajan(main.engine)
+    [envio] = _envios(producto.id)
+    return producto, str(envio.id)
+
+
+def _reservar(producto_id, **cuanto):
+    comprador_id = _como("comprador")
+    assert client.post(f"/productos/{producto_id}/reservar", json=cuanto or None, headers=AUTH).status_code == 200
+    return comprador_id
+
+
+def _cache_vaciada(monkeypatch):
+    """Anota lo que se saca de la caché (en las pruebas no hay Redis): el catálogo y el detalle tienen que verse al día."""
+    vaciadas = []
+    monkeypatch.setattr(main.cache, "invalidar", lambda *claves: vaciadas.append(claves))
+    return vaciadas
+
+
+def _llega_de_transporte(**datos):
+    canal = MagicMock()
+    rabbitmq_consumer._procesar_mensaje_envio(canal, MagicMock(), None, json.dumps(datos).encode())
+    canal.basic_ack.assert_called_once()
+
+
+def _transporte_bajo(envio_id, cantidad):
+    _llega_de_transporte(evento="envio_almacen_bajado", envio_almacen_id=str(envio_id), cantidad=cantidad)
+
+
+def test_lo_que_baja_vuelve_a_ser_suyo_y_la_llegada_compara_contra_lo_nuevo(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)  # cosechó 1000 y mandó 600: le quedan 400
+    servicios = _soy_productor(monkeypatch, productor_id)
+    cadena = _cadena(monkeypatch)
+    vaciadas = _cache_vaciada(monkeypatch)
+
+    resp = _bajar(envio_id, 450)
+
+    assert resp.status_code == 200, resp.text
+    assert vaciadas == [(main.cache.CLAVE_CATALOGO, main.cache.clave_detalle(str(producto.id)))]
+    envio, resumen = resp.json()["envio"], resp.json()["resumen"]
+    assert (envio["cantidad"], envio["cantidad_inicial"], envio["estado"]) == (450, 600, "en_camino")
+    assert envio["bajado_en"] is not None
+    assert (resumen["disponible"], resumen["envio_en_camino"]["cantidad"]) == (550, 450)
+    fila = _fila(producto.id)
+    assert (fila.estado, fila.stock, fila.cantidad_publicada, fila.cantidad_cosechada) == ("en_transito", 450, 450, 1000)
+    assert (_en_el_catalogo(producto.id)["stock"], _en_el_catalogo(producto.id)["en_camino"]) == (450, 450)
+    assert servicios.preguntas_a_transporte == [{"producto_id": str(producto.id), "envio_almacen_id": envio_id}]
+    # Transporte lo sabe, por si justo se pidió su recojo: lo mismo que contesta /envio-en-camino.
+    [evento] = _eventos("envio_almacen_bajado", envio_id)
+    viaja = client.get(f"/productos/{producto.id}/envio-en-camino", headers=AUTH).json()
+    assert {k: v for k, v in evento.items() if k not in ("evento", "evento_id")} == viaja
+    assert (viaja["cantidad"], viaja["unidad_medida"], viaja["equivalencia_kg"]) == (450, "kg", None)
+
+    assert _vender_fuera(producto.id, 550).status_code == 200  # lo que bajó lo vende por su cuenta
+    assert _bajar(envio_id, 300).json()["envio"]["cantidad_inicial"] == 600  # lo que declaró al principio, no lo de antes
+    de_mas = _confirmar_envio(envio_id, 301)
+    assert de_mas.status_code == 422 and "(300 kg)" in de_mas.json()["detail"]
+    llegada = _confirmar_envio(envio_id, 300)
+    assert (llegada.json()["envio"]["merma"], llegada.json()["producto"]["stock"]) == (0, 300)
+    [(_, cuerpo)] = cadena.llamadas
+    assert "la cantidad completa declarada por el productor" in cuerpo["datos"]
+    assert "el productor mandó 300 al almacén" in cuerpo["datos"]
+
+    _soy_productor(monkeypatch, productor_id)
+    tarde = _bajar(envio_id, 100)
+    assert (tarde.status_code, tarde.json()["detail"]) == (
+        409, "Este envío ya llegó al almacén: lo que quieras vender por tu cuenta, retíralo.")
+
+
+def test_bajar_un_mandar_al_almacen_no_toca_lo_que_ya_esta_en_el_almacen(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto = _producto(productor_id=productor_id)  # 600 en el almacén, le quedan 400
+    _soy_productor(monkeypatch, productor_id)
+    envio_id = _mandar(producto.id, 80).json()["envio"]["id"]
+
+    assert _bajar(envio_id, 50).json()["resumen"]["disponible"] == 350
+    fila = _fila(producto.id)
+    assert (fila.estado, fila.stock, fila.cantidad_publicada) == ("disponible", 600, 600)
+    assert _en_el_catalogo(producto.id)["en_camino"] == 50
+
+    nada = _bajar(envio_id, 0)
+    assert (nada.json()["envio"]["estado"], nada.json()["envio"]["cantidad_inicial"]) == ("anulado", 80)
+    resumen = nada.json()["resumen"]
+    assert (resumen["disponible"], resumen["enviado_al_almacen"], resumen["envio_en_camino"]) == (400, 0, None)
+    assert (_fila(producto.id).estado, _en_el_catalogo(producto.id)["en_camino"]) == ("disponible", None)
+    otro_id = _mandar(producto.id, 120).json()["envio"]["id"]  # ya no hay ninguno en camino: puede mandar otro
+    tarde = _confirmar_envio(envio_id, 0 + 50)
+    assert (tarde.status_code, tarde.json()["detail"]) == (400, "El agricultor ya no manda este envío. Actualiza la lista.")
+    assert [e.estado for e in _envios(producto.id)] == ["anulado", "en_camino"]
+    _cadena(monkeypatch)
+    assert _confirmar_envio(otro_id, 120).json()["producto"]["stock"] == 720
+
+
+def test_bajar_a_cero_lo_unico_que_vendia_lo_saca_del_catalogo(monkeypatch):
+    productor_id = uuid.uuid4()
+    borrador = _borrador_listo(productor_id, stock=600)
+    _soy_productor(monkeypatch, productor_id)
+    assert client.patch(f"/productos/{borrador.id}/publicar", headers=AUTH).status_code == 200
+    [envio] = _envios(borrador.id)
+    compradores = {_reservar(borrador.id), _reservar(borrador.id)}
+    db = main.SessionLocal()
+    try:  # otro que ya no espera: su aviso salió con una llegada
+        db.add(main.models.Reserva(producto_id=borrador.id, comprador_id=uuid.uuid4(), avisada_en=main.datetime.utcnow()))
+        db.commit()
+    finally:
+        db.close()
+    _soy_productor(monkeypatch, productor_id)
+
+    for _ in range(2):  # la segunda es la misma orden repetida: contesta igual y no avisa de nuevo
+        resp = _bajar(envio.id, 0)
+        assert (resp.status_code, resp.json()["envio"]["estado"], resp.json()["resumen"]["disponible"]) == (200, "anulado", 1000)
+    fila = _fila(borrador.id)
+    assert (fila.estado, fila.stock, fila.cantidad_publicada, fila.fecha_publicacion) == ("borrador", 0, None, None)
+    assert str(borrador.id) not in {p["id"] for p in client.get("/productos").json()}
+    assert _bajar(envio.id, 5).status_code == 409
+    sin_envio = _eventos("reserva_sin_envio", borrador.id)
+    assert {e["usuario_id"] for e in sin_envio} == compradores and len(sin_envio) == 2
+    assert sin_envio[0]["nombre_producto"] == "Papa amarilla QA"
+    assert len(_eventos("envio_almacen_bajado", envio.id)) == 1
+    _como("comprador")
+    assert client.get(f"/productos/{borrador.id}").status_code == 404
+
+    # Lo puede publicar otra vez, y quienes lo habían reservado se enteran cuando llegue.
+    _soy_productor(monkeypatch, productor_id)
+    assert client.patch(f"/productos/{borrador.id}", json={"stock": 200}, headers=AUTH).status_code == 200
+    assert client.patch(f"/productos/{borrador.id}/publicar", headers=AUTH).status_code == 200
+    assert _resumen(borrador.id)["disponible"] == 800
+    _cadena(monkeypatch)
+    assert _confirmar_envio(_envios(borrador.id)[-1].id, 200).status_code == 200
+    assert {e["usuario_id"] for e in _eventos("producto_disponible", borrador.id)} == compradores
+
+
+@pytest.mark.parametrize("abierta, ofrece, vendido, estado", [
+    (True, 100, 0, "disponible"),   # sigue a la venta con lo que entrega él
+    (True, 100, 100, "disponible"),  # ya vendió todo lo que entregaba: queda agotado, no desaparece
+    (False, 100, 30, "disponible"),
+    (False, 100, 0, "borrador"),    # nadie ve la oferta y nunca vendió nada: vuelve a ser un borrador, con su oferta
+])
+def test_bajar_a_cero_con_lo_que_entrega_el(monkeypatch, abierta, ofrece, vendido, estado):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    _con_oferta(producto, ofrece)
+    _abrir_venta_directa(monkeypatch)
+    if vendido:
+        assert _descontar([(producto.id, vendido)], origen="directo").status_code == 200
+    if not abierta:
+        _cerrar_venta_directa(monkeypatch)
+    _soy_productor(monkeypatch, productor_id)
+
+    assert _bajar(envio_id, 0).status_code == 200
+
+    fila, oferta = _fila(producto.id), _oferta(producto.id)
+    assert (fila.estado, fila.stock, oferta.stock, oferta.asignada) == (estado, 0, ofrece - vendido, ofrece)
+    assert _resumen(producto.id)["disponible"] == 900
+    en_el_catalogo = {p["id"]: p for p in client.get("/productos").json()}.get(str(producto.id))
+    assert (en_el_catalogo is not None) == (estado == "disponible")
+    if abierta and vendido < ofrece:
+        assert en_el_catalogo["oferta_directa"] == {"stock": ofrece}
+
+
+def test_antes_de_bajar_sabe_cuanto_le_reservaron(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    sin_reservas, _ = _viajando(productor_id)
+    db = main.SessionLocal()
+    try:
+        db.add(main.models.UnidadAlternativa(producto_id=producto.id, unidad="saco", precio=90, factor_a_base=50))
+        db.commit()
+    finally:
+        db.close()
+    _reservar(producto.id, cantidad=2, unidad="saco")
+    _reservar(producto.id, cantidad=30.5, unidad="kg")
+    _reservar(producto.id)  # sin decir cuánto
+    _soy_productor(monkeypatch, productor_id)
+
+    mios = {p["id"]: p["fuera"]["envio_en_camino"] for p in client.get("/productos/mios", headers=AUTH).json()}
+    assert mios[str(producto.id)]["reservado"] == {"personas": 3, "cantidad": 130.5}
+    assert mios[str(sin_reservas.id)]["reservado"] == {"personas": 0, "cantidad": 0}
+    # Una reserva no aparta stock: se puede bajar a menos.
+    assert _bajar(envio_id, 100).json()["resumen"]["envio_en_camino"]["reservado"] == {"personas": 3, "cantidad": 130.5}
+
+
+def test_un_producto_de_antes_tambien_se_baja(monkeypatch):
+    # Los publicados antes de guardar lo cosechado salieron con toda su cosecha: lo que declararon es lo que cosecharon.
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id, cantidad_cosechada=None, cantidad_publicada=None)
+    _soy_productor(monkeypatch, productor_id)
+    assert _resumen(producto.id)["disponible"] == 0
+    assert _bajar(envio_id, 500).json()["resumen"]["disponible"] == 100
+    assert _bajar(envio_id, 420).json()["resumen"]["disponible"] == 180
+    assert _fila(producto.id).cantidad_cosechada == 600
+
+
+def test_solo_se_baja_y_solo_lo_suyo(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    servicios = _soy_productor(monkeypatch, productor_id)
+    de_mas = _bajar(envio_id, 601)
+    assert de_mas.status_code == 422 and "Solo puedes bajar lo que mandas (ahora, 600 kg)" in de_mas.json()["detail"]
+    assert _bajar(envio_id, 600).status_code == 200  # ya son 600: no cambia nada, ni hace falta preguntar
+    assert _bajar(envio_id, -1).status_code == 422
+    assert _bajar(uuid.uuid4(), 10).status_code == 404
+    assert servicios.preguntas_a_transporte == []
+    _soy_productor(monkeypatch, uuid.uuid4())
+    assert _bajar(envio_id, 10).status_code == 403
+    for rol in ("comprador", "admin", "repartidor"):
+        _como(rol)
+        assert _bajar(envio_id, 10).status_code == 403
+    [envio] = _envios(producto.id)
+    assert (envio.cantidad, envio.cantidad_inicial, envio.bajado_en) == (600, None, None)
+    assert _eventos("envio_almacen_bajado", envio_id) == []
+
+
+@pytest.mark.parametrize("recojo, codigo, mensaje", [
+    (True, 409, "ya tiene cómo llegar al almacén"), (None, 503, "No pudimos comprobar si ya recogen tu cosecha")])
+def test_si_ya_tiene_recojo_la_orden_es_de_transporte(monkeypatch, recojo, codigo, mensaje):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    servicios = _soy_productor(monkeypatch, productor_id)
+    servicios.recojo = recojo
+    resp = _bajar(envio_id, 0)
+    assert resp.status_code == codigo and mensaje in resp.json()["detail"]
+    assert (_envios(producto.id)[0].cantidad, _fila(producto.id).estado) == (600, "en_transito")
+    assert _eventos("envio_almacen_bajado", envio_id) == []
+
+
+def test_si_llega_mientras_se_le_pregunta_a_transporte_ya_no_se_baja(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    _cadena(monkeypatch)
+    servicios = _soy_productor(monkeypatch, productor_id)
+
+    def llega():  # y sin filas tomadas: si no, la llegada se quedaría esperando
+        assert _confirmar_envio(envio_id, 600).status_code == 200
+        _como("productor")
+
+    servicios.mientras_pregunta = llega
+    assert _bajar(envio_id, 100).status_code == 409
+    assert (_envios(producto.id)[0].cantidad, _fila(producto.id).stock) == (600, 600)
+
+
+def test_lo_que_baja_transporte_lo_sigue_el_envio_y_nunca_sube(monkeypatch):
+    productor_id = uuid.uuid4()
+    producto, envio_id = _viajando(productor_id)
+    vaciadas = _cache_vaciada(monkeypatch)
+    for cantidad, queda in ((450, 450), (450, 450), (500, 450), (300, 300)):  # repetido y atrasado, no cambian nada
+        _transporte_bajo(envio_id, cantidad)
+        assert (_envios(producto.id)[0].cantidad, _en_el_catalogo(producto.id)["en_camino"]) == (queda, queda)
+    assert vaciadas == [(main.cache.CLAVE_CATALOGO, main.cache.clave_detalle(str(producto.id)))] * 2
+    assert _envios(producto.id)[0].cantidad_inicial == 600
+    _soy_productor(monkeypatch, productor_id)
+    assert _resumen(producto.id)["disponible"] == 700
+    assert _eventos("envio_almacen_bajado", envio_id) == []  # Transporte ya lo sabe: no se le contesta
+
+    _transporte_bajo(envio_id, 0)
+    assert (_envios(producto.id)[0].estado, _fila(producto.id).estado) == ("anulado", "borrador")
+    _transporte_bajo(envio_id, 0)
+    _transporte_bajo(uuid.uuid4(), 10)  # de un envío que no existe
+    _llega_de_transporte(evento="envio_actualizado", pedido_id=str(uuid.uuid4()), estado="entregado")  # no es para él
+
+
+def test_lo_que_baja_transporte_despues_de_llegar_no_cambia_nada(monkeypatch):
+    producto, envio_id = _viajando(uuid.uuid4())
+    _cadena(monkeypatch)
+    assert _confirmar_envio(envio_id, 590).status_code == 200
+    for cantidad in (300, 0):
+        _transporte_bajo(envio_id, cantidad)
+    [envio] = _envios(producto.id)
+    assert (envio.estado, envio.cantidad, envio.cantidad_recibida, _fila(producto.id).stock) == ("recibido", 600, 590, 590)
+
+
+def test_bajar_y_confirmar_la_llegada_a_la_vez_se_turnan(monkeypatch):
+    producto, envio_id = _viajando(uuid.uuid4())
+    cadena = _cadena(monkeypatch)
+    hilos = []
+
+    def con_las_filas_tomadas(url, **kwargs):  # el admin está confirmando: ahí llega lo que bajó Transporte
+        hilo = threading.Thread(target=_transporte_bajo, args=(envio_id, 300))
+        hilo.start()
+        hilo.join(0.7)
+        assert hilo.is_alive()
+        hilos.append(hilo)
+        return cadena(url, **kwargs)
+
+    monkeypatch.setattr(main.httpx, "post", con_las_filas_tomadas)
+    assert _confirmar_envio(envio_id, 580).status_code == 200
+    hilos[0].join(10)
+    [envio] = _envios(producto.id)
+    assert (envio.estado, envio.cantidad, envio.cantidad_recibida, _fila(producto.id).stock) == ("recibido", 600, 580, 580)
+
+
 def test_el_admin_ve_cada_envio_con_su_producto_y_las_reservas_que_esperan(monkeypatch):
     """La lista del almacén va por envío: también muestra el segundo de un producto que ya está a la venta."""
     productor_id = uuid.uuid4()
@@ -942,19 +1258,21 @@ def test_la_migracion_crea_el_envio_de_los_que_ya_viajaban_una_sola_vez():
 
 
 def test_la_migracion_da_por_avisadas_las_reservas_de_lo_que_ya_llego():
-    llego = _producto()
-    viajando = _producto(estado="en_transito")
+    llego, viajando, ya_no_viene = _producto(), _producto(estado="en_transito"), _producto(stock=0)
     db = main.SessionLocal()
     try:
-        for producto in (llego, viajando):
+        for producto in (llego, viajando, ya_no_viene):
             db.add(main.models.Reserva(producto_id=producto.id, comprador_id=uuid.uuid4()))
+        db.add(main.models.EnvioAlmacen(producto_id=ya_no_viene.id, productor_id=ya_no_viene.productor_id, cantidad=0,
+                                        estado="anulado"))
         db.commit()
     finally:
         db.close()
 
     migraciones.marcar_reservas_ya_avisadas(main.engine)
 
-    [de_lo_que_llego] = _leer(main.models.Reserva, main.models.Reserva.producto_id == llego.id, todas=True)
-    [de_lo_que_viaja] = _leer(main.models.Reserva, main.models.Reserva.producto_id == viajando.id, todas=True)
-    assert de_lo_que_llego.avisada_en is not None
-    assert de_lo_que_viaja.avisada_en is None
+    def avisada(producto):
+        [reserva] = _leer(main.models.Reserva, main.models.Reserva.producto_id == producto.id, todas=True)
+        return reserva.avisada_en is not None
+
+    assert (avisada(llego), avisada(viajando), avisada(ya_no_viene)) == (True, False, False)

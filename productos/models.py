@@ -255,6 +255,8 @@ class EnvioAlmacen(Base):
     Viaja (en_camino) hasta que el admin confirma cuánto llegó (recibido): eso SUMA al stock del almacén y sella su
     propio bloque en la cadena. Las reglas de la primera llegada valen para todas: no se recibe más de lo mandado, y si
     llega menos, la diferencia (merma) queda escrita en su bloque y no vuelve a «Te queda por vender».
+    Mientras la cosecha la tenga él, puede mandar menos de lo que declaró (envios_almacen.py): cantidad pasa a ser la nueva,
+    y con 0 el envío queda anulado.
     Un solo envío en camino por producto a la vez: la base lo impide aunque dos lleguen juntos.
     El primer envío de un producto conserva lo de siempre: mientras viaja, el producto está en_transito y su stock es lo
     declarado; al llegar, el stock pasa a ser lo recibido."""
@@ -267,11 +269,13 @@ class EnvioAlmacen(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     producto_id = Column(UUID(as_uuid=True), ForeignKey("productos.id"), nullable=False, index=True)
     productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)  # copia de Producto.productor_id
-    cantidad = Column(Integer, nullable=False)  # lo que mandó, en unidad_medida
+    cantidad = Column(Integer, nullable=False)  # lo que manda, en unidad_medida
+    cantidad_inicial = Column(Integer, nullable=True)  # lo que declaró al principio, si después la bajó
+    bajado_en = Column(DateTime, nullable=True)        # cuándo la bajó por última vez
     # True: el que nació al publicar (su cantidad es cantidad_publicada, que ya no está en «Te queda por vender»).
     # False: un «Mandar al almacén» posterior, que se resta de «Te queda por vender».
     al_publicar = Column(Boolean, nullable=False, default=False)
-    estado = Column(String, nullable=False, default="en_camino")  # en_camino | recibido
+    estado = Column(String, nullable=False, default="en_camino")  # en_camino | recibido | anulado (la bajó a 0)
     fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
     # Quién lo mandó (sub del token del agricultor). Nulo en el primero de los productos que ya viajaban antes.
     solicitado_por = Column(String, nullable=True)

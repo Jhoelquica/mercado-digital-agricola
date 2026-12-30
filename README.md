@@ -359,7 +359,8 @@ Sí se suben las plantillas, con valores de ejemplo que no sirven: `deploy/local
   `rabbitmq-definiciones`, copia que mantiene `scripts/sincronizar_comun.py`). Lo rechazado que no tiene ruta (no
   llega con el nombre de una cola) va a `fallidos.sin_ruta`, el alternate exchange de `fallidos`.
 - Los consumidores son idempotentes: Pedidos y Notificaciones anotan cada `evento_id` en `eventos_procesados` junto
-  con su efecto, y Transporte y Pagos tienen un índice único por pedido (un envío y un pago). Las marcas se guardan
+  con su efecto, y Transporte y Pagos tienen un índice único por pedido (un envío y un pago). Cuando el agricultor baja lo
+  que manda al almacén, el evento lleva la cantidad nueva y Productos y Transporte solo bajan. Las marcas se guardan
   `DIAS_RETENCION_EVENTOS` días (30 por defecto); un hilo de cada servicio borra las más viejas, cada hora.
 - Si Productos no responde al devolver el stock de un pedido, la devolución queda anotada en `devoluciones_stock` y se
   reintenta cada minuto. Si la respuesta se cortó a mitad (pudo haber entrado), queda `dudosa` y se revisa a mano: reponer

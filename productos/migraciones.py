@@ -111,13 +111,15 @@ def marcar_reservas_ya_avisadas(engine):
     """2026-12-21: una reserva guarda cuándo se le avisó que su producto llegó (avisada_en), porque ahora un producto
     puede llegar al almacén varias veces y cada llegada avisa solo a quien espera. Las reservas de antes cuyo producto ya
     está disponible fueron avisadas en su llegada: se marcan. No toca las de un producto con un envío en camino (esas
-    esperan ese envío). Idempotente; devuelve cuántas marcó y nunca lanza."""
+    esperan ese envío) ni las de uno que se anuló (nunca llegó: esperan el siguiente). Idempotente; devuelve cuántas marcó y
+    nunca lanza."""
     try:
         with engine.begin() as conexion:
             marcadas = conexion.execute(text(
                 "UPDATE reservas r SET avisada_en = now() at time zone 'utc' FROM productos p "
                 "WHERE r.producto_id = p.id AND p.estado = 'disponible' AND r.avisada_en IS NULL AND NOT EXISTS ("
-                "  SELECT 1 FROM envios_almacen e WHERE e.producto_id = p.id AND e.estado = 'en_camino')")).rowcount
+                "  SELECT 1 FROM envios_almacen e WHERE e.producto_id = p.id AND e.estado IN ('en_camino', 'anulado'))"
+            )).rowcount
     except Exception:
         logger.exception("No se pudieron marcar como avisadas las reservas de antes")
         return None

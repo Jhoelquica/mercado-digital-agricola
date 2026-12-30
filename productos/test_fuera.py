@@ -255,10 +255,12 @@ def test_no_se_vende_fuera_mas_de_lo_que_queda(monkeypatch):
     assert resp.json()["detail"] == ("No te queda nada por vender de esta cosecha. Si quieres vender por tu cuenta lo que está "
                                      "en el almacén, retíralo primero.")
 
-    # Lo que viaja al almacén todavía no se puede retirar; de lo agotado no hay nada más que decir.
+    # De lo que viaja al almacén se baja el envío si todavía lo tiene él; de lo agotado no hay nada más que decir.
     viajando = _producto(productor_id=productor_id, estado="en_transito", stock=1000, cantidad_publicada=1000)
-    assert _vender_fuera(viajando.id, 1).json()["detail"].endswith(
-        "Lo que mandaste al almacén lo puedes retirar cuando llegue.")
+    main.crear_envios_de_los_que_viajan(main.engine)
+    assert _vender_fuera(viajando.id, 1).json()["detail"] == (
+        "No te queda nada por vender de esta cosecha. Mandaste 1000 kg al almacén y todavía no llegan: si vendiste de ahí, "
+        "baja primero esa cantidad; si ya los recogieron, los puedes retirar cuando lleguen.")
     agotado = _producto(productor_id=productor_id, stock=0, cantidad_publicada=1000)
     assert _vender_fuera(agotado.id, 1).json()["detail"] == "No te queda nada por vender de esta cosecha."
 

@@ -72,8 +72,9 @@ SERVICIOS = {"usuarios": 8006, "productores": 8001, "productos": 8002, "pedidos"
              "transporte": 8004, "notificaciones": 8005, "pagos": 8007, "certificacion": 8008}
 PUERTO_FRONTEND_COMPOSE = 8090
 PUERTO_MINIO = 9000
-# pedidos_{pagos,envios}, transporte_{pagos,productos}, notificaciones_{pedidos,envios,productos,pagos} y pagos_{pedidos,envios}
-COLAS_ESPERADAS = 10
+# pedidos_{pagos,envios}, transporte_{pagos,productos}, notificaciones_{pedidos,envios,productos,pagos}, pagos_{pedidos,envios} y
+# productos_envios
+COLAS_ESPERADAS = 11
 
 resultados = []  # (nivel, nombre, detalle)
 

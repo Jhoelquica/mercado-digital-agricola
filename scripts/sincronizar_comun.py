@@ -38,8 +38,7 @@ import rutas_internas  # scripts/rutas_internas.py
 RAIZ = Path(__file__).resolve().parents[1]
 ORIGEN = RAIZ / "comun"
 TODOS = ("usuarios", "productores", "productos", "pedidos", "transporte", "notificaciones", "pagos", "certificacion")
-# Los que usan RabbitMQ (y tienen pika): Productos publica; Pedidos, Transporte y Pagos publican y consumen;
-# Notificaciones consume.
+# Los que usan RabbitMQ (y tienen pika): Productos, Pedidos, Transporte y Pagos publican y consumen; Notificaciones consume.
 CON_RABBITMQ = ("productos", "pedidos", "transporte", "notificaciones", "pagos")
 # Los consumidores que se protegen de los mensajes repetidos con la tabla eventos_procesados (comun/inbox.py).
 CON_INBOX = ("pedidos", "notificaciones")

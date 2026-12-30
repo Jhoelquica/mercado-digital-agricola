@@ -83,6 +83,13 @@ data:
         },
         {
           "vhost": "/",
+          "name": "productos_envios",
+          "durable": true,
+          "auto_delete": false,
+          "arguments": {}
+        },
+        {
+          "vhost": "/",
           "name": "transporte_pagos",
           "durable": true,
           "auto_delete": false,
@@ -147,6 +154,13 @@ data:
         {
           "vhost": "/",
           "name": "pedidos_pagos.fallidos",
+          "durable": true,
+          "auto_delete": false,
+          "arguments": {}
+        },
+        {
+          "vhost": "/",
+          "name": "productos_envios.fallidos",
           "durable": true,
           "auto_delete": false,
           "arguments": {}
@@ -252,6 +266,14 @@ data:
           "destination": "pedidos_envios",
           "destination_type": "queue",
           "routing_key": "pedidos_envios",
+          "arguments": {}
+        },
+        {
+          "vhost": "/",
+          "source": "eventos_envios",
+          "destination": "productos_envios",
+          "destination_type": "queue",
+          "routing_key": "productos_envios",
           "arguments": {}
         },
         {
@@ -372,6 +394,14 @@ data:
           "destination": "pedidos_pagos.fallidos",
           "destination_type": "queue",
           "routing_key": "pedidos_pagos",
+          "arguments": {}
+        },
+        {
+          "vhost": "/",
+          "source": "fallidos",
+          "destination": "productos_envios.fallidos",
+          "destination_type": "queue",
+          "routing_key": "productos_envios",
           "arguments": {}
         },
         {
