@@ -461,6 +461,7 @@ def recojo_para_mostrar(db, recojo: models.Recojo) -> dict:
         "motivo_cancelacion": recojo.motivo_cancelacion,
         "responder_antes_de": _responder_antes_de(recojo),
         "fecha_creacion": recojo.fecha_creacion,
+        "fecha_aceptado": recojo.fecha_aceptado,  # cuándo lo aceptó el repartidor o se acordó el camión contratado
         "fecha_recogido": recojo.fecha_recogido,
         "fecha_en_almacen": recojo.fecha_en_almacen,
         "fecha_completado": recojo.fecha_completado,

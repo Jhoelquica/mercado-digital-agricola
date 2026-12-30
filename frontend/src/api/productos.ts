@@ -75,12 +75,21 @@ export interface EnvioAlmacen {
   producto_id: string;
   cantidad: number;
   al_publicar: boolean;
-  estado: 'en_camino' | 'recibido';
+  estado: 'en_camino' | 'recibido' | 'anulado';
   fecha_creacion: string | null;
+  // Si bajó lo que mandaba antes de que la recogieran: cuánto era al principio y cuándo lo cambió por última vez.
+  cantidad_inicial: number | null;
+  bajado_en: string | null;
   cantidad_recibida: number | null;
   merma: number | null;
   observaciones: string | null;
   fecha_llegada: string | null;
+}
+
+// El que viaja, en Mis productos: con lo que suman las reservas que lo esperan, en la unidad del producto (quien no dijo
+// cuánto solo cuenta como persona).
+export interface EnvioEnCamino extends EnvioAlmacen {
+  reservado: { personas: number; cantidad: number };
 }
 
 // En la lista del admin: cada envío que viene, con su producto y cuántas reservas lo esperan.
@@ -108,7 +117,7 @@ export interface ResumenFuera {
   // fecha_recojo: el día (en Perú) en que pasa a recogerlo; null solo en los de antes del 2026-12-21.
   retiro_pendiente: { id: string; cantidad: number; fecha_solicitud: string | null; fecha_recojo: string | null } | null;
   oferta_directa: OfertaDirecta | null;
-  envio_en_camino: EnvioAlmacen | null;
+  envio_en_camino: EnvioEnCamino | null;
 }
 
 export interface VentaFuera {
@@ -238,6 +247,8 @@ export const productos = {
   cambiarOfertaDirecta: (id: string, cantidad: number) => request<{ resumen: ResumenFuera }>('productos', `/productos/${id}/oferta-directa`, { method: 'PUT', body: { cantidad } satisfies Esquemas['OfertaDirectaCambiar'], auth: true }),
   enviosAlmacen: {
     enCamino: () => request<EnvioParaRecibir[]>('productos', '/productos/envios-almacen', { auth: true }),
+    // El agricultor manda menos (0: nada). Solo si el envío todavía no tiene recojo: si lo tiene, es recojos.bajar.
+    bajar: (envioId: string, cantidad: number) => request<{ envio: EnvioAlmacen; resumen: ResumenFuera }>('productos', `/productos/envios-almacen/${envioId}/bajar`, { method: 'POST', body: { cantidad } satisfies Esquemas['EnvioAlmacenBajar'], auth: true }),
     // El Admin dice cuánto llegó de verdad (entero, no más de lo declarado) y, si quiere, una observación:
     // el servidor deja ambos escritos en la cadena de certificación del producto.
     confirmarLlegada: (envioId: string, cantidadRecibida: number, observaciones = '') => request<{ envio: EnvioAlmacen; producto: { id: string; estado: string; stock: number } }>('productos', `/productos/envios-almacen/${envioId}/confirmar-llegada`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),

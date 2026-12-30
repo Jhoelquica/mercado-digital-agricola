@@ -28,6 +28,11 @@ const TIPOS: Record<string, { grupo: string; icono: string; titulo: string }> = 
   // H8, para los admins
   recojo_sin_vehiculo: { grupo: 'envio', icono: 'truck-off', titulo: 'Recojo sin vehículo' },
   recojo_anulado_contratado: { grupo: 'envio', icono: 'truck-return', titulo: 'Recojo anulado' },
+  recojo_bajado_contratado: { grupo: 'envio', icono: 'phone-calling', titulo: 'Flete por acordar otra vez' },
+  // El agricultor manda menos al almacén, o nada: para el repartidor que iba y para quien lo había reservado
+  recojo_bajado: { grupo: 'envio', icono: 'scale', titulo: 'Cambió tu recojo' },
+  recojo_anulado: { grupo: 'envio', icono: 'truck-return', titulo: 'Recojo anulado' },
+  reserva_sin_envio: { grupo: 'producto', icono: 'bell-pause', titulo: 'Tu reserva sigue en espera' },
   devolucion_a_mano: { grupo: 'pedido', icono: 'building-bank', titulo: 'Devolución por hacer' },
   // Retiros del almacén (2026-12-21): el primero es para los admins; los demás, para el agricultor que lo pidió.
   retiro_solicitado: { grupo: 'producto', icono: 'package-export', titulo: 'Retiro del almacén pedido' },
@@ -36,6 +41,7 @@ const TIPOS: Record<string, { grupo: string; icono: string; titulo: string }> = 
   retiro_por_vencer: { grupo: 'producto', icono: 'calendar-event', titulo: 'Mañana vence tu retiro' },
   retiro_vencido: { grupo: 'producto', icono: 'clock-x', titulo: 'Tu retiro venció' },
 };
+const AVISOS_DEL_ALMACEN_AL_ADMIN = new Set(['recojo_sin_vehiculo', 'recojo_anulado_contratado', 'recojo_bajado_contratado']);
 const AVISOS_DE_RETIRO_DEL_AGRICULTOR = new Set(['retiro_cancelado', 'retiro_entregado', 'retiro_por_vencer', 'retiro_vencido']);
 const tipoDe = (tipo: string) => TIPOS[tipo] || { grupo: 'otro', icono: 'bell', titulo: 'Aviso' };
 
@@ -96,7 +102,12 @@ function TarjetaNotificacion({ n, i, nueva }: { n: Notificacion; i: number; nuev
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/productor/productos'); }}>Ver mis productos <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.tipo === 'retiro_solicitado') {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver retiros del almacén <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
-  } else if (n.tipo === 'recojo_sin_vehiculo' || n.tipo === 'recojo_anulado_contratado') {
+  } else if (n.tipo === 'recojo_bajado' || n.tipo === 'recojo_anulado') {
+    acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/repartidor/recojos'); }}>Ver mis recojos <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
+  } else if (n.tipo === 'reserva_sin_envio') {
+    // Sin enlace al producto: si no le queda nada en ChakraShop, volvió a los borradores del agricultor.
+    acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/'); }}>Ver otros productos <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
+  } else if (AVISOS_DEL_ALMACEN_AL_ADMIN.has(n.tipo)) {
     acciones = <button type="button" className="notif-accion" onClick={() => { void navigate('/admin/transito'); }}>Ver productos en tránsito <i className="ti ti-arrow-right" aria-hidden="true" /></button>;
   } else if (n.tipo === 'devolucion_a_mano') {
     // Para los admins: "Mis pedidos" es del comprador; ellos la anotan en Transferencias.

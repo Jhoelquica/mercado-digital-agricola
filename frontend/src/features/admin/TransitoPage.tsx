@@ -8,9 +8,10 @@ import { productos, type EnvioParaRecibir } from '../../api/productos';
 import { recojos, type Recojo } from '../../api/recojos';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { manejarError, toast } from '../../components/Toast';
-import { formatearMoneda } from '../../lib/formato';
+import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
 import { etiquetaDeGeocercaDelAlmacen } from '../../lib/geocerca';
-import { CODIGOS_UNIDADES, infoUnidad, nombreCategoria } from '../../lib/productos';
+import { cantidadCon, CODIGOS_UNIDADES, infoUnidad, nombreCategoria } from '../../lib/productos';
+import { fletePorAcordarDeNuevo } from '../../lib/recojos';
 import { datosTransporteContratado, evaluarCantidadLlegada, fechaHoraLegible, type CamposTransporteContratado } from '../../lib/reglas';
 import { formatearTelefono } from '../pedidos/estadoPedido';
 import { formatearFechaCorta } from '../productor/comun';
@@ -28,12 +29,21 @@ const CAMPOS_TRANSPORTE: { campo: keyof CamposTransporteContratado; etiqueta: st
   { campo: 'fecha', etiqueta: 'Día y hora del recojo', tipo: 'datetime-local', extra: {} },
   { campo: 'flete', etiqueta: 'Flete acordado (S/)', tipo: 'number', extra: { inputMode: 'decimal', min: '1', step: 'any' } },
 ];
-const VACIO_TRANSPORTE: CamposTransporteContratado = { nombre: '', telefono: '', placa: '', capacidadKg: '', capacidadSacos: '', fecha: '', flete: '' };
+// Vacío la primera vez; con lo acordado, si lo va a cambiar (la fecha es la que escribió, en hora de Perú).
+function acordado(t: Recojo['transporte_contratado'], flete: number | null): CamposTransporteContratado {
+  return {
+    nombre: t?.nombre ?? '', telefono: t?.telefono ?? '', placa: t?.placa ?? '', capacidadKg: String(t?.capacidad_kg ?? ''), capacidadSacos: String(t?.capacidad_sacos ?? ''),
+    fecha: t?.fecha_programada?.slice(0, 16) ?? '', flete: t && flete != null ? String(flete) : '',
+  };
+}
 
-function FormTransporteContratado({ r }: { r: Recojo }) {
+// Asigna el transporte que contrató el admin o, si ya había uno, cambia lo acordado (urgente: el agricultor bajó la
+// cantidad después de acordar el flete).
+function FormTransporteContratado({ r, urgente }: { r: Recojo; urgente: boolean }) {
   const refrescar = useRefrescarAdmin();
+  const yaAcordado = Boolean(r.transporte_contratado);
   const [abierto, setAbierto] = useState(false);
-  const [valores, setValores] = useState(VACIO_TRANSPORTE);
+  const [valores, setValores] = useState(() => acordado(r.transporte_contratado, r.costo));
   const [error, setError] = useState<{ campo: keyof CamposTransporteContratado; texto: string } | null>(null);
   const [enviando, setEnviando] = useState(false);
   const form = useRef<HTMLFormElement>(null);
@@ -50,7 +60,7 @@ function FormTransporteContratado({ r }: { r: Recojo }) {
     setEnviando(true);
     try {
       await recojos.contratarTransporte(r.id, resultado.datos);
-      toast('Transporte asignado: le avisamos al agricultor quién va, cuándo y el flete 🚚');
+      toast(yaAcordado ? 'Anotado: le avisamos al agricultor cómo quedó 🚚' : 'Transporte asignado: le avisamos al agricultor quién va, cuándo y el flete 🚚');
       await refrescar('transito');
     } catch (err) {
       setEnviando(false);
@@ -64,12 +74,13 @@ function FormTransporteContratado({ r }: { r: Recojo }) {
   const id = r.id;
   return (
     <>
-      <button ref={botonAbrir} type="button" className={`btn ${r.sin_vehiculo_registrado ? 'btn-primary' : 'btn-outline'} btn-sm btn-abrir-transporte ${abierto ? 'hidden' : ''}`} data-recojo-id={id} aria-expanded={abierto} aria-controls={`ft-${id}`}
-        onClick={() => { setAbierto(true); enfocar('nombre'); }}>
-        <i className="ti ti-truck-delivery" aria-hidden="true" /> Asignar transporte contratado</button>
+      <button ref={botonAbrir} type="button" className={`btn ${urgente ? 'btn-primary' : 'btn-outline'} btn-sm btn-abrir-transporte ${abierto ? 'hidden' : ''}`} data-recojo-id={id} aria-expanded={abierto} aria-controls={`ft-${id}`}
+        onClick={() => { setAbierto(true); enfocar(yaAcordado ? 'flete' : 'nombre'); }}>
+        <i className={`ti ti-${yaAcordado ? 'cash-edit' : 'truck-delivery'}`} aria-hidden="true" /> {!yaAcordado ? 'Asignar transporte contratado' : urgente ? 'Anotar el flete nuevo' : 'Cambiar lo acordado'}</button>
       <form ref={form} className={`form-transporte ${abierto ? '' : 'hidden'}`} id={`ft-${id}`} data-recojo-id={id} noValidate onSubmit={(e) => { void enviar(e); }}>
         <p className="ft-titulo"><strong>Transporte contratado</strong>
-          <small>El conductor no necesita la app: tú marcas cuándo la recogió y le pagas el flete por fuera. Al agricultor le avisamos quién va, cuándo y cuánto cuesta (se le descuenta al vender).</small></p>
+          <small>{yaAcordado ? 'Cambia lo que hayas acordado con el conductor. Al agricultor le avisamos cómo quedó.'
+            : 'El conductor no necesita la app: tú marcas cuándo la recogió y le pagas el flete por fuera. Al agricultor le avisamos quién va, cuándo y cuánto cuesta (se le descuenta al vender).'}</small></p>
         <div className="ft-campos">
           {CAMPOS_TRANSPORTE.map((c) => {
             const conError = error?.campo === c.campo;
@@ -83,7 +94,7 @@ function FormTransporteContratado({ r }: { r: Recojo }) {
           })}
         </div>
         <div className="ft-acciones">
-          <button type="submit" className="btn btn-primary btn-sm" disabled={enviando}><i className="ti ti-send" aria-hidden="true" /> Asignar y avisar al agricultor</button>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={enviando}><i className="ti ti-send" aria-hidden="true" /> {yaAcordado ? 'Guardar' : 'Asignar'} y avisar al agricultor</button>
           <button type="button" className="btn btn-ghost btn-sm btn-cerrar-transporte" disabled={enviando} onClick={() => { setAbierto(false); setTimeout(() => botonAbrir.current?.focus()); }}>Cancelar</button>
         </div>
       </form>
@@ -109,7 +120,7 @@ function BotonRecogidoContratado({ r }: { r: Recojo }) {
 }
 
 // Cómo llega al almacén la cosecha que se espera (lo que eligió el agricultor; ver transporte/logica_recojos.py).
-function LlegadaEsperada({ r }: { r: Recojo | null }) {
+function LlegadaEsperada({ e, r }: { e: EnvioParaRecibir; r: Recojo | null }) {
   if (!r) return <p className="alm-admin-llega sin-coordinar"><i className="ti ti-help-circle" aria-hidden="true" /> El agricultor todavía no dijo cómo la trae.</p>;
   if (r.modalidad === 'productor') {
     return <p className="alm-admin-llega"><i className="ti ti-walk" aria-hidden="true" /> La trae el agricultor{r.fecha_estimada ? ` el ${formatearFechaCorta(r.fecha_estimada)}` : ''}.</p>;
@@ -117,6 +128,7 @@ function LlegadaEsperada({ r }: { r: Recojo | null }) {
   const t = r.transporte_contratado;
   if (t) {
     // H8: el camión que contrató el admin (el conductor no tiene la app: el admin marca cuándo la recogió).
+    const porAcordar = fletePorAcordarDeNuevo(e, r);
     return (
       <>
         <p className={`alm-admin-llega${r.estado === 'recogido' ? ' lista' : ''}`}><i className="ti ti-truck" aria-hidden="true" />{' '}
@@ -124,7 +136,13 @@ function LlegadaEsperada({ r }: { r: Recojo | null }) {
             ? <>{t.nombre} la recoge el {fechaHoraLegible(t.fecha_programada)} (vehículo {t.placa}, <a href={`tel:${t.telefono ?? ''}`}>{formatearTelefono(t.telefono)}</a>).</>
             : `${t.nombre} (vehículo ${t.placa}) ya la recogió y la trae: pésala y confirma la llegada.`}</span>
           <small>Transporte contratado. Flete de {formatearMoneda(r.costo)}: se lo pagas tú al conductor y se le descuenta al agricultor al vender.</small></p>
-        {r.estado === 'asignado' && <BotonRecogidoContratado r={r} />}
+        {porAcordar && <p className="alm-admin-llega sin-coordinar" role="status"><i className="ti ti-alert-triangle" aria-hidden="true" /> <span>Acuerda otra vez el flete: los {formatearMoneda(r.costo)} se acordaron antes de que el agricultor mandara menos. Anótalo aunque no cambie.</span></p>}
+        {r.estado === 'asignado' && (
+          <div className="alm-admin-contratado">
+            <FormTransporteContratado r={r} urgente={porAcordar} />
+            <BotonRecogidoContratado r={r} />
+          </div>
+        )}
       </>
     );
   }
@@ -147,7 +165,7 @@ function LlegadaEsperada({ r }: { r: Recojo | null }) {
         <small>{sinVehiculo
           ? `Costo estimado con la tarifa de la app: ${formatearMoneda(r.costo)}. Si contratas un camión, el flete que acuerdes lo reemplaza.`
           : `Recojo de ${formatearMoneda(r.costo)}: se le paga al repartidor y se le descuenta al agricultor al vender.`}</small></p>
-      {['pendiente_asignacion', 'propuesto'].includes(r.estado) && <FormTransporteContratado r={r} />}
+      {['pendiente_asignacion', 'propuesto'].includes(r.estado) && <FormTransporteContratado r={r} urgente={r.sin_vehiculo_registrado} />}
     </>
   );
 }
@@ -229,7 +247,8 @@ function TarjetaLlegada({ envio: e, recojo, indice }: LlegadaPendiente & { indic
         {dato('Reservas', e.reservas)}
       </div>
       {!e.al_publicar && <p className="alm-admin-llega"><i className="ti ti-stack-push" aria-hidden="true" /> Ya se vende en el almacén: lo que llegue se suma a su stock.</p>}
-      <LlegadaEsperada r={recojo} />
+      {e.cantidad_inicial != null && <p className="alm-admin-llega"><i className="ti ti-trending-down" aria-hidden="true" /> <span>El {formatearFechaServidor(e.bajado_en)}, el agricultor bajó lo que manda de {cantidadCon(e.cantidad_inicial, e.unidad_medida)} a {cantidadCon(e.cantidad, e.unidad_medida)}.</span></p>}
+      <LlegadaEsperada e={e} r={recojo} />
       {e.registro_produccion_id && <EtiquetaGeocerca registroId={e.registro_produccion_id} />}
       <FormLlegada e={e} unidad={unidad} />
     </div>
@@ -245,7 +264,8 @@ export default function TransitoPage() {
       <EncabezadoSeccion icono="building-warehouse" titulo="Productos en tránsito" alRefrescar={() => { void refrescar('transito', 'retiros'); }} />
       <div id="productos-transito-lista" className="grid-admin">
         {consulta.isFetching && !consulta.data ? <SkeletonFilas cantidad={2} />
-          : lista.map((item, i) => <TarjetaLlegada key={`${item.envio.id}-${item.recojo?.estado ?? ''}-${item.recojo?.transporte_contratado ? 'c' : ''}`} {...item} indice={i} />)}
+          // Si cambia la cantidad o lo acordado, la tarjeta se arma de nuevo: sus formularios empiezan con los datos de ahora.
+          : lista.map((item, i) => <TarjetaLlegada key={`${item.envio.id}-${item.envio.cantidad}-${item.recojo?.estado ?? ''}-${item.recojo?.transporte_contratado ? item.recojo.fecha_aceptado : ''}`} {...item} indice={i} />)}
       </div>
       {consulta.data && !lista.length && (
         <div id="productos-transito-empty" className="empty-state">

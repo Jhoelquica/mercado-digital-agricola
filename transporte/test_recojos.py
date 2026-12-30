@@ -673,11 +673,12 @@ def test_con_camion_contratado_se_avisa_a_los_admins_y_se_acuerda_de_nuevo(mundo
     recojo_id = _pedir(mundo).json()["id"]
     contratar = lambda **c: client.post(f"/recojos/{recojo_id}/transporte-contratado", json=_camion(peso, **c))
     _como(str(uuid.uuid4()), "admin")
-    assert contratar().status_code == 200
+    acordado = contratar().json()["fecha_aceptado"]
     monkeypatch.setattr(logica_recojos, "cotizar", lambda *a: pytest.fail("el flete lo acuerda el admin: no se cotiza"))
 
     recojo = _bajar(recojo_id, 1000).json()
     assert (recojo["estado"], recojo["cantidad"], recojo["peso_kg"], recojo["sacos"], recojo["costo"]) == ("asignado", 1000, 1000.0, 20, 350.0)
+    assert recojo["fecha_aceptado"] == acordado  # bajar no es acordarlo: su pantalla le pide al admin que lo hable otra vez
     assert _avisos(mundo, "recojo_bajado_contratado") == [{
         "evento": "recojo_bajado_contratado", "recojo_id": recojo_id, "producto_id": mundo["producto_id"],
         "producto_nombre": "Papa amarilla QA", "transportista_nombre": "Juan Quispe", "transportista_telefono": "987654321",
@@ -687,6 +688,7 @@ def test_con_camion_contratado_se_avisa_a_los_admins_y_se_acuerda_de_nuevo(mundo
     _como(str(uuid.uuid4()), "admin")
     resp = contratar(flete=220, capacidad_kg=1200, capacidad_sacos=None)  # el mismo conductor, con el flete nuevo
     assert (resp.status_code, resp.json()["costo"], resp.json()["estado"]) == (200, 220.0, "asignado")
+    assert resp.json()["fecha_aceptado"] > acordado
     al_agricultor = _avisos(mundo, "recojo_actualizado")[-1]
     assert (al_agricultor["usuario_id"], al_agricultor["costo"]) == (AGRICULTOR, 220.0)
     assert client.post(f"/recojos/{recojo_id}/recogido-contratado").status_code == 200

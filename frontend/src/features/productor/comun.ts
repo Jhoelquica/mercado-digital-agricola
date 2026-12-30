@@ -3,8 +3,10 @@ import { chacras } from '../../api/chacras';
 import { ApiError } from '../../api/errors';
 import { productores, type CatalogoPlantillas, type RegistroProduccion } from '../../api/productores';
 import { productos, type ProductoMio } from '../../api/productos';
+import { recojos, type Recojo } from '../../api/recojos';
 import { transporte } from '../../api/transporte';
 import { useAuth } from '../../auth/AuthContext';
+import { manejarError } from '../../components/Toast';
 
 // ---- Consultas del panel del agricultor (compartidas por sus pestañas) ----
 export function usePerfilProductor() {
@@ -20,6 +22,12 @@ export function usePerfilProductor() {
 export const useRegistros = (activo = true) => useQuery({ queryKey: ['productor', 'registros'], queryFn: productores.produccion.listarMe, enabled: activo });
 export const useChacras = (activo = true) => useQuery({ queryKey: ['productor', 'chacras'], queryFn: chacras.misChacras, enabled: activo });
 export const useMisProductos = (activo = true) => useQuery({ queryKey: ['productor', 'mis-productos'], queryFn: productos.mios, enabled: activo });
+// Cómo llega al almacén lo que mandó.
+export const useRecojos = (activo = true) => useQuery({
+  queryKey: ['productor', 'recojos'],
+  queryFn: () => recojos.mios().catch((err) => { manejarError(err, 'cargar cómo llegan tus cosechas al almacén'); return [] as Recojo[]; }),
+  enabled: activo,
+});
 // Los pedidos que lleva él mismo (poco frecuente): ver PedidosPorLlevar.tsx.
 export const usePedidosPorLlevar = () => useQuery({ queryKey: ['productor', 'por-llevar'], queryFn: transporte.porEntregar });
 // El catálogo de etapas y rubros (público): sin él, solo no se muestran los nombres de las etapas.

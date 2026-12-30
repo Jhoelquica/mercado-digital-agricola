@@ -33,6 +33,11 @@ export interface components {
             /** Cantidad */
             cantidad: number;
         };
+        /** EnvioAlmacenBajar */
+        EnvioAlmacenBajar: {
+            /** Cantidad */
+            cantidad: number;
+        };
         /**
          * EnvioAlmacenCrear
          * @description «Mandar al almacén»: cuánto de lo que le queda manda el agricultor (en la unidad del producto).

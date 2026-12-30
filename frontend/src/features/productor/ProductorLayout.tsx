@@ -4,8 +4,7 @@ import { porLlevarAlAlmacen, recojoDelEnvio } from '../../lib/recojos';
 import { SECCIONES_PRODUCTOR } from '../../router/secciones';
 import { AltaPerfil } from './AltaPerfil';
 import { AsistentesDelAgricultor } from './asistente/AsistentesDelAgricultor';
-import { ESTADOS_POR_COMPLETAR, useMisProductos, usePerfilProductor, useRegistros } from './comun';
-import { useRecojos } from './productos/LlegadasAlmacen';
+import { ESTADOS_POR_COMPLETAR, useMisProductos, usePerfilProductor, useRecojos, useRegistros } from './comun';
 
 export default function ProductorLayout() {
   const { actual } = useIdioma();

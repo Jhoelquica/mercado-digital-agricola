@@ -13,10 +13,9 @@ import { useGrafico } from '../../components/Grafico';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../lib/formato';
+import { cantidadCon } from '../../lib/productos';
 import { VentasProductor } from '../ventas/ventas';
-import { badgeDeEstado, calcularResumenEconomico, contarSiembras, palabrasDelProducto, sinGastosAnotados, useMisProductos, useRegistros } from './comun';
-import { cantidadCon } from './productos/FueraDeChakraShop';
-import { useRecojos } from './productos/LlegadasAlmacen';
+import { badgeDeEstado, calcularResumenEconomico, contarSiembras, palabrasDelProducto, sinGastosAnotados, useMisProductos, useRecojos, useRegistros } from './comun';
 
 // /ventas/mias acepta hasta 24 meses: lo vendido en ChakraShop antes de eso no entra en la ganancia real.
 const MESES_GANANCIA_REAL = 24;

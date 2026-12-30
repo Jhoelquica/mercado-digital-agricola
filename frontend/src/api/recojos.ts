@@ -26,6 +26,7 @@ export interface Recojo {
   motivo_cancelacion: string | null;
   responder_antes_de: string | null;
   fecha_creacion: string | null;
+  fecha_aceptado: string | null;   // cuándo lo aceptó el repartidor o se acordó el camión contratado
   fecha_recogido: string | null;
   fecha_en_almacen: string | null;
   fecha_completado: string | null;
@@ -59,6 +60,8 @@ export const recojos = {
   pedir: (datos: Esquemas['RecojoCrear']) => request<Recojo>('transporte', '/recojos', { method: 'POST', body: datos, auth: true }),
   mios: () => request<Recojo[]>('transporte', '/recojos/mios', { auth: true }),
   cancelar: (id: string) => request<Recojo>('transporte', `/recojos/${id}/cancelar`, { method: 'POST', auth: true }),
+  // Mandar menos (0: nada) mientras no la recojan. Productos baja el envío unos segundos después (BajarEnvio.tsx).
+  bajar: (id: string, cantidad: number) => request<Recojo>('transporte', `/recojos/${id}/bajar`, { method: 'POST', body: { cantidad } satisfies Esquemas['RecojoBajar'], auth: true }),
   // Repartidor: los que le ofrecieron y los que tiene a cargo, y cada paso.
   propuestas: () => request<Recojo[]>('transporte', '/recojos/propuestas', { auth: true }),
   asignados: () => request<Recojo[]>('transporte', '/recojos/asignados', { auth: true }),
@@ -68,7 +71,8 @@ export const recojos = {
   enAlmacen: (id: string) => request<Recojo>('transporte', `/recojos/${id}/en-almacen`, { method: 'POST', auth: true }),
   // Admin: cómo llega cada cosecha que se espera en el almacén.
   enCurso: () => request<Recojo[]>('transporte', '/recojos', { auth: true }),
-  // Admin (H8): el camión que contrató cuando ningún vehículo registrado carga la cosecha, y cuándo lo recogió.
+  // Admin (H8): el camión que contrató cuando ningún vehículo registrado carga la cosecha (lo mismo para acordarlo otra
+  // vez) y cuándo lo recogió.
   contratarTransporte: (id: string, datos: Esquemas['TransporteContratado']) => request<Recojo>('transporte', `/recojos/${id}/transporte-contratado`, { method: 'POST', body: datos, auth: true }),
   recogidoContratado: (id: string) => request<Recojo>('transporte', `/recojos/${id}/recogido-contratado`, { method: 'POST', auth: true }),
 };

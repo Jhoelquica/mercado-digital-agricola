@@ -85,6 +85,9 @@ export function unidadPlural(codigo: string | null | undefined, cantidad: number
   return cantidad === 1 ? info.singular : info.plural;
 }
 
+// "300 kg", "1 saco": una cantidad con su unidad.
+export const cantidadCon = (n: number, unidad: string | null | undefined) => `${n.toLocaleString('es-PE', { maximumFractionDigits: 2 })} ${unidadPlural(unidad, n)}`;
+
 export function unidadCorta(codigo: string | null | undefined): string {
   return infoUnidad(codigo).singular;
 }

@@ -8,14 +8,14 @@ import { productos, type ProductoMio } from '../../api/productos';
 import { SkeletonFilas } from '../../components/SkeletonFilas';
 import { Texto } from '../../idioma/IdiomaContext';
 import { formatearFechaServidor, formatearMoneda } from '../../lib/formato';
-import { iconoCategoria, nombreCategoria, unidadCorta, unidadPlural } from '../../lib/productos';
+import { cantidadCon, iconoCategoria, nombreCategoria, unidadCorta, unidadPlural } from '../../lib/productos';
 import { porLlevarAlAlmacen } from '../../lib/recojos';
 import { FORMAS_DE_VENTA } from '../../lib/reparto';
 import { MediaProducto, SkeletonProductos } from '../catalogo/TarjetasProducto';
 import { abrirModalCertificacion } from '../producto/ModalCertificacion';
 import { Estrellas } from '../producto/ResenasDetalle';
 import { palabrasDelProducto, useChacras, useMisProductos, useRegistros, type Palabras } from './comun';
-import { cantidadCon, ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
+import { ChipsFuera, PanelFuera } from './productos/FueraDeChakraShop';
 import { GestorFotos } from './productos/GestorFotos';
 import { GestorUnidades } from './productos/GestorUnidades';
 import { LlegadasAlmacen } from './productos/LlegadasAlmacen';
@@ -136,7 +136,8 @@ export default function ProductosPage() {
   return (
     <div className="productor-tab-panel active" data-tab-panel="productos">
       {/* Cómo llega al almacén lo que mandó: lo lleva el agricultor o lo recoge un repartidor. */}
-      {!misProductos.isLoading && <LlegadasAlmacen porLlevar={porLlevarAlAlmacen(lista)} registros={registros.data ?? []} chacras={chacras.data ?? []} />}
+      {/* Espera a las cosechas y a las chacras: el recojo empieza marcado en la chacra de ese producto. */}
+      {!misProductos.isLoading && !registros.isLoading && !chacras.isLoading && <LlegadasAlmacen porLlevar={porLlevarAlAlmacen(lista)} registros={registros.data ?? []} chacras={chacras.data ?? []} />}
 
       <div className="section-header inner">
         <h3><Texto clave="seccion.publicados">Mis productos publicados</Texto></h3>

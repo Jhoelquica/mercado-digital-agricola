@@ -10,15 +10,15 @@ import { SkeletonFilas } from '../../../components/SkeletonFilas';
 import { manejarError, toast } from '../../../components/Toast';
 import { cuandoCorto, cuandoEs, diaCorto, DIAS_PARA_RECOGER, diasParaRecoger, fichaDeDia } from '../../../lib/diaDeRecojo';
 import { formatearFechaCortaServidor, formatearMoneda } from '../../../lib/formato';
-import { unidadPlural } from '../../../lib/productos';
+import { cantidadCon, unidadPlural } from '../../../lib/productos';
+import { puedeMandarMenos, quePasaAlMandarMenos, recojoDelEnvio, sacarDelEnvio, type AlMandarMenos } from '../../../lib/recojos';
 import { FORMAS_DE_VENTA } from '../../../lib/reparto';
-import { fechaIso, formatearFechaCorta, sumarDias, type Palabras } from '../comun';
+import { fechaIso, formatearFechaCorta, sumarDias, useRecojos, type Palabras } from '../comun';
+import { mandarMenos, QuePasa } from './MandarMenos';
 
 // Mismo tope que el servidor (VENTA_FUERA_ANTIGUEDAD_MAXIMA_DIAS).
 const ANTIGUEDAD_MAXIMA_DIAS = 366;
 
-const numero = (n: number) => n.toLocaleString('es-PE', { maximumFractionDigits: 2 });
-export const cantidadCon = (n: number, unidad: string | null | undefined) => `${numero(n)} ${unidadPlural(unidad, n)}`;
 const leerNumero = (texto: string) => (texto.trim() === '' ? NaN : Number(texto.replace(',', '.')));
 
 const ESTADO_RETIRO: Record<EstadoRetiro, string> = { pendiente: 'Por recoger', entregado: 'Entregado', cancelado: 'Cancelado', vencido: 'Venció' };
@@ -89,32 +89,56 @@ function ConfirmarEnLinea({ texto, pregunta, si, alConfirmar }: { texto: ReactNo
   );
 }
 
+// Lo que manda al almacén y todavía tiene él: si no le alcanza para anotar una venta, puede sacar de ahí lo que falta.
+export interface DelEnvio {
+  cantidad: number;
+  quePasa: (queda: number) => AlMandarMenos[];
+  dejarEn: (queda: number) => Promise<boolean>;            // false: se bajó, pero todavía no se ve
+  recargar: () => void;
+}
+
 interface PropsFormVenta {
   p: ProductoMio;
-  disponible: number;                                      // lo más que puede anotar
+  disponible: number;                                      // lo más que puede anotar sin tocar el envío
   enOferta: number;                                        // lo que tiene en «lo entrego yo»: una venta por su cuenta nunca sale de ahí
+  delEnvio?: DelEnvio | null;
   aviso?: (cantidad: number) => string | null;             // qué más cambia al guardar (el borrador baja lo del almacén)
   antesDeAnotar?: (cantidad: number) => Promise<void>;     // y lo que hay que guardar antes para que cambie
   alTerminar: (guardada: boolean) => void;
 }
 
-export function FormVenta({ p, disponible, enOferta, aviso, antesDeAnotar, alTerminar }: PropsFormVenta) {
+// Hasta cuánto puede anotar y por qué, cuando escribió más que eso.
+function comoMucho(disponible: number, enOferta: number, enElEnvio: number, unidad: string): string {
+  const oferta = enOferta > 0 ? ` Tienes ${cantidadCon(enOferta, unidad)} en «${FORMAS_DE_VENTA.entregoYo}»: si vendiste de ahí, baja primero esa cantidad.` : '';
+  if (!enElEnvio) return `Solo te quedan ${cantidadCon(disponible, unidad)} por vender.${oferta}`;
+  const deDonde = `${cantidadCon(enElEnvio, unidad)} que mandas al almacén y todavía tienes`;
+  return `Como mucho ${cantidadCon(disponible + enElEnvio, unidad)}: ${disponible > 0 ? `${cantidadCon(disponible, unidad)} que te quedan por vender y ` : ''}${deDonde}.${oferta}`;
+}
+
+export function FormVenta({ p, disponible, enOferta, delEnvio, aviso, antesDeAnotar, alTerminar }: PropsFormVenta) {
   const id = useId();
   const unidad = p.unidad_medida || 'kg';
   const hoy = fechaIso(new Date());
   const [cantidad, setCantidad] = useState('');
   const [precio, setPrecio] = useState('');
   const [fecha, setFecha] = useState(hoy);
+  const [sacar, setSacar] = useState(false);
+  const [faltaMarcar, setFaltaMarcar] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [enviando, setEnviando] = useState(false);
   const campoCantidad = useRef<HTMLInputElement>(null);
+  const campoSacar = useRef<HTMLInputElement>(null);
   const campoPrecio = useRef<HTMLInputElement>(null);
 
   const n = leerNumero(cantidad);
+  const enElEnvio = delEnvio?.cantidad ?? 0;
+  const falta = n > 0 ? sacarDelEnvio(n, disponible, enElEnvio) : null;
+  const quedaEnElEnvio = enElEnvio - (falta ?? 0);
   const errorCantidad = cantidad.trim() === '' ? null
     : !(n > 0) ? 'Escribe cuánto vendiste: más de 0.'
-    : n > disponible ? `Solo te quedan ${cantidadCon(disponible, unidad)} por vender.${enOferta > 0 ? ` Tienes ${cantidadCon(enOferta, unidad)} en «${FORMAS_DE_VENTA.entregoYo}»: si vendiste de ahí, baja primero esa cantidad.` : ''}` : null;
-  const ayudaCantidad = errorCantidad ?? (n > 0 ? aviso?.(n) : null) ?? `Te quedan ${cantidadCon(disponible, unidad)} por vender.`;
+    : n > disponible && !falta ? comoMucho(disponible, enOferta, enElEnvio, unidad) : null;
+  const ayudaCantidad = errorCantidad ?? (n > 0 ? aviso?.(n) : null)
+    ?? (disponible > 0 || !enElEnvio ? `Te quedan ${cantidadCon(disponible, unidad)} por vender.` : `Puedes sacar hasta ${cantidadCon(enElEnvio, unidad)} de lo que mandas al almacén.`);
   const precioNumero = leerNumero(precio);
   const conPrecio = precio.trim() !== '';
   const errorPrecio = conPrecio && !(precioNumero > 0) ? 'El precio debe ser mayor a 0, o déjalo vacío.' : null;
@@ -123,25 +147,39 @@ export function FormVenta({ p, disponible, enOferta, aviso, antesDeAnotar, alTer
   async function guardar(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!(n > 0) || errorCantidad) { campoCantidad.current?.focus(); return; }
+    if (falta && !sacar) { setFaltaMarcar(true); campoSacar.current?.focus(); return; }
     if (errorPrecio) { campoPrecio.current?.focus(); return; }
     setEnviando(true);
     setError(null);
+    let sacado = false;
     try {
       const vendida = Math.round(n * 100) / 100;
+      if (falta && delEnvio) {
+        const yaSeVe = await delEnvio.dejarEn(quedaEnElEnvio);
+        sacado = true;
+        if (!yaSeVe) throw new Error('Todavía se está actualizando: espera un momento y guárdala otra vez.');
+      }
       await antesDeAnotar?.(vendida);
       const { estado } = await productos.fuera.registrarVenta(p.id, {
         cantidad: vendida,
         precio_unitario: conPrecio ? Math.round(precioNumero * 100) / 100 : null,
         fecha_venta: fecha || null,
       });
+      const queda = !sacado ? '' : quedaEnElEnvio > 0 ? `. Ahora mandas ${cantidadCon(quedaEnElEnvio, unidad)} al almacén`
+        : estado === 'borrador' ? `. ${p.nombre} volvió a tus borradores` : '. Ya no mandas nada al almacén';
       toast(estado === 'cerrado'
         ? 'Listo: vendiste todo por tu cuenta. Salió de tus borradores y tus ventas quedan en «Mis productos».'
-        : `Venta anotada: ${cantidadCon(vendida, unidad)} vendidos por tu cuenta`);
+        : `Venta anotada: ${cantidadCon(vendida, unidad)} vendidos por tu cuenta${queda}`);
       alTerminar(true);
     } catch (err) {
       // Lo escrito se queda: solo se muestra por qué no se pudo.
-      setError((err as Error).message || 'No se pudo anotar la venta.');
+      const motivo = (err as Error).message || 'No se pudo anotar la venta.';
+      setError(motivo);
       setEnviando(false);
+      if (sacado) { // el envío ya bajó: la tarjeta se pone al día (y puede irse a los borradores con este formulario)
+        toast(`Ya sacamos ${cantidadCon(falta ?? 0, unidad)} de lo que mandas al almacén, pero la venta no se anotó. ${motivo}`, 'error');
+        delEnvio?.recargar();
+      }
     }
   }
 
@@ -149,10 +187,24 @@ export function FormVenta({ p, disponible, enOferta, aviso, antesDeAnotar, alTer
     <form className="fuera-form" id={`${id}-form`} noValidate onSubmit={(e) => { void guardar(e); }} aria-labelledby={`${id}-titulo`}>
       <h6 id={`${id}-titulo`}><i className="ti ti-receipt" aria-hidden="true" /> Anotar una venta por tu cuenta</h6>
       <label htmlFor={`${id}-cantidad`}>¿Cuánto vendiste? ({unidad})
-        <input ref={campoCantidad} id={`${id}-cantidad`} type="number" inputMode="decimal" min="0.01" max={disponible} step="0.01" required autoFocus
+        <input ref={campoCantidad} id={`${id}-cantidad`} type="number" inputMode="decimal" min="0.01" max={disponible + enElEnvio} step="0.01" required autoFocus
           aria-invalid={Boolean(errorCantidad)} aria-describedby={`${id}-cantidad-ayuda`} disabled={enviando} value={cantidad} onChange={(e) => setCantidad(e.target.value)} />
         <span className={`fuera-ayuda${errorCantidad ? ' error' : ''}`} id={`${id}-cantidad-ayuda`} aria-live="polite">{ayudaCantidad}</span>
       </label>
+      {falta && delEnvio && (
+        <div className={`sacar-envio${sacar ? ' marcado' : faltaMarcar ? ' error' : ''}`}>
+          <label className="sacar-envio-casilla">
+            <input ref={campoSacar} type="checkbox" checked={sacar} disabled={enviando} aria-describedby={`${id}-sacar`} aria-invalid={faltaMarcar && !sacar}
+              onChange={(e) => { setSacar(e.target.checked); setFaltaMarcar(false); }} />
+            <strong>Sacar {cantidadCon(falta, unidad)} de lo que mandas al almacén</strong>
+          </label>
+          <div className="sacar-envio-detalle" id={`${id}-sacar`}>
+            <p>Todavía {falta === 1 ? 'lo tienes' : 'los tienes'} tú. {quedaEnElEnvio > 0 ? <>Mandarías <strong>{cantidadCon(quedaEnElEnvio, unidad)}</strong> en vez de {cantidadCon(enElEnvio, unidad)}.</> : 'Ya no mandarías nada.'}</p>
+            <QuePasa lista={delEnvio.quePasa(quedaEnElEnvio)} />
+            {faltaMarcar && !sacar && <p className="fuera-ayuda error" role="alert">Marca la casilla para sacar lo que falta{disponible > 0 && `, o anota como mucho ${cantidadCon(disponible, unidad)}`}.</p>}
+          </div>
+        </div>
+      )}
       <label htmlFor={`${id}-precio`}><span>¿A cuánto cada {unidadPlural(unidad, 1)}? <span className="borrador-opcional">(opcional)</span></span>
         <input ref={campoPrecio} id={`${id}-precio`} type="number" inputMode="decimal" min="0.01" step="0.01" placeholder="S/ 0.00"
           aria-invalid={Boolean(errorPrecio)} aria-describedby={`${id}-precio-ayuda`} disabled={enviando} value={precio} onChange={(e) => setPrecio(e.target.value)} />
@@ -318,10 +370,7 @@ export function useVentasPorMiCuenta(p: ProductoMio, activa = true) {
 
   // Tras cada cambio se recarga el detalle y la lista (el stock y los avisos de la tarjeta salen de ahí).
   async function recargar() {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: clave }),
-      queryClient.invalidateQueries({ queryKey: ['productor', 'mis-productos'] }),
-    ]);
+    await Promise.all([clave, ['productor', 'mis-productos'], ['productor', 'recojos']].map((queryKey) => queryClient.invalidateQueries({ queryKey })));
   }
   async function anular(ventaId: string) {
     try {
@@ -345,6 +394,15 @@ export function PanelFuera({ p, palabras }: { p: ProductoMio; palabras: Palabras
   const [abierto, setAbierto] = useState<'venta' | 'retiro' | null>(null);
   const unidad = p.unidad_medida || 'kg';
   const cerrado = p.estado === 'cerrado';
+  const envio = consulta.data?.resumen.envio_en_camino ?? null;
+  const losRecojos = useRecojos(Boolean(envio));
+  const recojo = envio ? recojoDelEnvio(losRecojos.data ?? [], p.id, envio.id) : null;
+  const delEnvio: DelEnvio | null = envio && losRecojos.isSuccess && puedeMandarMenos(recojo) ? {
+    cantidad: envio.cantidad,
+    quePasa: (queda) => quePasaAlMandarMenos(p, envio, recojo, queda),
+    dejarEn: async (queda) => Boolean(await mandarMenos(envio, recojo, queda)),
+    recargar: () => { void recargar(); },
+  } : null;
 
   async function cancelarRetiro(retiroId: string) {
     try {
@@ -425,11 +483,11 @@ export function PanelFuera({ p, palabras }: { p: ProductoMio; palabras: Palabras
           </p>
         )}
 
-        {abierto === 'venta' && <FormVenta p={p} disponible={r.disponible} enOferta={r.oferta_directa?.stock ?? 0} alTerminar={terminar} />}
+        {abierto === 'venta' && <FormVenta p={p} disponible={r.disponible} enOferta={r.oferta_directa?.stock ?? 0} delEnvio={delEnvio} alTerminar={terminar} />}
         {abierto === 'retiro' && <FormRetiro p={p} alTerminar={terminar} />}
         {abierto === null && !cerrado && (
           <div className="fuera-acciones">
-            <button type="button" className="btn btn-primary fuera-btn" disabled={r.disponible <= 0} aria-describedby={r.disponible <= 0 ? `${id}-sin-fuera` : undefined} onClick={() => setAbierto('venta')}>
+            <button type="button" className="btn btn-primary fuera-btn btn-anotar-venta" disabled={r.disponible <= 0 && !delEnvio} aria-describedby={r.disponible <= 0 ? `${id}-sin-fuera` : undefined} onClick={() => setAbierto('venta')}>
               <i className="ti ti-receipt" aria-hidden="true" /> Anotar una venta
             </button>
             {puedeRetirar && (
@@ -443,11 +501,13 @@ export function PanelFuera({ p, palabras }: { p: ProductoMio; palabras: Palabras
           <p className="fuera-nota" id={`${id}-sin-fuera`}>
             {cerrado
               ? 'Ya vendiste todo por tu cuenta. Si te equivocaste, anula esa venta: la cosecha vuelve a tus borradores.'
-              : p.estado === 'disponible' && stock > 0
-                ? 'No te queda nada por vender por tu cuenta. Si no se vende en ChakraShop, retira una parte del almacén y véndela tú.'
-                : p.estado === 'en_transito'
-                  ? 'No te queda nada por vender por tu cuenta. Cuando llegue al almacén podrás retirar una parte si no se vende.'
-                  : 'No te queda nada por vender por tu cuenta.'}
+              : delEnvio
+                ? `Mandas al almacén ${cantidadCon(delEnvio.cantidad, unidad)} que todavía tienes tú. Si vendes una parte por tu cuenta, anótala y la sacamos de ahí.`
+                : p.estado === 'disponible' && stock > 0
+                  ? 'No te queda nada por vender por tu cuenta. Si no se vende en ChakraShop, retira una parte del almacén y véndela tú.'
+                  : p.estado === 'en_transito'
+                    ? 'No te queda nada por vender por tu cuenta. Cuando llegue al almacén podrás retirar una parte si no se vende.'
+                    : 'No te queda nada por vender por tu cuenta.'}
           </p>
         )}
 

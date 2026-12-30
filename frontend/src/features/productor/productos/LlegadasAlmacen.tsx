@@ -3,8 +3,8 @@
 // Referencias: 21st.dev "Radio Group in Card" (opciones con su precio), "AI Approval" (la elegida se despliega) y
 // "Task Steps" (pasos del recojo con su estado). ui-ux-pro-max: el costo a la vista ANTES de pedir, botones de 48px,
 // etiquetas visibles y aviso de éxito.
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { lazy, Suspense, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { Chacra } from '../../../api/chacras';
 import type { RegistroProduccion } from '../../../api/productores';
 import type { ProductoMio } from '../../../api/productos';
@@ -12,12 +12,13 @@ import { recojos, type CotizacionRecojo, type Recojo } from '../../../api/recojo
 import { manejarError, toast } from '../../../components/Toast';
 import { Texto } from '../../../idioma/IdiomaContext';
 import { formatearMoneda } from '../../../lib/formato';
-import { unidadPlural } from '../../../lib/productos';
-import { recojoDelEnvio, type PorLlevar } from '../../../lib/recojos';
+import { cantidadCon } from '../../../lib/productos';
+import { puedeMandarMenos, recojoDelEnvio, type PorLlevar } from '../../../lib/recojos';
 import { fechaHoraLegible } from '../../../lib/reglas';
 import { MediaProducto } from '../../catalogo/TarjetasProducto';
 import { formatearTelefono } from '../../pedidos/estadoPedido';
-import { formatearDistancia, formatearFechaCorta } from '../comun';
+import { formatearDistancia, formatearFechaCorta, useRecojos } from '../comun';
+import { FormMandarMenos } from './FormMandarMenos';
 
 const MapaSeleccionable = lazy(() => import('../../../components/Mapa').then((m) => ({ default: m.MapaSeleccionable })));
 
@@ -28,12 +29,6 @@ const PASOS_RECOJO = [
   { titulo: 'En el almacén, por pesar', estados: ['en_almacen'] },
   { titulo: 'Pesada y a la venta', estados: ['completado'] },
 ];
-
-export const useRecojos = (activo = true) => useQuery({
-  queryKey: ['productor', 'recojos'],
-  queryFn: () => recojos.mios().catch((err) => { manejarError(err, 'cargar cómo llegan tus cosechas al almacén'); return [] as Recojo[]; }),
-  enabled: activo,
-});
 
 const fechaLocalIso = (f: Date) => `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
 
@@ -80,7 +75,7 @@ function Cotizacion({ c }: { c: CotizacionRecojo }) {
   );
 }
 
-function EleccionLlegada({ p, chacra }: { p: ProductoMio; chacra: Chacra | null }) {
+function EleccionLlegada({ p, cantidad, chacra }: { p: ProductoMio; cantidad: number; chacra: Chacra | null }) {
   const queryClient = useQueryClient();
   const hoy = new Date();
   const limite = new Date();
@@ -108,6 +103,14 @@ function EleccionLlegada({ p, chacra }: { p: ProductoMio; chacra: Chacra | null 
       if (mio === turno.current) setCotizacion({ estado: 'error', mensaje: (err as Error).message });
     }
   }
+
+  // Si manda menos, el recojo pesa menos: se cotiza otra vez sin perder lo que ya escribió.
+  const cantidadCotizada = useRef(cantidad);
+  useEffect(() => {
+    if (cantidadCotizada.current === cantidad) return;
+    cantidadCotizada.current = cantidad;
+    if (mapaListo) void cotizar(punto);
+  });
 
   function elegir(valor: 'productor' | 'repartidor') {
     setModalidad(valor);
@@ -223,7 +226,7 @@ function AnularRecojo({ r, texto }: { r: Recojo; texto: string }) {
       <div className={`alm-anular-confirmar ${confirmando ? '' : 'hidden'}`} role="group" aria-label={texto}>
         <span>{r.estado !== 'asignado' ? '¿Seguro?' : r.transporte_contratado
           ? 'Ya hay un camión contratado para ir: avisaremos al administrador para que no vaya. ¿Anular igual?'
-          : 'El repartidor ya aceptó: avísale que no vaya. ¿Anular igual?'}</span>
+          : 'El repartidor ya aceptó: le avisaremos que no vaya. ¿Anular igual?'}</span>
         <button ref={no} type="button" className="btn btn-ghost btn-sm btn-anular-no" onClick={() => setConfirmando(false)}>No</button>
         <button type="button" className="btn btn-danger btn-sm btn-anular-si" disabled={anulando} onClick={() => { void anular(); }}>Sí, anular</button>
       </div>
@@ -273,6 +276,39 @@ function EstadoRecojo({ r }: { r: Recojo }) {
   );
 }
 
+function TarjetaEnvio({ p, envio, recojo, chacra, indice }: PorLlevar & { recojo: Recojo | null; chacra: Chacra | null; indice: number }) {
+  const [abierto, setAbierto] = useState(false);
+  const boton = useRef<HTMLButtonElement>(null);
+  const puede = puedeMandarMenos(recojo);
+  const mandandoMenos = abierto && puede;
+  function terminar() {
+    setAbierto(false);
+    requestAnimationFrame(() => boton.current?.focus());
+  }
+  return (
+    <article className="alm-card" data-producto-id={p.id} data-envio-id={envio.id} style={{ animationDelay: `${Math.min(indice, 8) * 50}ms` }}>
+      <div className="alm-producto">
+        <MediaProducto producto={p} clase="alm-foto" />
+        <div>
+          <h4>{p.nombre}</h4>
+          {envio.cantidad_inicial != null
+            ? <p>Ahora mandas <b>{cantidadCon(envio.cantidad, p.unidad_medida)}</b> (antes, {cantidadCon(envio.cantidad_inicial, p.unidad_medida)})</p>
+            : <p>{envio.al_publicar ? 'Declaraste' : 'Mandaste'} <b>{cantidadCon(envio.cantidad, p.unidad_medida)}</b></p>}
+          <span className="pill pill-estado pill-en_transito"><i className="ti ti-truck" aria-hidden="true" /> Por llegar al almacén</span>
+          {puede
+            ? <button ref={boton} type="button" className="btn btn-outline btn-sm btn-mandar-menos" aria-expanded={mandandoMenos} disabled={mandandoMenos} onClick={() => setAbierto(true)}><i className="ti ti-circle-minus" aria-hidden="true" /> Mandar menos</button>
+            : <p className="alm-nota">Ya la recogieron. Si quieres vender una parte por tu cuenta, retírala cuando llegue.</p>}
+        </div>
+      </div>
+      <div className="alm-cuerpo">
+        {mandandoMenos && <FormMandarMenos p={p} envio={envio} recojo={recojo} alTerminar={terminar} />}
+        {/* Cómo llega sigue montado: no pierde lo que ya eligió o escribió. */}
+        <div className={mandandoMenos ? 'hidden' : undefined}>{recojo ? <EstadoRecojo r={recojo} /> : <EleccionLlegada p={p} cantidad={envio.cantidad} chacra={chacra} />}</div>
+      </div>
+    </article>
+  );
+}
+
 export function LlegadasAlmacen({ porLlevar, registros, chacras }: { porLlevar: PorLlevar[]; registros: RegistroProduccion[]; chacras: Chacra[] }) {
   const consulta = useRecojos(porLlevar.length > 0);
   if (!porLlevar.length || consulta.isLoading) return null;
@@ -284,22 +320,9 @@ export function LlegadasAlmacen({ porLlevar, registros, chacras }: { porLlevar: 
       </div>
       <p className="muted alm-intro">Tu cosecha sale a la venta cuando el almacén la recibe y la pesa. Elige cómo llega: la llevas tú o un repartidor la recoge en tu chacra.</p>
       <div id="productor-llegadas-lista" className="alm-lista">
-        {porLlevar.map(({ p, envio }, i) => {
-          const recojo = recojoDelEnvio(lista, p.id, envio.id);
-          return (
-            <article className="alm-card" data-producto-id={p.id} data-envio-id={envio.id} key={envio.id} style={{ animationDelay: `${Math.min(i, 8) * 50}ms` }}>
-              <div className="alm-producto">
-                <MediaProducto producto={p} clase="alm-foto" />
-                <div>
-                  <h4>{p.nombre}</h4>
-                  <p>{envio.al_publicar ? 'Declaraste' : 'Mandaste'} <b>{envio.cantidad} {unidadPlural(p.unidad_medida, envio.cantidad)}</b></p>
-                  <span className="pill pill-estado pill-en_transito"><i className="ti ti-truck" aria-hidden="true" /> Por llegar al almacén</span>
-                </div>
-              </div>
-              <div className="alm-cuerpo">{recojo ? <EstadoRecojo r={recojo} /> : <EleccionLlegada p={p} chacra={chacraDeProducto(p, registros, chacras)} />}</div>
-            </article>
-          );
-        })}
+        {porLlevar.map(({ p, envio }, i) => (
+          <TarjetaEnvio key={envio.id} p={p} envio={envio} indice={i} recojo={recojoDelEnvio(lista, p.id, envio.id)} chacra={chacraDeProducto(p, registros, chacras)} />
+        ))}
       </div>
     </section>
   );

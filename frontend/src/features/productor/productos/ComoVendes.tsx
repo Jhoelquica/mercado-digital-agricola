@@ -5,10 +5,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useId, useRef, useState, type ReactNode } from 'react';
 import { productos, type ProductoMio } from '../../../api/productos';
 import { SkeletonFilas } from '../../../components/SkeletonFilas';
-import { unidadPlural } from '../../../lib/productos';
+import { cantidadCon, unidadPlural } from '../../../lib/productos';
 import { almacenTrasVender, cambiosDelReparto, FORMAS_DE_VENTA, repartir, type Cantidades, type Cosecha, type Reparto } from '../../../lib/reparto';
 import type { Palabras } from '../comun';
-import { BarraReparto, cantidadCon, FormVenta, Historial, POR_QUE_ANOTAR, useVentasPorMiCuenta } from './FueraDeChakraShop';
+import { BarraReparto, FormVenta, Historial, POR_QUE_ANOTAR, useVentasPorMiCuenta } from './FueraDeChakraShop';
 
 export interface ControlDelReparto extends Cosecha, Reparto {
   valido: boolean;

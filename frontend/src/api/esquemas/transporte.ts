@@ -302,6 +302,11 @@ export interface components {
             /** Motivo */
             motivo: string;
         };
+        /** RecojoBajar */
+        RecojoBajar: {
+            /** Cantidad */
+            cantidad: number;
+        };
         /** RecojoCrear */
         RecojoCrear: {
             /**
