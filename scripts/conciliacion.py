@@ -4,7 +4,8 @@
 Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene la suya) y lista:
   1. pagos aprobados con el pedido sin confirmar (pago_confirmado no llegó a Pedidos);
   2. envíos entregados con el pedido sin "entregado" (envio_actualizado no llegó a Pedidos);
-  3. envíos al almacén que ya llegaron con su recojo sin terminar (llegada_almacen no llegó a Transporte);
+  3. envíos al almacén que ya llegaron, o que se anularon, con su recojo sin terminar (llegada_almacen o
+     envio_almacen_bajado no llegó a Transporte);
   4. pedidos cancelados con devolución que tienen un envío entregado o en curso;
   5. pagos aprobados sin envío (pago_confirmado no llegó a Transporte);
   6. envíos cumplidos (entregado o en agencia) sin la entrega anotada en Pagos (el cobro del agricultor no se desbloqueó);
@@ -22,7 +23,9 @@ Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene l
      pedido así no cuenta además en las reglas 1 ni 5 (no hay que confirmarlo ni crearle un envío);
  12. pedidos directos a los que se les venció un plazo (12 h para confirmar, 48 h para entregar) hace más de
      MINUTOS_EN_PROCESO minutos y siguen en curso o sin devolver: el trabajo de plazos de Transporte no corre, o Pagos no
-     toma la devolución.
+     toma la devolución;
+ 13. envíos al almacén en camino que declaran una cantidad distinta de la que lleva su recojo: el agricultor bajó lo que
+     manda y uno de los dos no se enteró (envio_almacen_bajado no llegó), o justo ya lo habían recogido con la de antes.
 
 Aparte (no es una inconsistencia, es trabajo atrasado): transferencias_en_revision_hace_mucho(), las que llevan más de
 HORAS_MAX_REVISION horas esperando al admin, y devoluciones_a_mano_sin_hacer(), lo pagado por transferencia que hay que
@@ -165,6 +168,7 @@ def inconsistencias(consultar) -> list:
     hallazgos.extend(_recojos_sin_terminar(consultar))
     hallazgos.extend(_en_proceso_hace_mucho(consultar))
     hallazgos.extend(_plazos_sin_devolver(consultar))
+    hallazgos.extend(_recojos_que_no_cuadran(consultar))
     estados_de_pago = {fila[0]: fila[1] for fila in consultar("pagos", "SELECT pedido_id, estado FROM pagos")}
     for pedido_id, (estado, _) in sorted(pedidos.items()):
         if estado in PAGO_ESPERADO and estados_de_pago.get(pedido_id) not in PAGO_ESPERADO[estado]:
@@ -209,7 +213,8 @@ def _recojos_sin_terminar(consultar) -> list:
     a_la_venta = {fila[0] for fila in consultar("productos", (
         f"SELECT id FROM productos WHERE estado = 'disponible' AND id IN {_en(de_antes)}"))} if de_antes else set()
     llegada_en_camino = (_en_camino(consultar, "productos", "llegada_almacen", "envio_almacen_id")
-                         | _en_camino(consultar, "productos", "llegada_almacen", "producto_id"))
+                         | _en_camino(consultar, "productos", "llegada_almacen", "producto_id")
+                         | _en_camino(consultar, "productos", "envio_almacen_bajado", "envio_almacen_id"))
     hallazgos = []
     for recojo_id, estado, producto_id, envio_id in recojos:
         termino = envio_id not in viajan if envio_id else producto_id in a_la_venta
@@ -257,6 +262,35 @@ def _plazos_sin_devolver(consultar) -> list:
             for pedido_id, estado, plazo in filas]
 
 
+def _recojos_que_no_cuadran(consultar) -> list:
+    """Regla 13: el envío en camino y su recojo dicen cantidades distintas (o pesos, con el margen del redondeo). Un recojo
+    anulado con cantidad 0 es del agricultor que bajó a nada: su envío ya no debería seguir en camino."""
+    recojos = consultar("transporte", (
+        "SELECT envio_almacen_id, id, estado, coalesce(cantidad::text, ''), coalesce(peso_kg::text, '') FROM recojos WHERE "
+        f"envio_almacen_id IS NOT NULL AND (estado IN {RECOJO_EN_CURSO!r} OR (estado = 'cancelado' AND cantidad = 0)) "
+        "ORDER BY id"))
+    if not recojos:
+        return []
+    declarados = {fila[0]: fila[1:] for fila in consultar("productos", (
+        "SELECT e.id, e.cantidad, coalesce((e.cantidad * CASE WHEN coalesce(p.unidad_medida, 'kg') = 'kg' THEN 1 "
+        "ELSE p.equivalencia_kg END)::text, '') FROM envios_almacen e JOIN productos p ON p.id = e.producto_id "
+        f"WHERE e.estado = 'en_camino' AND e.id IN {_en({fila[0] for fila in recojos})}"))}
+    bajando = (_en_camino(consultar, "transporte", "envio_almacen_bajado", "envio_almacen_id")
+               | _en_camino(consultar, "productos", "envio_almacen_bajado", "envio_almacen_id"))
+    hallazgos = []
+    for envio_id, recojo_id, estado, cantidad, peso in recojos:
+        if envio_id not in declarados or envio_id in bajando:
+            continue
+        declara, pesa = declarados[envio_id]
+        if cantidad and float(cantidad) != float(declara):
+            hallazgos.append((13, f"envío al almacén {envio_id} con {declara} declarados y su recojo {recojo_id} "
+                                  f"('{estado}') con {cantidad}"))
+        elif peso and pesa and abs(float(peso) - float(pesa)) > max(0.5, float(pesa) * 0.01):
+            hallazgos.append((13, f"envío al almacén {envio_id} de {float(pesa):g} kg y su recojo {recojo_id} ('{estado}') de "
+                                  f"{float(peso):g} kg"))
+    return hallazgos
+
+
 def bandejas(consultar) -> list:
     """[(servicio, pendientes, segundos del más antiguo)] de cada bandeja de salida (None si el servicio todavía no la
     tiene)."""
@@ -275,7 +309,7 @@ def bandejas(consultar) -> list:
 REGLAS = {
     1: "Pago aprobado con el pedido sin confirmar",
     2: "Envío entregado con el pedido sin «entregado»",
-    3: "Envío al almacén que ya llegó con su recojo sin terminar",
+    3: "Envío al almacén que ya llegó, o que se anuló, con su recojo sin terminar",
     4: "Pedido cancelado con devolución con un envío entregado o en curso",
     5: "Pago aprobado sin envío",
     6: "Envío cumplido sin la entrega anotada en Pagos (el cobro no se desbloqueó)",
@@ -285,6 +319,7 @@ REGLAS = {
     10: "Pedido pendiente con el pago rechazado, vencido o cancelado (bloquea al comprador), o en revisión con el pago rechazado",
     11: "Pago aprobado con el pedido cancelado por el comprador (no sale: hay que devolver el dinero)",
     12: f"Pedido directo con un plazo vencido hace más de {MINUTOS_EN_PROCESO} minutos, sin cancelar o sin devolver",
+    13: "Envío al almacén que declara una cantidad distinta de la que lleva su recojo",
 }
 
 

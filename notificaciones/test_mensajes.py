@@ -126,6 +126,41 @@ def test_los_admins_saben_que_hay_que_contratar_un_transporte_y_cuando_ya_no_va(
         "El agricultor anuló el recojo de Papa: avísale a Juan (987654321) que ya no vaya.")
 
 
+# ============ «Bajar lo que mando al almacén» ============
+
+def test_el_repartidor_sabe_que_bajo_su_recojo_o_que_ya_no_vaya():
+    from mensajes import mensaje_recojo_anulado, mensaje_recojo_bajado
+    base = {"producto_nombre": "Papa amarilla", "cantidad_antes": 600, "cantidad": 300, "unidad_medida": "kg", "peso_kg": 300.0,
+            "sacos": 6}
+    assert mensaje_recojo_bajado(base) == (
+        "El agricultor bajó el recojo de Papa amarilla: ahora son 300 kg (6 sacos), no 600 kg. Abre tus recojos para ver cuánto "
+        "ganas ahora.")
+    en_arrobas = mensaje_recojo_bajado({**base, "unidad_medida": "arroba", "cantidad_antes": 20, "cantidad": 1, "peso_kg": 11.5})
+    assert "ahora es 1 arroba (11.5 kg), no 20 arrobas." in en_arrobas
+    assert "ahora son 300 kg, no 600 kg." in mensaje_recojo_bajado({**base, "sacos": None})
+    assert mensaje_recojo_bajado({}) == (
+        "El agricultor bajó el recojo de una cosecha: ahora es menos carga. Abre tus recojos para ver cuánto ganas ahora.")
+    assert mensaje_recojo_anulado({"producto_nombre": "Papa amarilla", "motivo": "Lo anuló el agricultor."}) == (
+        "Ya no vayas a recoger Papa amarilla. Lo anuló el agricultor.")
+    assert mensaje_recojo_anulado({}) == "Ya no vayas a recoger esa cosecha."
+
+
+def test_los_admins_acuerdan_de_nuevo_el_flete_de_lo_que_bajo():
+    from mensajes import mensaje_recojo_bajado_contratado
+    assert mensaje_recojo_bajado_contratado({
+        "producto_nombre": "Papa", "cantidad_antes": 1600, "cantidad": 900, "unidad_medida": "kg", "peso_kg": 900, "sacos": 18,
+        "flete": 350, "transportista_nombre": "Juan Quispe", "transportista_telefono": "987654321"}) == (
+        "El agricultor bajó el recojo de Papa: ahora son 900 kg (18 sacos), no 1 600 kg. Acuerda de nuevo el flete (S/ 350.00) "
+        "con Juan Quispe (987654321) y anótalo en Productos en tránsito.")
+
+
+def test_quien_reservo_sabe_que_ya_no_viene_y_que_su_reserva_sigue():
+    from mensajes import mensaje_reserva_sin_envio
+    assert mensaje_reserva_sin_envio({"nombre_producto": "Papa amarilla"}) == (
+        "El agricultor ya no mandará por ahora Papa amarilla, que reservaste. Tu reserva sigue: si vuelve a mandar, te avisamos "
+        "cuando llegue al almacén.")
+
+
 # ============ Retiros del almacén (etapa 2) ============
 
 def test_los_avisos_de_un_retiro_dicen_cuanto_de_que_y_que_dia():

@@ -171,6 +171,52 @@ def mensaje_recojo_sin_vehiculo(datos):
             "Contrata un transporte y asígnalo en Productos en tránsito.")
 
 
+def _cambio_de_carga(datos):
+    """Lo que pasó con la carga de un recojo que bajó: "ahora son 300 kg (6 sacos), no 600 kg"."""
+    ahora = _cantidad_con_unidad(datos.get("cantidad"), datos.get("unidad_medida"))
+    if ahora is None:
+        return "ahora es menos carga"
+    if (datos.get("unidad_medida") or "kg") != "kg":  # en arrobas, unidades…: cuánto pesa
+        kilos = _kilos(datos.get("peso_kg"))
+        aparte = f"{kilos} kg" if kilos else None
+    else:
+        aparte = _cantidad_con_unidad(datos.get("sacos"), "saco")
+    antes = _cantidad_con_unidad(datos.get("cantidad_antes"), datos.get("unidad_medida"))
+    return (f"ahora {'es' if ahora.startswith('1 ') else 'son'} {ahora}{f' ({aparte})' if aparte else ''}"
+            f"{f', no {antes}' if antes else ''}")
+
+
+def mensaje_recojo_bajado(datos):
+    """Para el repartidor que ya tiene ese recojo (aceptado o por responder): el agricultor manda menos."""
+    producto = datos.get("producto_nombre") or "una cosecha"
+    return f"El agricultor bajó el recojo de {producto}: {_cambio_de_carga(datos)}. Abre tus recojos para ver cuánto ganas ahora."
+
+
+def mensaje_recojo_anulado(datos):
+    """Para el repartidor que tenía ese recojo: ya no va. El motivo viene como frase de Transporte."""
+    producto = datos.get("producto_nombre") or "esa cosecha"
+    motivo = (datos.get("motivo") or "").strip()
+    return f"Ya no vayas a recoger {producto}.{f' {motivo}' if motivo else ''}"
+
+
+def mensaje_recojo_bajado_contratado(datos):
+    """Para los admins: bajó la carga de un transporte contratado. El flete lo acordaron ellos: se acuerda de nuevo."""
+    producto = datos.get("producto_nombre") or "su cosecha"
+    nombre = datos.get("transportista_nombre") or "el conductor"
+    telefono = datos.get("transportista_telefono")
+    flete = soles(datos.get("flete"))
+    return (f"El agricultor bajó el recojo de {producto}: {_cambio_de_carga(datos)}. Acuerda de nuevo el flete"
+            f"{f' ({flete})' if flete else ''} con {nombre}{f' ({telefono})' if telefono else ''} y anótalo en Productos en "
+            "tránsito.")
+
+
+def mensaje_reserva_sin_envio(datos):
+    """Para quien reservó algo que venía en camino: el agricultor ya no lo manda. Su reserva sigue."""
+    producto = datos.get("nombre_producto") or "el producto"
+    return (f"El agricultor ya no mandará por ahora {producto}, que reservaste. Tu reserva sigue: si vuelve a mandar, te avisamos "
+            "cuando llegue al almacén.")
+
+
 def mensaje_recojo_anulado_contratado(datos):
     """H8, para los admins: el agricultor anuló un recojo que ya tenía un transporte contratado en camino."""
     producto = datos.get("producto_nombre") or "su cosecha"

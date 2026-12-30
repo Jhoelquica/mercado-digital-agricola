@@ -5,7 +5,8 @@ from comun.database import SessionLocal
 import avisos_externos
 import models
 from mensajes import (mensaje_cobro, mensaje_devolucion_a_mano, mensaje_envio, mensaje_pago, mensaje_pedido_creado,
-                      mensaje_recojo, mensaje_recojo_anulado_contratado, mensaje_recojo_sin_vehiculo, mensaje_retiro)
+                      mensaje_recojo, mensaje_recojo_anulado, mensaje_recojo_anulado_contratado, mensaje_recojo_bajado,
+                      mensaje_recojo_bajado_contratado, mensaje_recojo_sin_vehiculo, mensaje_reserva_sin_envio, mensaje_retiro)
 
 
 # Un evento llega por una sola de las 4 colas (cada uno se publica en un solo exchange): basta el nombre del servicio.
@@ -92,6 +93,17 @@ def _procesar_mensaje(ch, method, properties, body):
     elif evento == "recojo_anulado_contratado" and datos.get("producto_id"):
         _guardar_notificacion(producto_id=datos["producto_id"], rol_destino="admin", tipo=evento,
                               mensaje=mensaje_recojo_anulado_contratado(datos), evento_id=evento_id)
+    elif evento == "recojo_bajado_contratado" and datos.get("producto_id"):
+        _guardar_notificacion(producto_id=datos["producto_id"], rol_destino="admin", tipo=evento,
+                              mensaje=mensaje_recojo_bajado_contratado(datos), evento_id=evento_id)
+    elif evento in ("recojo_bajado", "recojo_anulado") and datos.get("usuario_id") and datos.get("producto_id"):
+        # Al repartidor que lo tiene (Transporte manda su usuario): el agricultor manda menos, o ya nada.
+        _guardar_notificacion(producto_id=datos["producto_id"], usuario_id=datos["usuario_id"], tipo=evento,
+                              mensaje=mensaje_recojo_bajado(datos) if evento == "recojo_bajado" else mensaje_recojo_anulado(datos),
+                              evento_id=evento_id)
+    elif evento == "reserva_sin_envio" and datos.get("usuario_id") and datos.get("producto_id"):
+        _guardar_notificacion(producto_id=datos["producto_id"], usuario_id=datos["usuario_id"], tipo=evento,
+                              mensaje=mensaje_reserva_sin_envio(datos), evento_id=evento_id)
     elif evento == "retiro_solicitado" and datos.get("producto_id"):
         # Un retiro nuevo del almacén: para todos los admins (y sus celulares), como el recojo sin vehículo.
         _guardar_notificacion(producto_id=datos["producto_id"], rol_destino="admin", tipo=evento,

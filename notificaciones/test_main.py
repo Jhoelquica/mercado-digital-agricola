@@ -279,7 +279,31 @@ def test_todo_aviso_que_sale_al_celular_tiene_su_titulo(monkeypatch):
     for evento in ("pedido_creado", "envio_actualizado", "producto_disponible", "recojo_actualizado", "recojo_sin_vehiculo",
                    "recojo_anulado_contratado", "retiro_solicitado", "retiro_cancelado", "retiro_entregado", "retiro_por_vencer",
                    "retiro_vencido", "pago_a_beneficiario", "pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado",
-                   "pago_reembolsado", "devolucion_a_mano", "devolucion_hecha"):
+                   "pago_reembolsado", "devolucion_a_mano", "devolucion_hecha", "recojo_bajado", "recojo_anulado",
+                   "recojo_bajado_contratado", "reserva_sin_envio"):
         _procesar({"evento": evento, "pedido_id": str(uuid.uuid4()), "producto_id": str(uuid.uuid4()),
                    "usuario_id": str(uuid.uuid4()), "evento_id": str(uuid.uuid4())})
-    assert len(tipos) == 19 and tipos == set(avisos_externos.TITULOS)
+    assert len(tipos) == 23 and tipos == set(avisos_externos.TITULOS)
+
+
+def test_lo_que_baja_un_recojo_se_le_dice_solo_a_quien_le_toca():
+    """Al repartidor que lo tiene, o a los admins si el transporte es contratado; a quien lo reservó, que ya no viene."""
+    repartidor, comprador, producto_id = (str(uuid.uuid4()) for _ in range(3))
+    bajado = {"producto_id": producto_id, "producto_nombre": "Papa", "cantidad_antes": 600, "cantidad": 300, "unidad_medida": "kg",
+              "peso_kg": 300, "sacos": 6}
+    for mensaje in ({**bajado, "evento": "recojo_bajado", "usuario_id": repartidor},
+                    {**bajado, "evento": "recojo_bajado_contratado", "transportista_nombre": "Juan"},
+                    {"evento": "recojo_anulado", "producto_id": producto_id, "usuario_id": repartidor, "producto_nombre": "Papa",
+                     "motivo": "Lo anuló el agricultor."},
+                    {"evento": "reserva_sin_envio", "producto_id": producto_id, "usuario_id": comprador, "nombre_producto": "Papa"}):
+        evento_id = str(uuid.uuid4())
+        for _ in range(2):  # un repetido no se guarda dos veces
+            _procesar({**mensaje, "evento_id": evento_id})
+    db = SessionLocal()
+    try:
+        avisos = db.query(models.Notificacion).filter(models.Notificacion.producto_id == producto_id).all()
+        assert sorted((a.tipo, str(a.usuario_id) if a.usuario_id else None, a.rol_destino) for a in avisos) == sorted([
+            ("recojo_bajado", repartidor, None), ("recojo_anulado", repartidor, None),
+            ("recojo_bajado_contratado", None, "admin"), ("reserva_sin_envio", comprador, None)])
+    finally:
+        db.close()
