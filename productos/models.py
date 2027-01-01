@@ -279,7 +279,7 @@ class EnvioAlmacen(Base):
     fecha_creacion = Column(DateTime, default=datetime.utcnow, nullable=False)
     # Quién lo mandó (sub del token del agricultor). Nulo en el primero de los productos que ya viajaban antes.
     solicitado_por = Column(String, nullable=True)
-    # Lo que comprobó el admin al recibirlo.
+    # Lo que comprobó el admin al recibirlo. En uno que sigue en_camino: ya lo pesó, pero falta que Certificación conteste.
     cantidad_recibida = Column(Integer, nullable=True)
     observaciones = Column(String, nullable=True)
     fecha_llegada = Column(DateTime, nullable=True)

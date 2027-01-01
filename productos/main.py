@@ -354,6 +354,9 @@ class LlegadaAlmacen(BaseModel):
     # Unidades enteras, igual que el stock. El tope contra lo declarado por el productor lo comprueba el
     # endpoint (depende del producto).
     cantidad_recibida: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
+    # Lo declarado que tenía a la vista al confirmar: la merma se sella contra eso, así que si el agricultor lo cambió
+    # mientras tanto la llegada se rechaza.
+    cantidad_declarada: int = Field(ge=1, le=CANTIDAD_MAXIMA_LINEA)
     observaciones: str | None = None
 
     @field_validator("observaciones")
@@ -1455,12 +1458,9 @@ def estado_de_la_venta_directa():
     return {"activa": ofertas.venta_directa_activa()}
 
 
-def _envio_en_camino(db: Session, producto_id, bloquear: bool = False):
-    consulta = db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.producto_id == producto_id,
-                                                     models.EnvioAlmacen.estado == "en_camino")
-    if bloquear:
-        consulta = consulta.with_for_update()
-    return consulta.first()
+def _envio_en_camino(db: Session, producto_id):
+    return db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.producto_id == producto_id,
+                                                models.EnvioAlmacen.estado == "en_camino").first()
 
 
 def _exigir_que_entregue(token: str, alternativa: str = "") -> None:
@@ -1583,6 +1583,9 @@ def _envio_que_se_puede_bajar(db: Session, envio_id, productor_id: str, cantidad
         raise HTTPException(status_code=403, detail="Este envío no es tuyo")
     if envio.estado == envios_almacen.RECIBIDO:
         raise HTTPException(status_code=409, detail="Este envío ya llegó al almacén: lo que quieras vender por tu cuenta, retíralo.")
+    if envios_almacen.ya_lo_pesaron(envio):
+        raise HTTPException(status_code=409, detail="El almacén ya recibió este envío y lo está registrando: ya no puedes cambiar "
+                                                    "lo que mandas.")
     if envio.estado == envios_almacen.ANULADO and cantidad:
         raise HTTPException(status_code=409, detail="Ya no mandas nada en este envío. Actualiza la página.")
     if cantidad > envio.cantidad:
@@ -1667,13 +1670,11 @@ def confirmar_llegada_de_un_envio(
         datos: LlegadaAlmacen,
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
     """El admin confirma cuánto llegó de un envío al almacén (el primero o un «Mandar al almacén»): se suma al stock y
     queda sellado en la cadena. Mismas reglas que la primera llegada (ver _recibir_envio)."""
-    producto, envio = envios_almacen.bloquear(db, envio_id)
-    if envio is None:
-        raise HTTPException(status_code=404, detail="Envío no encontrado")
-    producto = _recibir_envio(db, producto, envio, datos, usuario)
+    producto, envio = _recibir_envio(db, envio_id, datos, usuario, credenciales.credentials)
     return {"envio": _envio_salida(envio, producto),
             "producto": {"id": str(producto.id), "estado": producto.estado, "stock": producto.stock}}
 
@@ -2242,6 +2243,8 @@ def _texto_de_otra_llegada(producto, envio, recibida: int, observaciones: str | 
 def _registrar_llegada_en_la_cadena(producto_id, texto: str, referencia: str | None = None) -> None:
     """Deja el evento llegada_almacen en Certificación ANTES de cambiar el producto: si no se puede registrar, nada
     cambia (el envío sigue en camino) y el Admin reintenta. Así ningún envío suma stock sin su registro de llegada.
+    Un intento anterior pudo sellarla sin que la respuesta llegara hasta aquí. La cadena no se corrige: vale lo que ya dice,
+    y si el admin confirma otra cosa se le muestra (409).
     - La primera llegada (sin referencia): la ruta de siempre, idempotente por producto.
     - Las de cada «Mandar al almacén»: su propio bloque, idempotente por envío (la referencia es su id)."""
     error = HTTPException(
@@ -2259,29 +2262,70 @@ def _registrar_llegada_en_la_cadena(producto_id, texto: str, referencia: str | N
         raise error
     if resp.status_code != 200:
         raise error
+    sellado = resp.json().get("datos") or texto
+    if sellado != texto:
+        raise HTTPException(status_code=409, detail=f"Esta llegada ya quedó escrita en la cadena: «{sellado}» Confírmala con esa "
+                                                    f"misma cantidad y esas observaciones.")
 
 
-def _recibir_envio(db: Session, producto, envio, datos: LlegadaAlmacen, usuario: dict):
-    """La llegada de un envío al almacén, con el producto y el envío ya bloqueados (en ese orden).
+def _lo_que_manda_ahora(token: str, envio_id) -> int | None:
+    """Cuánto manda ahora el agricultor en ese envío según Transporte, que pudo recibir hace un instante la orden de bajarlo.
+    Desde que contesta ya no acepta otra, para que no cambie mientras se sella la llegada. None: el envío no tiene recojo, y
+    bajarlo es cosa de Productos. Lo contesta con el token del propio admin. Se llama sin filas tomadas."""
+    no_responde = HTTPException(status_code=503, detail="No pudimos comprobar si el agricultor bajó lo que manda. El envío sigue "
+                                                        "en tránsito: intenta de nuevo en un momento.")
+    try:
+        with httpx.Client() as client:
+            resp = client.post(f"{TRANSPORTE_URL}/recojos/envio/{envio_id}/pesar",
+                               headers={"Authorization": f"Bearer {token}"}, timeout=5)
+    except httpx.RequestError:
+        raise no_responde
+    if resp.status_code != 200:
+        raise no_responde
+    return resp.json()["cantidad"]
 
+
+def _envio_por_recibir(db: Session, envio_id, datos: LlegadaAlmacen) -> tuple:
+    """(producto, envio) con sus filas tomadas, si esa llegada se puede confirmar."""
+    producto, envio = envios_almacen.bloquear(db, envio_id)
+    if envio is None:
+        raise HTTPException(status_code=404, detail="Envío no encontrado")
+    if envio.estado == envios_almacen.ANULADO:
+        raise HTTPException(status_code=400, detail="El agricultor ya no manda este envío. Actualiza la lista.")
+    if envio.estado != envios_almacen.EN_CAMINO:
+        raise HTTPException(status_code=400, detail="Este envío ya llegó al almacén")
+    declarada = con_unidad(envio.cantidad, producto.unidad_medida)
+    if datos.cantidad_declarada != envio.cantidad:
+        raise HTTPException(status_code=409, detail=f"El agricultor cambió lo que manda: ahora son {declarada}, no "
+                                                    f"{datos.cantidad_declarada}. Revisa cuánto llegó y confírmalo de nuevo.")
+    if datos.cantidad_recibida > envio.cantidad:
+        detalle = (f"No puede llegar más de lo declarado por el productor ({declarada}): esa es la cantidad que certificó la "
+                   f"cosecha." if envio.al_publicar else f"No puede llegar más de lo que mandó el productor ({declarada}).")
+        raise HTTPException(status_code=422, detail=detalle)
+    return producto, envio
+
+
+def _recibir_envio(db: Session, envio_id, datos: LlegadaAlmacen, usuario: dict, token: str) -> tuple:
+    """La llegada de un envío al almacén. Devuelve (producto, envio).
+
+    - La merma se sella contra lo que de verdad mandó: si el agricultor lo bajó después de que el admin abriera su pantalla,
+      aunque su aviso todavía no haya llegado aquí, la llegada se rechaza y el admin la confirma con la cantidad de ahora.
     - No puede recibirse más de lo mandado. En el primer envío eso es lo declarado, lo que certificó la cosecha aprobada.
     - Si llegó menos, la diferencia (merma) queda escrita en su bloque y no vuelve a «Te queda por vender».
     - El primer envío pone el stock en lo recibido (mientras viajaba, el stock era lo declarado) y el producto pasa a
       "disponible"; los demás SUMAN lo recibido al stock del almacén.
     - Avisa la llegada (Transporte cierra su recojo, si lo hubo) y a cada reserva que espera."""
-    if envio.estado == envios_almacen.ANULADO:
-        raise HTTPException(status_code=400, detail="El agricultor ya no manda este envío. Actualiza la lista.")
-    if envio.estado != envios_almacen.EN_CAMINO:
-        raise HTTPException(status_code=400, detail="Este envío ya llegó al almacén")
+    _envio_por_recibir(db, envio_id, datos)
+    db.rollback()  # no se espera a Transporte con las filas tomadas: después se vuelve a mirar todo
+    manda = _lo_que_manda_ahora(token, envio_id)
+    if manda is not None and manda < datos.cantidad_declarada:
+        envios_almacen.seguir_a_transporte(db, envio_id, manda)
+    producto, envio = _envio_por_recibir(db, envio_id, datos)
     recibida = datos.cantidad_recibida
-    if recibida > envio.cantidad:
-        mandado = con_unidad(envio.cantidad, producto.unidad_medida)
-        if envio.al_publicar:
-            detalle = (f"No puede llegar más de lo declarado por el productor ({mandado}): esa es la "
-                       f"cantidad que certificó la cosecha.")
-        else:
-            detalle = f"No puede llegar más de lo que mandó el productor ({mandado})."
-        raise HTTPException(status_code=422, detail=detalle)
+    # Anotado antes de sellarla: desde aquí el agricultor ya no la puede bajar, aunque Certificación no alcance a contestar.
+    envio.cantidad_recibida, envio.observaciones = recibida, datos.observaciones
+    db.commit()
+    producto, envio = _envio_por_recibir(db, envio_id, datos)
 
     if envio.al_publicar:
         _registrar_llegada_en_la_cadena(producto.id, _texto_de_llegada(producto, envio.cantidad, recibida, datos.observaciones))
@@ -2299,13 +2343,8 @@ def _recibir_envio(db: Session, producto, envio, datos: LlegadaAlmacen, usuario:
     envio.recibido_por = usuario.get("sub")
     # Los avisos van en la MISMA transacción que la llegada (comun/bandeja_salida.py): salen aunque RabbitMQ esté caído.
     # llegada_almacen: la cosecha ya está pesada; Transporte cierra su recojo en la chacra (si lo hubo) y recién ahí se
-    # le liquida al repartidor.
-    registrar_evento(db, "llegada_almacen", {
-        "producto_id": str(producto.id),
-        "productor_id": str(producto.productor_id),
-        "cantidad_recibida": recibida,
-        "envio_almacen_id": str(envio.id),
-    })
+    # le liquida al repartidor. `cantidad` es la declarada con que se selló: si allá el recojo llevara menos, vale esta.
+    registrar_evento(db, "llegada_almacen", {**_para_transporte(producto, envio), "cantidad_recibida": recibida})
     # Un producto_disponible por cada reserva que espera: Notificaciones le avisa a cada comprador.
     reservas = db.query(models.Reserva).filter(models.Reserva.producto_id == producto.id,
                                                models.Reserva.avisada_en.is_(None)).all()
@@ -2319,7 +2358,7 @@ def _recibir_envio(db: Session, producto, envio, datos: LlegadaAlmacen, usuario:
     db.commit()
     db.refresh(producto)
     cache.invalidar(cache.CLAVE_CATALOGO, cache.clave_detalle(str(producto.id)))
-    return producto
+    return producto, envio
 
 
 @app.patch("/productos/{producto_id}/confirmar-llegada-almacen")
@@ -2328,18 +2367,18 @@ def confirmar_llegada_almacen(
         datos: LlegadaAlmacen,
         db: Session = Depends(get_db),
         usuario: dict = Depends(requiere_rol("admin")),
+        credenciales: HTTPAuthorizationCredentials = Depends(security),
 ):
     """El Admin confirma que llegó al almacén el envío en camino de un producto y cuánto llegó, por el producto (la pantalla
-    lo hace por el envío). Las reglas, en _recibir_envio. Un producto en tránsito sin su fila de envío (los que se cargan
-    directo en la base) la recibe aquí, con lo declarado.
-    La fila se bloquea mientras se decide: dos confirmaciones simultáneas se turnan y la segunda ya no encuentra nada en
-    camino (400)."""
+    lo hace por el envío). Las reglas, en _recibir_envio: de dos confirmaciones simultáneas, la segunda ya no lo encuentra en
+    camino (400). Un producto en tránsito sin su fila de envío (los que se cargan directo en la base) la recibe aquí, con lo
+    declarado; con la fila del producto tomada, para que dos pedidos a la vez no creen dos."""
     producto = db.query(models.Producto).filter(
         models.Producto.id == str(producto_id)
     ).with_for_update().first()
     if not producto:
         raise HTTPException(status_code=404, detail="Producto no encontrado")
-    envio = _envio_en_camino(db, producto.id, bloquear=True)
+    envio = _envio_en_camino(db, producto.id)
     if envio is None:
         if producto.estado != "en_transito":
             raise HTTPException(status_code=400, detail="Este producto no está en tránsito hacia el almacén")
@@ -2347,8 +2386,10 @@ def confirmar_llegada_almacen(
                                     cantidad=producto.stock, al_publicar=True, estado="en_camino",
                                     fecha_creacion=producto.fecha_publicacion or datetime.utcnow())
         db.add(envio)
-        db.flush()
-    return _recibir_envio(db, producto, envio, datos, usuario)
+    envio_id = envio.id
+    db.commit()
+    producto, _ = _recibir_envio(db, envio_id, datos, usuario, credenciales.credentials)
+    return producto
 
 
 def _lo_que_viaja(db: Session, producto) -> int | None:

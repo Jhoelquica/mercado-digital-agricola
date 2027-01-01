@@ -519,7 +519,7 @@ def test_la_llegada_se_agrega_al_final_de_la_cadena_y_la_cadena_sigue_integra(mo
     )
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"creado": True, "indice": 2}
+    assert (resp.json()["creado"], resp.json()["indice"]) == (True, 2)
     bloques = _bloques(producto_id)
     assert [b.evento for b in bloques] == ["cosecha_registrada", "certificado_productor", "llegada_almacen"]
     assert "48 kg" in bloques[2].datos
@@ -540,10 +540,11 @@ def test_la_llegada_es_idempotente_un_reintento_no_duplica_el_bloque(monkeypatch
     headers = {"X-Servicio-Secreto": SECRETO_PRODUCTOS}
 
     primera = client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers)
-    segunda = client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers)
+    segunda = client.post(_url_llegada(producto_id), json={"datos": "llegaron 48 kg"}, headers=headers)
 
-    assert primera.json() == {"creado": True, "indice": 2}
-    assert segunda.status_code == 200 and segunda.json() == {"creado": False, "indice": 2}
+    assert primera.json() == {"creado": True, "indice": 2, "datos": "llegaron 50 kg"}
+    # Responde con lo que ya dice la cadena: así Productos se entera de que no es lo que quería sellar.
+    assert segunda.status_code == 200 and segunda.json() == {"creado": False, "indice": 2, "datos": "llegaron 50 kg"}
     assert len(_bloques(producto_id)) == 3
 
 
@@ -634,7 +635,7 @@ def test_el_retiro_se_sella_al_final_de_la_cadena_con_su_referencia_dentro_del_h
                        headers={"X-Servicio-Secreto": SECRETO_PRODUCTOS})
 
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"creado": True, "indice": 2}
+    assert (resp.json()["creado"], resp.json()["indice"]) == (True, 2)
     bloque = _bloques(producto_id)[2]
     assert (bloque.evento, bloque.referencia) == ("retiro_almacen", referencia)
     db = main.SessionLocal()
@@ -670,18 +671,18 @@ def test_cada_envio_al_almacen_sella_su_llegada_y_la_primera_sigue_siendo_una(mo
                     "datos": "Llegaron al almacén 75 kg de Papa de los 80 que el productor mandó el 21/12/2026. Merma: 5 kg."}
 
     assert client.post(_url_evento_productos(producto_id), json=otra_llegada, headers=headers).json() == \
-        {"creado": True, "indice": 2}
-    assert client.post(_url_evento_productos(producto_id), json=otra_llegada, headers=headers).json() == \
-        {"creado": False, "indice": 2}
+        {"creado": True, "indice": 2, "datos": otra_llegada["datos"]}
+    assert client.post(_url_evento_productos(producto_id), json={**otra_llegada, "datos": "otra cosa"}, headers=headers).json() == \
+        {"creado": False, "indice": 2, "datos": otra_llegada["datos"]}
     # La primera llegada no confunde la de un envío con la suya: crea su bloque, y un reintento lo devuelve.
     assert client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers).json() == \
-        {"creado": True, "indice": 3}
+        {"creado": True, "indice": 3, "datos": "llegaron 50 kg"}
     assert client.post(_url_llegada(producto_id), json={"datos": "llegaron 50 kg"}, headers=headers).json() == \
-        {"creado": False, "indice": 3}
+        {"creado": False, "indice": 3, "datos": "llegaron 50 kg"}
     venta_directa = {"evento": "venta_directa", "referencia": str(uuid.uuid4()),
                      "datos": "Papa en venta directo del agricultor QA desde el 21/12/2026."}
     assert client.post(_url_evento_productos(producto_id), json=venta_directa, headers=headers).json() == \
-        {"creado": True, "indice": 4}
+        {"creado": True, "indice": 4, "datos": venta_directa["datos"]}
     assert [b.evento for b in _bloques(producto_id)] == [
         "cosecha_registrada", "certificado_productor", "llegada_almacen", "llegada_almacen", "venta_directa"]
     db = main.SessionLocal()
@@ -709,9 +710,8 @@ def test_el_mismo_retiro_se_sella_una_sola_vez_y_otro_retiro_deja_otro_bloque(mo
     segunda = client.post(_url_evento_productos(producto_id), json=_retiro(referencia, "otro texto"), headers=headers)
     otro_retiro = client.post(_url_evento_productos(producto_id), json=_retiro(str(uuid.uuid4())), headers=headers)
 
-    assert primera.json() == {"creado": True, "indice": 0}
-    assert segunda.status_code == 200 and segunda.json() == {"creado": False, "indice": 0}
-    assert otro_retiro.json() == {"creado": True, "indice": 1}
+    assert [r.json()[clave] for r in (primera, segunda, otro_retiro) for clave in ("creado", "indice")] == [True, 0, False, 0, True, 1]
+    assert segunda.status_code == 200 and segunda.json()["datos"] == primera.json()["datos"] != "otro texto"
     assert [b.datos for b in _bloques(producto_id)][0].startswith("Volvieron al agricultor")
 
 

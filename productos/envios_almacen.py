@@ -9,6 +9,11 @@ Quién lo decide:
   pidió el recojo con la cantidad de antes.
 El evento lleva la cantidad nueva, no la diferencia, y los dos lados solo bajan: uno repetido, atrasado o cruzado con otro
 no deshace nada. Un envío que ya llegó no se toca.
+
+Al confirmar una llegada (_recibir_envio, en main.py) el evento puede estar todavía en camino, y lo que bajó quedaría sellado
+como merma. Por eso el admin confirma diciendo qué cantidad declarada vio, que se rechaza si cambió, y antes de sellar se le
+pregunta a Transporte cuánto manda ahora: desde que contesta, Transporte ya no acepta bajarlo. Lo que pesó el admin queda
+anotado en el envío antes de sellarlo: si Certificación no contesta no se sabe si lo selló, y por eso ya no se baja.
 """
 import logging
 from datetime import datetime
@@ -35,6 +40,11 @@ def bloquear(db, envio_id):
     envio = (db.query(models.EnvioAlmacen).filter(models.EnvioAlmacen.id == envio_id)
              .with_for_update().populate_existing().first())
     return producto, envio
+
+
+def ya_lo_pesaron(envio) -> bool:
+    """El admin ya confirmó cuánto llegó, aunque todavía falte que quede sellado: lo que manda no cambia más."""
+    return envio.estado == RECIBIDO or envio.cantidad_recibida is not None
 
 
 def bajar(db, producto, envio, cantidad: int) -> None:
@@ -76,7 +86,7 @@ def seguir_a_transporte(db, envio_id, cantidad: int) -> None:
     producto, envio = bloquear(db, envio_id)
     if envio is None:
         logger.warning("Transporte bajó el envío al almacén %s, que no existe: se ignora", envio_id)
-    elif envio.estado != EN_CAMINO or cantidad >= envio.cantidad:
+    elif envio.estado != EN_CAMINO or ya_lo_pesaron(envio) or cantidad >= envio.cantidad:
         logger.info("El envío al almacén %s ya está en '%s' con %s: el aviso de Transporte (%s) no cambia nada",
                     envio_id, envio.estado, envio.cantidad, cantidad)
     else:

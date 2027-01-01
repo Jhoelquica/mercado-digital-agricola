@@ -172,9 +172,11 @@ function LlegadaEsperada({ e, r }: { e: EnvioParaRecibir; r: Recojo | null }) {
 
 function FormLlegada({ e, unidad }: { e: EnvioParaRecibir; unidad: string }) {
   const queryClient = useQueryClient();
+  const refrescar = useRefrescarAdmin();
   const declarada = e.cantidad;
-  const [cantidad, setCantidad] = useState(String(declarada));
-  const [observaciones, setObservaciones] = useState('');
+  // Si ya la confirmó y no quedó registrada (la cadena no contestó), empieza con lo que puso esa vez.
+  const [cantidad, setCantidad] = useState(String(e.cantidad_recibida ?? declarada));
+  const [observaciones, setObservaciones] = useState(e.observaciones ?? '');
   const [enviando, setEnviando] = useState(false);
   const campo = useRef<HTMLInputElement>(null);
   const evaluacion = evaluarCantidadLlegada(cantidad, declarada, unidad);
@@ -184,7 +186,7 @@ function FormLlegada({ e, unidad }: { e: EnvioParaRecibir; unidad: string }) {
     if (evaluacion.cantidad === null) { campo.current?.focus(); return; }
     setEnviando(true);
     try {
-      await productos.enviosAlmacen.confirmarLlegada(e.id, evaluacion.cantidad, observaciones.trim());
+      await productos.enviosAlmacen.confirmarLlegada(e.id, evaluacion.cantidad, declarada, observaciones.trim());
       toast(`Llegada confirmada: ${evaluacion.cantidad} ${unidad} ya se pueden comprar y se avisó a quienes lo reservaron 📦`);
       // Sale de la lista sin recargar toda la vista (el resumen de Inicio lee la misma lista).
       queryClient.setQueryData<LlegadaPendiente[]>(['admin', 'transito'], (lista) => lista?.filter(({ envio }) => envio.id !== e.id));
@@ -192,6 +194,7 @@ function FormLlegada({ e, unidad }: { e: EnvioParaRecibir; unidad: string }) {
     } catch (err) {
       manejarError(err, 'confirmar la llegada al almacén');
       setEnviando(false);
+      void refrescar('transito'); // si el agricultor cambió lo que manda, la tarjeta se arma de nuevo con lo de ahora
     }
   }
   return (

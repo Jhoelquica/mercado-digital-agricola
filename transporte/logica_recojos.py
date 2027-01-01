@@ -19,6 +19,11 @@ y se publica envio_almacen_bajado con la cantidad NUEVA (no la diferencia, así 
 Productos sigue. Si no tiene recojo, el envío lo baja Productos solo y publica el mismo evento, por si justo alguien pidió
 el recojo con la cantidad de antes. Los dos lados solo bajan, nunca suben: los eventos se pueden cruzar sin deshacer nada.
 
+Bajar y recibirlo en el almacén se pueden cruzar, y la merma se sella en la cadena contra lo declarado. Por eso Productos,
+antes de sellar una llegada, pregunta aquí cuánto manda ahora el agricultor, y desde esa respuesta ya no se baja (pesar). Si
+aun así se aceptara una bajada de un envío que Productos ya recibió, se deshace al llegar su aviso, que trae lo declarado, y
+el agricultor se entera (_deshacer_bajada_tardia): la única vez que un recojo vuelve a subir.
+
 Transporte contratado (H8 de la validación con usuarios del 2026-10-13: 1600 kg de papa y solo una moto registrada): si
 ningún vehículo registrado carga el peso, se avisa a los admins y el agricultor lo sabe desde la cotización. El admin
 contrata un camión y lo asigna (conductor, celular, placa, capacidad en kg y sacos, día y hora, flete acordado): el
@@ -50,6 +55,9 @@ ESTADOS_EN_CURSO = ("pendiente_asignacion", "propuesto", "asignado", "recogido",
 ESTADOS_CANCELABLES = ("pendiente_asignacion", "propuesto", "asignado", "en_camino")
 
 ENVIO_BAJADO = "envio_almacen_bajado"  # el evento con la cantidad nueva: lo publican Transporte y Productos
+# Lo que tarda, con holgura, en sellarse una llegada y en volver aquí su aviso. Si al final no se confirmó, pasado esto el
+# agricultor puede bajar otra vez lo que manda.
+PLAZO_PESAJE = timedelta(minutes=2)
 LO_ANULO = "Lo anuló el agricultor."
 YA_NO_LO_MANDA = "El agricultor ya no manda esta cosecha al almacén."
 
@@ -73,12 +81,15 @@ def pedir_envio_en_camino(producto_id, token: str) -> dict:
     return resp.json()
 
 
+def _lo_menos_que_llevo(db, envio_almacen_id) -> int | None:
+    """Un envío nunca vuelve a subir: vale lo menos que haya llevado un recojo suyo, también uno anulado. None: no tuvo."""
+    return db.query(func.min(models.Recojo.cantidad)).filter(models.Recojo.envio_almacen_id == envio_almacen_id).scalar()
+
+
 def lo_que_manda(db, producto_id, token: str) -> dict:
-    """pedir_envio_en_camino contando lo que ya se bajó aquí, que Productos sabe unos segundos después (por el evento). Un
-    envío nunca vuelve a subir: vale lo menos que haya llevado un recojo suyo."""
+    """pedir_envio_en_camino contando lo que ya se bajó aquí, que Productos sabe unos segundos después (por el evento)."""
     envio = pedir_envio_en_camino(producto_id, token)
-    menor = (db.query(func.min(models.Recojo.cantidad))
-             .filter(models.Recojo.envio_almacen_id == envio["envio_almacen_id"]).scalar() if envio["envio_almacen_id"] else None)
+    menor = _lo_menos_que_llevo(db, envio["envio_almacen_id"]) if envio["envio_almacen_id"] else None
     if menor == 0:
         raise HTTPException(status_code=409, detail="No tienes nada de esta cosecha en camino al almacén.")
     return envio if menor is None else {**envio, "cantidad": min(menor, envio["cantidad"])}
@@ -88,6 +99,21 @@ def en_curso_de(db, envio: dict):
     """El recojo en curso de ese envío (ver pedir_envio_en_camino), si lo hay. Los de antes no guardan su envío: valen por
     el producto."""
     return _en_curso(db, envio["producto_id"], envio["envio_almacen_id"]).first()
+
+
+def pesar(db, envio_almacen_id) -> int | None:
+    """El almacén va a recibir ese envío: cuánto manda ahora el agricultor (None: no tiene recojo, así que aquí no se pudo
+    bajar). Desde aquí ya no puede bajarlo. Tomar la fila espera a quien lo esté bajando, y la cantidad se lee después."""
+    db.query(models.Recojo).filter(models.Recojo.envio_almacen_id == envio_almacen_id,
+                                   models.Recojo.estado.in_(ESTADOS_EN_CURSO)).update(
+        {models.Recojo.pesaje_desde: datetime.utcnow()}, synchronize_session=False)
+    manda = _lo_menos_que_llevo(db, envio_almacen_id)
+    db.commit()
+    return manda
+
+
+def lo_estan_pesando(recojo: models.Recojo) -> bool:
+    return recojo.pesaje_desde is not None and recojo.pesaje_desde > datetime.utcnow() - PLAZO_PESAJE
 
 
 def _en_curso(db, producto_id, envio_almacen_id):
@@ -393,11 +419,52 @@ def _liquidar_sin_romper(db, recojo) -> None:
         logger.error("No se pudo liquidar el recojo %s (queda para el reintento)", recojo.id, exc_info=True)
 
 
-def cerrar_por_llegada(db, producto_id, envio_almacen_id=None) -> None:
-    """Ese envío ya se pesó en el almacén. Con repartidor de por medio (lo cargó: asignado, recogido o en_almacen) su
-    recojo se completa y se liquida; si nadie lo había recogido todavía (el agricultor lo trajo igual) se anula sin
-    cobrar. Si lo llevaba el agricultor, se completa. Idempotente: un segundo aviso no encuentra nada en curso, y nunca
-    cierra el recojo de otro envío del mismo producto."""
+def _deshacer_bajada_tardia(db, envio: dict) -> None:
+    """Si aquí se aceptó bajar un envío que Productos ya había recibido, no vale: el recojo vuelve a llevar (y a costar) lo
+    que quedó sellado, y el agricultor se entera. No debería pasar (ver pesar); es la red por si el aviso de la llegada tardó
+    más que PLAZO_PESAJE. Uno que se había anulado por bajar a 0 vuelve a estar como estaba, para cerrarse como cualquiera."""
+    sellada = envio.get("cantidad")  # los avisos de antes del 2026-12-31 no la traen
+    if sellada is None or not envio.get("envio_almacen_id"):
+        return
+    bajado_tarde = db.query(models.Recojo).filter(
+        models.Recojo.envio_almacen_id == envio["envio_almacen_id"], models.Recojo.cantidad < sellada,
+        or_(models.Recojo.estado.in_(ESTADOS_EN_CURSO), and_(models.Recojo.estado == "cancelado", models.Recojo.cantidad == 0)))
+    recojo = bajado_tarde.first()
+    if recojo is None:
+        return
+    db.expunge(recojo)
+    db.rollback()  # recalcular espera a Pedidos: sin transacción abierta
+    campos = recalcular(recojo, envio, sellada)
+    recojo = bajado_tarde.with_for_update().populate_existing().first()
+    if recojo is None:
+        return
+    bajo_a, recojo.cantidad = recojo.cantidad, sellada
+    for campo, valor in campos.items():
+        setattr(recojo, campo, valor)
+    if recojo.estado == "cancelado":
+        recojo.motivo_cancelacion = None
+        if recojo.modalidad == "productor":
+            recojo.estado = "en_camino"
+        elif recojo.fecha_aceptado:
+            recojo.estado = "en_almacen"  # ya llegó; y a su repartidor lo liberó la anulación: puede estar en otro trabajo
+        else:
+            dejar_sin_repartidor(recojo)
+    if recojo.productor_usuario_id:
+        registrar_evento(db, "bajada_no_aplicada", {
+            "recojo_id": str(recojo.id), "producto_id": str(recojo.producto_id), "usuario_id": str(recojo.productor_usuario_id),
+            "producto_nombre": recojo.producto_nombre, "cantidad": bajo_a, "cantidad_declarada": sellada,
+            "unidad_medida": recojo.unidad_medida})
+    db.flush()
+
+
+def cerrar_por_llegada(db, envio: dict) -> None:
+    """Ese envío ya se pesó en el almacén (envio: como en pedir_envio_en_camino, con la cantidad que decía al sellarse su
+    llegada). Con repartidor de por medio (lo cargó: asignado, recogido o en_almacen) su recojo se completa y se liquida; si
+    nadie lo había recogido todavía (el agricultor lo trajo igual) se anula sin cobrar. Si lo llevaba el agricultor, se
+    completa. Idempotente: un segundo aviso no encuentra nada en curso, y nunca cierra el recojo de otro envío del mismo
+    producto."""
+    producto_id, envio_almacen_id = envio["producto_id"], envio.get("envio_almacen_id")
+    _deshacer_bajada_tardia(db, envio)
     recojo = _en_curso(db, producto_id, envio_almacen_id).with_for_update().first()
     if not recojo:
         logger.info("Producto %s: el envío al almacén %s no tiene un recojo en curso; su llegada (repetida, o sin recojo) "

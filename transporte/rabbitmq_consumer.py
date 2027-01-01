@@ -144,7 +144,7 @@ def _procesar_mensaje(ch, method, properties, body):
         # El admin pesó ese envío al almacén: se cierra (y se liquida) su recojo en la chacra, si lo hubo.
         db = SessionLocal()
         try:
-            logica_recojos.cerrar_por_llegada(db, datos["producto_id"], datos.get("envio_almacen_id"))
+            logica_recojos.cerrar_por_llegada(db, datos)
         finally:
             db.close()
     elif datos.get("evento") == logica_recojos.ENVIO_BAJADO:

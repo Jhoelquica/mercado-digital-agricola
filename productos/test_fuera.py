@@ -590,10 +590,11 @@ def test_la_cadena_dice_que_parte_de_la_cosecha_se_vende_fuera(monkeypatch):
         return _Respuesta(200, {"creado": True, "indice": 2})
 
     monkeypatch.setattr(main.httpx, "post", falso_post)
+    monkeypatch.setattr(main, "_lo_que_manda_ahora", lambda token, envio_id: None)  # su envío no tiene recojo
     _como("admin")
 
-    resp = client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen", json={"cantidad_recibida": 600},
-                        headers=AUTH)
+    resp = client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen", headers=AUTH,
+                        json={"cantidad_recibida": 600, "cantidad_declarada": 600})
 
     assert resp.status_code == 200, resp.text
     assert "De su cosecha de 1000 kg, el productor mandó 600 al almacén: el resto lo tiene él." in llamadas[0]

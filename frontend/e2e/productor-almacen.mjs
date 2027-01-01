@@ -6,7 +6,8 @@
 //      el flete. Ya recogidos no puede mandar menos, y al llegar no se recibe más de lo que bajó.
 //   3. Manda otros 60, que recoge qa-repartidor (antes cambia su moto por un auto de 60 kg). Los baja a 40 y a él le llega el
 //      aviso. Esa llegada cierra su recojo y no toca el primero.
-//   4. Manda otros 100, que lleva él: saca de ahí lo que le falta para anotar una venta por su cuenta, y al final no manda nada.
+//   4. Manda otros 100, que lleva él: saca de ahí lo que le falta para anotar una venta por su cuenta. Después baja otra vez,
+//      con la pantalla del admin abierta: no se confirma la llegada con la cantidad de antes. Y al final no manda nada.
 //   5. qa-comprador pide 3100 kg y ningún vehículo los carga: los lleva el agricultor, con el código del comprador y una foto,
 //      y cobra la venta y el envío.
 // Al terminar, también si algo falla, borra lo que creó (la cosecha, su producto y su cadena, los recojos, el pedido, lo que
@@ -303,10 +304,27 @@ async function loLlevaEl() {
   await verEnTransito();
   ok('el admin ve que lo trae el agricultor, y cuánto', (await contiene(enTransito, 'La trae el agricultor')) && await contiene(enTransito, `de ${kg(TERCERO)} a ${kg(TERCERO - saca)}`), await texto(enTransito));
 
+  // El admin tiene esa cantidad a la vista cuando él vuelve a bajarla: con la de antes, la diferencia quedaría como merma.
+  const [antes, ahora] = [TERCERO - saca, TERCERO - saca - 10];
+  await mandarMenos(ahora);
+  await confirmarMandarMenos(`Listo: ahora mandas ${kg(ahora)}`);
+  const aLaVista = enTransito.locator('.form-llegada');
+  ok('el admin sigue viendo la cantidad de antes', (await aLaVista.getAttribute('data-declarada')) === String(antes) && (await aLaVista.locator('input[name=cantidad]').inputValue()) === String(antes));
+  await aLaVista.locator('.btn-confirmar-llegada').click();
+  await toast(V, `El agricultor cambió lo que manda: ahora son ${kg(ahora)}, no ${antes}`);
+  await enTransito.locator(`.form-llegada[data-declarada="${ahora}"]`).waitFor({ timeout: 15000 });
+  ok('no se confirma con ella: se le dice cuánto es ahora y la tarjeta ya lo trae', (await enCamino()).cantidad === ahora && Number((await suProducto()).stock) === EN_EL_ALMACEN && (await aLaVista.locator('input[name=cantidad]').inputValue()) === String(ahora), await texto(enTransito));
+  await captura(V, 'bajo-mientras-tanto', enTransito);
+
   const pasa = await mandarMenos(0);
   ok('al final no manda nada: se anula el envío, y lo que ya está en el almacén se sigue vendiendo', pasa.includes('se anula este envío.') && !pasa.some((t) => t.includes('borradores')), pasa);
   await confirmarMandarMenos(`Listo: ya no mandas ${CULTIVO} al almacén.`);
   await llegada.waitFor({ state: 'detached', timeout: 15000 });
+  await aLaVista.locator('.btn-confirmar-llegada').click();
+  await toast(V, 'El agricultor ya no manda este envío');
+  await enTransito.waitFor({ state: 'detached', timeout: 15000 });
+  const llegadas = (await (await fetch(`${API}/certificacion/certificacion/${registro.producto_id}/historial`)).json()).filter((x) => x.evento === 'llegada_almacen');
+  ok('tampoco lo que ya no manda: la cadena solo tiene las dos llegadas de verdad', llegadas.length === 2 && llegadas.every((x) => !x.datos.includes('Merma')), llegadas);
   const producto = await suProducto();
   const suRecojo = (await susRecojos()).find((r) => r.envio_almacen_id === envio.id);
   ok('se anulan los dos, y el producto sigue a la venta', producto.estado === 'disponible' && Number(producto.stock) === EN_EL_ALMACEN && producto.fuera.envio_en_camino === null && suRecojo.estado === 'cancelado', { producto, suRecojo });
@@ -391,8 +409,9 @@ async function todo() {
   await pedidoGrande([primero, segundo]);
   const cadena = await (await fetch(`${API}/certificacion/certificacion/${registro.producto_id}/verificar`)).json();
   ok('la cadena del producto es válida', cadena.valido === true, cadena);
-  // Se esperan el código equivocado, que es a propósito, y el 404 de los pedidos de antes que nunca tuvieron envío.
-  const inesperados = errores.flat().filter((e) => !/El código no coincide|400 .*\/entregar\)|404 .*\/transporte\/envios\//.test(e));
+  // Se esperan el código equivocado y las dos llegadas con la cantidad de antes, que son a propósito, y el 404 de los pedidos
+  // de antes que nunca tuvieron envío.
+  const inesperados = errores.flat().filter((e) => !/El código no coincide|400 .*\/entregar\)|El agricultor (cambió|ya no manda)|4(00|09) .*\/confirmar-llegada\)|404 .*\/transporte\/envios\//.test(e));
   ok('sin errores de página', inesperados.length === 0, inesperados);
 }
 

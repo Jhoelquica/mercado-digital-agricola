@@ -2,6 +2,7 @@
 reemplazan por funciones falsas; la base es la Postgres de pruebas (no la del clúster)."""
 import json
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -118,9 +119,15 @@ def _llega_de_productos(aviso):
 
 
 def _llega_al_almacen(mundo, envio_almacen_id=None):
-    """El admin pesó en el almacén ese envío (el que viaja ahora, si no se dice otro)."""
+    """El admin pesó en el almacén ese envío (el que viaja ahora, si no se dice otro). Como lo avisaba Productos antes de
+    mandar también lo declarado."""
     _llega_de_productos({"evento": "llegada_almacen", "producto_id": mundo["producto_id"], "cantidad_recibida": 400,
                          "envio_almacen_id": envio_almacen_id or mundo["envio"]["envio_almacen_id"]})
+
+
+def _llega_sellada(mundo, declarada=400):
+    """La llegada como la avisa Productos ahora: con lo que decía el envío al sellarla en la cadena."""
+    _llega_de_productos({"evento": "llegada_almacen", **mundo["envio"], "cantidad": declarada, "cantidad_recibida": declarada})
 
 
 def _aviso_de_anulado(recojo_id, mundo, repartidor, motivo):
@@ -851,3 +858,182 @@ def test_productos_pregunta_si_ese_envio_tiene_recojo(mundo):
     assert tiene() == {"en_curso": False}
     _como(str(uuid.uuid4()), "comprador")
     assert client.get(f"/recojos/en-curso?producto_id={mundo['producto_id']}&envio_almacen_id={uuid.uuid4()}").status_code == 403
+
+
+# ============ Bajar y recibirlo en el almacén, a la vez ============
+# La merma se sella en la cadena contra lo declarado: si el agricultor acaba de bajarlo, sellar lo de antes sería una merma
+# falsa. Por eso Productos pregunta antes de sellar, y desde esa respuesta aquí ya no se baja.
+
+def _pesar(mundo, rol="admin"):
+    _como(str(uuid.uuid4()), rol)
+    return client.post(f"/recojos/envio/{mundo['envio']['envio_almacen_id']}/pesar")
+
+
+def _cambiar(recojo_id, **campos):
+    db = main.SessionLocal()
+    try:
+        db.query(models.Recojo).filter(models.Recojo.id == recojo_id).update(campos)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_al_pesarlo_se_sabe_cuanto_manda_ahora(con_tarifa):
+    mundo = con_tarifa
+    assert _pesar(mundo).json() == {"cantidad": None}  # todavía no dijo cómo llega: lo que manda solo lo sabe Productos
+    recojo_id = _pedir(mundo).json()["id"]
+    assert _pesar(mundo).json() == {"cantidad": 400}
+    _cambiar(recojo_id, pesaje_desde=None)
+    assert _bajar(recojo_id, 250).status_code == 200
+    assert _pesar(mundo).json() == {"cantidad": 250}
+    # Anuló ese recojo y pidió otro: un envío nunca vuelve a subir.
+    assert client.post(f"/recojos/{recojo_id}/cancelar").status_code == 403  # el admin no lo anula
+    _como(AGRICULTOR, "productor")
+    assert client.post(f"/recojos/{recojo_id}/cancelar").status_code == 200
+    assert _pesar(mundo).json() == {"cantidad": 250}
+    otro = _pedir(mundo).json()["id"]
+    assert _bajar(otro, 0).status_code == 200
+    assert _pesar(mundo).json() == {"cantidad": 0}
+    for rol in ("productor", "comprador", "repartidor"):
+        assert _pesar(mundo, rol).status_code == 403
+
+
+def test_mientras_el_almacen_lo_pesa_ya_no_se_baja(con_tarifa):
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+    assert _pesar(mundo).json() == {"cantidad": 400}
+    for cantidad in (300, 0):
+        resp = _bajar(recojo_id, cantidad)
+        assert (resp.status_code, resp.json()["detail"]) == (
+            409, "El almacén está recibiendo esta cosecha en este momento. Si en unos minutos sigue en camino, intenta de nuevo.")
+    assert _bajar(recojo_id, 400).status_code == 200  # una orden que no cambia nada
+    assert (_fila(recojo_id).cantidad, _lo_que_se_le_dijo_a_productos(mundo)) == (400, [])
+
+    # El admin no llegó a confirmarla (la cadena no respondió, o se fue): a los dos minutos puede de nuevo.
+    _cambiar(recojo_id, pesaje_desde=datetime.utcnow() - timedelta(minutes=2, seconds=1))
+    assert _bajar(recojo_id, 300).json()["cantidad"] == 300
+
+
+def test_si_lo_pesan_mientras_se_calcula_lo_que_baja_ya_no_se_baja(con_tarifa, monkeypatch):
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+
+    def justo_lo_pesan(lat, lng, peso):
+        assert _pesar(mundo).json() == {"cantidad": 400}
+        _como(AGRICULTOR, "productor")
+        return {"distancia_km": 6.5, "total": peso / 10}
+
+    monkeypatch.setattr(logica_recojos, "cotizar", justo_lo_pesan)
+    resp = _bajar(recojo_id, 300)
+    assert resp.status_code == 409 and resp.json()["detail"].startswith("El almacén está recibiendo esta cosecha")
+    assert (_fila(recojo_id).cantidad, mundo["avisos"]) == (400, [])
+
+
+def test_bajar_y_pesar_a_la_vez_se_turnan(con_tarifa):
+    """En cada vuelta gana uno: o el almacén se entera de la cantidad nueva, o el agricultor ya no puede bajar. Nunca las dos
+    cosas: el almacén sellaría una merma que no existió."""
+    mundo = con_tarifa
+    for vuelta in range(12):
+        mundo["envio"] = _envio(mundo["producto_id"], mundo["productor_id"])
+        manana = (datetime.utcnow() + timedelta(days=1)).isoformat()
+        recojo_id = _pedir(mundo, modalidad="productor", fecha_estimada=manana).json()["id"]
+        listos = threading.Barrier(2)
+
+        def bajar():
+            db = main.SessionLocal()
+            try:
+                listos.wait(5)
+                main.bajar_lo_que_mando(uuid.UUID(recojo_id), main.RecojoBajar(cantidad=300), db, {"sub": AGRICULTOR, "rol": "productor"},
+                                        HTTPAuthorizationCredentials(scheme="Bearer", credentials="token"))
+                return True
+            except HTTPException as error:
+                assert error.status_code == 409
+                return False
+            finally:
+                db.close()
+
+        def pesar():
+            listos.wait(5)
+            time.sleep(vuelta * 0.003)  # cada vez un poco después: se cruzan en todos los puntos
+            return _con_sesion(logica_recojos.pesar, mundo["envio"]["envio_almacen_id"])
+
+        with ThreadPoolExecutor(2) as hilos:
+            bajo, peso = hilos.submit(bajar), hilos.submit(pesar)
+            resultado = (bajo.result(10), peso.result(10))
+        assert resultado in ((True, 300), (False, 400)), resultado
+        assert _fila(recojo_id).cantidad == resultado[1]
+        _llega_sellada(mundo, resultado[1])  # cierra el recojo: la próxima vuelta manda otro envío
+
+
+# ---- La red: una bajada que se aceptó aquí cuando Productos ya había recibido el envío con la cantidad de antes ----
+
+def _bajar_tarde(mundo, recojo_id, cantidad):
+    """Lo pesaron hace rato (el aviso de la llegada tarda: RabbitMQ estuvo caído) y aquí todavía se acepta bajarlo."""
+    assert _pesar(mundo).json() == {"cantidad": 400}
+    _cambiar(recojo_id, pesaje_desde=datetime.utcnow() - timedelta(minutes=5))
+    assert _bajar(recojo_id, cantidad).status_code == 200
+
+
+def _no_se_aplico(mundo, recojo_id, cantidad):
+    return [{"evento": "bajada_no_aplicada", "recojo_id": recojo_id, "producto_id": mundo["producto_id"],
+             "usuario_id": AGRICULTOR, "producto_nombre": "Papa amarilla QA", "cantidad": cantidad, "cantidad_declarada": 400,
+             "unidad_medida": "kg"}]
+
+
+@pytest.mark.parametrize("cantidad", [300, 0])
+def test_una_bajada_que_llega_tarde_se_deshace_y_el_agricultor_se_entera(con_tarifa, cantidad):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]
+    _como_repartidor(repartidor)
+    client.post(f"/recojos/{recojo_id}/aceptar")
+    _bajar_tarde(mundo, recojo_id, cantidad)
+
+    _llega_sellada(mundo)
+    _llega_sellada(mundo)  # repetido: no avisa ni paga otra vez
+
+    fila = _fila(recojo_id)
+    assert (fila.estado, fila.cantidad, fila.peso_kg, float(fila.costo), fila.motivo_cancelacion) == ("completado", 400, 400.0, 40.0, None)
+    assert mundo["liquidados"] == [(recojo_id, 40.0)]  # lo que costaba recoger 400 kg
+    assert _disponibilidad(repartidor.id) == "disponible"
+    assert _avisos(mundo, "bajada_no_aplicada") == _no_se_aplico(mundo, recojo_id, cantidad)
+
+
+@pytest.mark.parametrize("cantidad", [300, 0])
+def test_la_bajada_tardia_de_lo_que_lleva_el_tambien_se_deshace(con_tarifa, cantidad):
+    mundo = con_tarifa
+    manana = (datetime.utcnow() + timedelta(days=1)).isoformat()
+    recojo_id = _pedir(mundo, modalidad="productor", fecha_estimada=manana).json()["id"]
+    _bajar_tarde(mundo, recojo_id, cantidad)
+    _llega_sellada(mundo)
+    fila = _fila(recojo_id)
+    assert (fila.estado, fila.cantidad, fila.costo) == ("completado", 400, None)
+    assert mundo["liquidados"] == [] and _avisos(mundo, "bajada_no_aplicada") == _no_se_aplico(mundo, recojo_id, cantidad)
+
+
+def test_la_bajada_tardia_a_cero_de_un_recojo_que_nadie_acepto_no_cobra_nada(con_tarifa):
+    mundo = con_tarifa
+    repartidor = _repartidor(500)
+    recojo_id = _pedir(mundo).json()["id"]  # propuesto: no llegó a aceptarlo
+    _bajar_tarde(mundo, recojo_id, 0)
+    _como(AGRICULTOR, "productor")
+    _llega_sellada(mundo)
+    fila = _fila(recojo_id)
+    assert (fila.estado, fila.cantidad, fila.motivo_cancelacion) == (
+        "cancelado", 400, "La cosecha llegó al almacén antes de que la recogieran.")
+    assert mundo["liquidados"] == [] and _disponibilidad(repartidor.id) == "disponible"
+    assert _avisos(mundo, "bajada_no_aplicada") == _no_se_aplico(mundo, recojo_id, 0)
+
+
+def test_una_bajada_a_tiempo_no_se_deshace(con_tarifa):
+    mundo = con_tarifa
+    recojo_id = _pedir(mundo).json()["id"]
+    assert _bajar(recojo_id, 300).status_code == 200
+    _llega_sellada(mundo, declarada=300)
+    assert (_fila(recojo_id).cantidad, _avisos(mundo, "bajada_no_aplicada")) == (300, [])
+    # Ni un aviso de antes, que no dice cuánto se declaró.
+    mundo["envio"] = _envio(mundo["producto_id"], mundo["productor_id"])
+    otro = _pedir(mundo).json()["id"]
+    assert _bajar(otro, 200).status_code == 200
+    _llega_al_almacen(mundo)
+    assert (_fila(otro).cantidad, _avisos(mundo, "bajada_no_aplicada")) == (200, [])

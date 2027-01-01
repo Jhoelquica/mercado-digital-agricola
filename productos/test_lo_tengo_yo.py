@@ -45,6 +45,7 @@ DE_PAGOS = {"X-Servicio-Secreto": main.PAGOS_A_PRODUCTOS_SECRETO}
 def _limpio(monkeypatch):
     main.breaker_productores.close()
     monkeypatch.delenv("VENTA_DIRECTA_ACTIVA", raising=False)  # apagada, como en el despliegue
+    monkeypatch.setattr(main.httpx, "Client", lambda *a, **kw: _OtrosServicios(None))  # el envío no tiene recojo
     yield
     main.app.dependency_overrides.pop(verificar_token, None)
     main.breaker_productores.close()
@@ -69,22 +70,34 @@ class _Respuesta:
 
 class _OtrosServicios:
     """Productores simulado (GET /productores/me devuelve siempre el mismo perfil), Pedidos (si ese agricultor entrega) y
-    Transporte (si el envío ya tiene recojo). Con entregas=None o recojo=None, ese servicio no responde. Anota cuántas veces
-    se le preguntó a Pedidos y a Transporte."""
+    Transporte (si el envío ya tiene recojo y, al recibirlo, cuánto manda ahora). Con entregas=None o recojo=None, ese
+    servicio no responde; con pesa=None, tampoco contesta cuánto manda. Anota cuántas veces se le preguntó a Pedidos y a
+    Transporte."""
 
     def __init__(self, productor_id):
         self._productor_id = productor_id
         self.entregas = {"entrega": True, "pausada": False}
         self.recojo = False
+        self.pesa = _Respuesta(200, {"cantidad": None})
         self.preguntas = 0
         self.preguntas_a_transporte = []
+        self.pesajes = []
         self.mientras_pregunta = lambda: None
+        self.mientras_pesa = lambda: None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         return False
+
+    def post(self, url, **kwargs):
+        assert url.endswith("/pesar") and kwargs["headers"] == AUTH  # con el token del admin: no hace falta otra clave
+        self.pesajes.append(url.split("/recojos/envio/")[1].split("/")[0])
+        self.mientras_pesa()
+        if self.pesa is None:
+            raise main.httpx.ConnectError("Transporte no responde")
+        return self.pesa
 
     def get(self, url, **kwargs):
         if url.endswith("/recojos/en-curso"):
@@ -121,10 +134,12 @@ def _cerrar_venta_directa(monkeypatch):
 
 class _Cadena:
     """Certificación simulada: responde 200 y, como la de verdad, deja un solo bloque por referencia (y una sola primera
-    llegada por producto). Con rota=True no responde."""
+    llegada por producto), y a una repetición le contesta con lo que ya había sellado. Con rota=True no responde; con
+    sella_sin_contestar=True sella, pero se la deja de esperar antes."""
 
     def __init__(self, rota=False):
         self.rota = rota
+        self.sella_sin_contestar = False
         self.llamadas = []
         self.bloques = {}
         self._candado = threading.Lock()
@@ -139,8 +154,10 @@ class _Cadena:
             clave = (producto_id, cuerpo.get("evento", "llegada_almacen"), cuerpo.get("referencia"))
             creado = clave not in self.bloques
             if creado:
-                self.bloques[clave] = len(self.bloques)
-            return _Respuesta(200, {"creado": creado, "indice": self.bloques[clave]})
+                self.bloques[clave] = {"indice": len(self.bloques), "datos": cuerpo["datos"]}
+            if self.sella_sin_contestar:
+                raise main.httpx.ReadTimeout("Certificación demora en contestar")
+            return _Respuesta(200, {"creado": creado, **self.bloques[clave]})
 
     def de(self, evento, producto_id=None):
         return [(url, cuerpo) for url, cuerpo in self.llamadas
@@ -258,9 +275,12 @@ def _reponer_lote(lineas, origen=None):
     return client.post("/productos/interno/reponer-stock-lote", json=cuerpo, headers=DE_PEDIDOS)
 
 
-def _confirmar_envio(envio_id, recibida, observaciones=None):
+def _confirmar_envio(envio_id, recibida, observaciones=None, declarada=None):
+    """El admin confirma con la cantidad declarada que ve en su pantalla: la de ahora, si no se dice otra."""
     _como("admin")
-    cuerpo = {"cantidad_recibida": recibida}
+    if declarada is None:
+        declarada = _leer(main.models.EnvioAlmacen, main.models.EnvioAlmacen.id == envio_id).cantidad
+    cuerpo = {"cantidad_recibida": recibida, "cantidad_declarada": declarada}
     if observaciones is not None:
         cuerpo["observaciones"] = observaciones
     return client.patch(f"/productos/envios-almacen/{envio_id}/confirmar-llegada", json=cuerpo, headers=AUTH)
@@ -723,8 +743,13 @@ def test_la_segunda_llegada_suma_al_stock_y_sella_su_bloque_con_la_merma(monkeyp
     assert (cuerpo["evento"], cuerpo["referencia"]) == ("llegada_almacen", envio_id)
     assert "Llegaron al almacén 75 kg de Papa amarilla QA de los 80 que el productor mandó el" in cuerpo["datos"]
     assert "Merma: 5 kg." in cuerpo["datos"] and cuerpo["datos"].endswith("Observaciones: Dos sacos mojados")
+    # Transporte cierra con él su recojo: lleva lo declarado y cómo se pasa a kg, por si allá dijera menos.
     [evento] = _eventos("llegada_almacen", envio_id)
-    assert (evento["cantidad_recibida"], evento["envio_almacen_id"]) == (75, envio_id)
+    evento_id = evento.pop("evento_id")
+    assert evento_id and evento == {
+        "evento": "llegada_almacen", "producto_id": str(producto.id), "productor_id": str(productor_id), "envio_almacen_id": envio_id,
+        "cantidad": 80, "cantidad_recibida": 75, "nombre": "Papa amarilla QA", "productor_nombre": "Productor QA",
+        "unidad_medida": "kg", "equivalencia_kg": None, "unidades_alternativas": []}
 
     otra_vez = _confirmar_envio(envio_id, 75)
     assert otra_vez.status_code == 400 and otra_vez.json()["detail"] == "Este envío ya llegó al almacén"
@@ -858,7 +883,7 @@ def test_bajar_un_mandar_al_almacen_no_toca_lo_que_ya_esta_en_el_almacen(monkeyp
     assert (resumen["disponible"], resumen["enviado_al_almacen"], resumen["envio_en_camino"]) == (400, 0, None)
     assert (_fila(producto.id).estado, _en_el_catalogo(producto.id)["en_camino"]) == ("disponible", None)
     otro_id = _mandar(producto.id, 120).json()["envio"]["id"]  # ya no hay ninguno en camino: puede mandar otro
-    tarde = _confirmar_envio(envio_id, 0 + 50)
+    tarde = _confirmar_envio(envio_id, 50, declarada=50)
     assert (tarde.status_code, tarde.json()["detail"]) == (400, "El agricultor ya no manda este envío. Actualiza la lista.")
     assert [e.estado for e in _envios(producto.id)] == ["anulado", "en_camino"]
     _cadena(monkeypatch)
@@ -1096,17 +1121,152 @@ def test_la_llegada_por_producto_recibe_el_envio_que_viene_en_camino(monkeypatch
     _cadena(monkeypatch)
     _como("admin")
 
-    resp = client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen", json={"cantidad_recibida": 50},
-                        headers=AUTH)
+    def confirmar(producto_id, recibida, declarada):
+        return client.patch(f"/productos/{producto_id}/confirmar-llegada-almacen", headers=AUTH,
+                            json={"cantidad_recibida": recibida, "cantidad_declarada": declarada})
+
+    cambio = confirmar(producto.id, 50, 60)
+    assert cambio.status_code == 409 and "ahora son 50 kg, no 60" in cambio.json()["detail"]
+    resp = confirmar(producto.id, 50, 50)
     assert resp.status_code == 200, resp.text
     assert _fila(producto.id).stock == 650
-    nada = client.patch(f"/productos/{sin_envio.id}/confirmar-llegada-almacen", json={"cantidad_recibida": 1},
-                        headers=AUTH)
+    nada = confirmar(sin_envio.id, 1, 1)
     assert nada.status_code == 400 and nada.json()["detail"] == "Este producto no está en tránsito hacia el almacén"
+
+
+# ---------------------------------------------------------------- bajarlo y recibirlo, a la vez
+# La merma se sella en la cadena contra lo declarado. Si el agricultor acaba de bajarlo, lo que no mandó no es merma.
+
+def _sigue_en_camino(producto, cadena, cantidad):
+    """No se selló ni se recibió nada, y el envío manda `cantidad`."""
+    [envio] = _envios(producto.id)
+    return (cadena.llamadas, envio.estado, envio.cantidad, envio.cantidad_recibida) == ([], "en_camino", cantidad, None)
+
+
+def test_la_llegada_se_rechaza_si_cambio_lo_que_vio_el_admin(monkeypatch):
+    producto, envio_id = _viajando(uuid.uuid4())
+    servicios = _soy_productor(monkeypatch, producto.productor_id)
+    cadena = _cadena(monkeypatch)
+    _transporte_bajo(envio_id, 500)  # con su pantalla abierta, donde todavía dice 600
+
+    resp = _confirmar_envio(envio_id, 500, declarada=600)
+    assert (resp.status_code, resp.json()["detail"]) == (
+        409, "El agricultor cambió lo que manda: ahora son 500 kg, no 600. Revisa cuánto llegó y confírmalo de nuevo.")
+    assert _confirmar_envio(envio_id, 501).status_code == 422
+    assert client.patch(f"/productos/envios-almacen/{envio_id}/confirmar-llegada", json={"cantidad_recibida": 500},
+                        headers=AUTH).status_code == 422  # sin decir qué vio, tampoco
+    assert _confirmar_envio(uuid.uuid4(), 1, declarada=1).status_code == 404
+    assert _sigue_en_camino(producto, cadena, 500) and servicios.pesajes == []
+
+    assert _confirmar_envio(envio_id, 500).status_code == 200
+    assert "la cantidad completa declarada" in cadena.llamadas[0][1]["datos"] and servicios.pesajes == [envio_id]
+
+
+@pytest.mark.parametrize("manda, codigo, queda", [
+    (600, 200, (600, "recibido")),
+    (None, 200, (600, "recibido")),  # no tiene recojo
+    (700, 200, (600, "recibido")),   # Productos lo bajó solo, y allá todavía no lo saben: vale lo de aquí
+    (500, 409, (500, "en_camino")),  # lo acaba de bajar: el aviso viene en camino
+    (0, 400, (0, "anulado")),
+])
+def test_antes_de_sellar_se_pregunta_cuanto_manda_ahora(monkeypatch, manda, codigo, queda):
+    producto, envio_id = _viajando(uuid.uuid4())
+    servicios = _soy_productor(monkeypatch, producto.productor_id)
+    servicios.pesa = _Respuesta(200, {"cantidad": manda})
+    cadena = _cadena(monkeypatch)
+    vaciadas = _cache_vaciada(monkeypatch)
+
+    resp = _confirmar_envio(envio_id, 500)
+
+    assert resp.status_code == codigo, resp.text
+    [envio] = _envios(producto.id)
+    assert (envio.cantidad, envio.estado) == queda and servicios.pesajes == [envio_id]
+    assert vaciadas == [(main.cache.CLAVE_CATALOGO, main.cache.clave_detalle(str(producto.id)))]  # el catálogo, al día
+    if codigo == 200:
+        assert "100 kg menos de las 600 declaradas" in cadena.llamadas[0][1]["datos"]
+        return
+    assert cadena.llamadas == [] and _eventos("llegada_almacen", envio_id) == []
+    _transporte_bajo(envio_id, manda)  # llega por fin el aviso: ya estaba hecho
+    assert (_envios(producto.id)[0].cantidad, _envios(producto.id)[0].cantidad_inicial) == (manda, 600)
+    if manda:  # y el admin confirma con lo que ve ahora: no hay merma
+        servicios.pesa = _Respuesta(200, {"cantidad": manda})
+        assert _confirmar_envio(envio_id, 500).status_code == 200
+        assert "la cantidad completa declarada" in cadena.llamadas[0][1]["datos"]
+
+
+@pytest.mark.parametrize("pesa", [None, 500, 403])
+def test_si_transporte_no_contesta_cuanto_manda_no_se_sella_nada(monkeypatch, pesa):
+    producto, envio_id = _viajando(uuid.uuid4())
+    servicios = _soy_productor(monkeypatch, producto.productor_id)
+    servicios.pesa = pesa and _Respuesta(pesa, {})
+    cadena = _cadena(monkeypatch)
+    resp = _confirmar_envio(envio_id, 600)
+    assert (resp.status_code, resp.json()["detail"]) == (
+        503, "No pudimos comprobar si el agricultor bajó lo que manda. El envío sigue en tránsito: intenta de nuevo en un momento.")
+    assert _sigue_en_camino(producto, cadena, 600)
+
+
+def test_si_lo_baja_mientras_se_le_pregunta_a_transporte_no_se_sella(monkeypatch):
+    """Sin recojo lo baja Productos. Mientras se espera a Transporte no hay filas tomadas: el agricultor no se queda esperando."""
+    producto, envio_id = _viajando(uuid.uuid4())
+    servicios = _soy_productor(monkeypatch, producto.productor_id)
+    cadena = _cadena(monkeypatch)
+
+    def justo_lo_baja():
+        _como("productor")
+        assert _bajar(envio_id, 450).status_code == 200
+
+    servicios.mientras_pesa = justo_lo_baja
+    resp = _confirmar_envio(envio_id, 450)
+    assert resp.status_code == 409 and "ahora son 450 kg, no 600" in resp.json()["detail"]
+    assert _sigue_en_camino(producto, cadena, 450)
 
 
 def _lo_que_viaja(producto_id):
     return client.get(f"/productos/{producto_id}/envio-en-camino", headers=AUTH)
+
+
+@pytest.mark.parametrize("primero", [True, False], ids=["el primer envío", "un «Mandar al almacén»"])
+def test_si_la_cadena_la_sello_y_no_alcanzo_a_contestar_vale_lo_sellado(monkeypatch, primero):
+    """Certificación selló la llegada, pero su respuesta se perdió: aquí el envío sigue en camino. Si el agricultor pudiera
+    bajarlo a lo que llegó, la cadena se quedaría con una merma que no hubo; y el admin no puede confirmar otra cosa."""
+    productor_id = uuid.uuid4()
+    _soy_productor(monkeypatch, productor_id)
+    if primero:
+        producto = _borrador_listo(productor_id, 80)
+        cadena = _cadena(monkeypatch)
+        assert client.patch(f"/productos/{producto.id}/publicar", headers=AUTH).status_code == 200
+        [envio] = _envios(producto.id)
+        envio_id, habia = str(envio.id), 0
+    else:
+        producto, habia = _producto(productor_id=productor_id), 600
+        cadena = _cadena(monkeypatch)
+        envio_id = _mandar(producto.id, 80).json()["envio"]["id"]
+
+    cadena.sella_sin_contestar = True
+    assert _confirmar_envio(envio_id, 75).status_code == 503
+    [(de_la_llegada, sellado)] = [(c, b["datos"]) for c, b in cadena.bloques.items() if c[1] == "llegada_almacen"]
+    _como("productor")
+    baja = _bajar(envio_id, 75)
+    assert (baja.status_code, baja.json()["detail"]) == (
+        409, "El almacén ya recibió este envío y lo está registrando: ya no puedes cambiar lo que mandas.")
+    db = main.SessionLocal()
+    try:  # Transporte pudo aceptarla justo antes: su aviso tampoco lo cambia
+        main.envios_almacen.seguir_a_transporte(db, uuid.UUID(envio_id), 75)
+    finally:
+        db.close()
+    assert [(e.estado, e.cantidad) for e in _envios(producto.id)] == [("en_camino", 80)]
+
+    cadena.sella_sin_contestar = False
+    otra_cosa = _confirmar_envio(envio_id, 80)
+    assert otra_cosa.status_code == 409 and f"«{sellado}»" in otra_cosa.json()["detail"]
+    assert [(e.estado, e.cantidad) for e in _envios(producto.id)] == [("en_camino", 80)]
+    assert _eventos("llegada_almacen", producto.id) == []
+    assert _confirmar_envio(envio_id, 75).status_code == 200
+    [envio] = _envios(producto.id)
+    assert (envio.estado, envio.cantidad, envio.cantidad_recibida, _fila(producto.id).stock) == ("recibido", 80, 75, habia + 75)
+    assert cadena.bloques[de_la_llegada]["datos"] == sellado
+    assert [(e["cantidad"], e["cantidad_recibida"]) for e in _eventos("llegada_almacen", producto.id)] == [(80, 75)]
 
 
 def test_transporte_pregunta_que_viaja_con_el_token_del_agricultor(monkeypatch):

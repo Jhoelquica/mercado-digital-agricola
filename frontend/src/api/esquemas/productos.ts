@@ -68,6 +68,8 @@ export interface components {
         LlegadaAlmacen: {
             /** Cantidad Recibida */
             cantidad_recibida: number;
+            /** Cantidad Declarada */
+            cantidad_declarada: number;
             /** Observaciones */
             observaciones?: string | null;
         };

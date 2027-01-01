@@ -329,7 +329,7 @@ def confirmar_llegadas(api, token_admin, ids_productores):
     for p in en_transito:
         # El admin dice cuanto llego: en la demo llega todo lo que el agricultor declaro (el stock).
         r = api.pedir("PATCH", "productos", f"/productos/{p['id']}/confirmar-llegada-almacen", token_admin,
-                      json={"cantidad_recibida": p["stock"]})
+                      json={"cantidad_recibida": p["stock"], "cantidad_declarada": p["stock"]})
         exigir(r, f"confirmar llegada de {p['nombre']}")
         log(f"    + {p['nombre']}: llegaron {p['stock']} al almacen -> disponible")
     if not en_transito:

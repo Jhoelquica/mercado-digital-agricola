@@ -250,8 +250,9 @@ export const productos = {
     // El agricultor manda menos (0: nada). Solo si el envío todavía no tiene recojo: si lo tiene, es recojos.bajar.
     bajar: (envioId: string, cantidad: number) => request<{ envio: EnvioAlmacen; resumen: ResumenFuera }>('productos', `/productos/envios-almacen/${envioId}/bajar`, { method: 'POST', body: { cantidad } satisfies Esquemas['EnvioAlmacenBajar'], auth: true }),
     // El Admin dice cuánto llegó de verdad (entero, no más de lo declarado) y, si quiere, una observación:
-    // el servidor deja ambos escritos en la cadena de certificación del producto.
-    confirmarLlegada: (envioId: string, cantidadRecibida: number, observaciones = '') => request<{ envio: EnvioAlmacen; producto: { id: string; estado: string; stock: number } }>('productos', `/productos/envios-almacen/${envioId}/confirmar-llegada`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),
+    // el servidor deja ambos escritos en la cadena de certificación del producto. Va también lo declarado que tenía a la
+    // vista: si el agricultor lo bajó mientras tanto, se rechaza (409), porque la diferencia quedaría escrita como merma.
+    confirmarLlegada: (envioId: string, cantidadRecibida: number, cantidadDeclarada: number, observaciones = '') => request<{ envio: EnvioAlmacen; producto: { id: string; estado: string; stock: number } }>('productos', `/productos/envios-almacen/${envioId}/confirmar-llegada`, { method: 'PATCH', body: { cantidad_recibida: cantidadRecibida, cantidad_declarada: cantidadDeclarada, observaciones: observaciones || null } satisfies Esquemas['LlegadaAlmacen'], auth: true }),
   },
   reservas: (id: string) => request<Reserva[]>('productos', `/productos/${id}/reservas`, { auth: true }),
   // Comprador: reservar lo que todavía viene en camino (sin pagar; se le avisa cuando llega), ver qué reservó y

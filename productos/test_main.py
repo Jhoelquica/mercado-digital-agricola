@@ -302,13 +302,15 @@ def _mockear_cadena(monkeypatch, status=200, roto=False):
 
     monkeypatch.setattr(main.httpx, "post", falso_post)
     monkeypatch.setattr(main, "PRODUCTOS_A_CERTIFICACION_SECRETO", "secreto-de-prueba-certificacion")
+    monkeypatch.setattr(main, "_lo_que_manda_ahora", lambda token, envio_id: None)  # sin recojo (test_lo_tengo_yo.py)
     return llamadas
 
 
 def _confirmar_llegada(producto, cantidad, **extra):
+    """Como el admin que ve en su pantalla lo que declaró el productor (su stock mientras viaja)."""
     return client.patch(
         f"/productos/{producto.id}/confirmar-llegada-almacen",
-        json={"cantidad_recibida": cantidad, **extra},
+        json={"cantidad_recibida": cantidad, "cantidad_declarada": producto.stock, **extra}, headers=HEADERS_AUTH,
     )
 
 
@@ -380,8 +382,10 @@ def test_la_cantidad_recibida_es_obligatoria_y_debe_ser_un_entero_positivo(monke
     for cantidad in (0, -3, "abc", 2.5, 10_000_000):
         resp = _confirmar_llegada(producto, cantidad)
         assert resp.status_code == 422, (cantidad, resp.text)
-    assert client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen").status_code == 422  # sin cuerpo
-    assert client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen", json={}).status_code == 422
+        assert _confirmar_llegada(producto, 50, cantidad_declarada=cantidad).status_code == 422
+    for cuerpo in (None, {}, {"cantidad_recibida": 50}, {"cantidad_declarada": 50}):
+        resp = client.patch(f"/productos/{producto.id}/confirmar-llegada-almacen", json=cuerpo, headers=HEADERS_AUTH)
+        assert resp.status_code == 422
     assert _estado_y_stock(producto.id) == ("en_transito", 50)
     assert llamadas == []
 
@@ -455,8 +459,10 @@ def test_confirmar_llegada_de_un_producto_que_no_existe_o_con_id_mal_formado(mon
     _mockear_cadena(monkeypatch)
     _auth(str(uuid.uuid4()), rol="admin")
 
-    assert client.patch(f"/productos/{uuid.uuid4()}/confirmar-llegada-almacen", json={"cantidad_recibida": 5}).status_code == 404
-    assert client.patch("/productos/no-es-uuid/confirmar-llegada-almacen", json={"cantidad_recibida": 5}).status_code == 422
+    for producto_id, codigo in ((uuid.uuid4(), 404), ("no-es-uuid", 422)):
+        resp = client.patch(f"/productos/{producto_id}/confirmar-llegada-almacen", headers=HEADERS_AUTH,
+                            json={"cantidad_recibida": 5, "cantidad_declarada": 5})
+        assert resp.status_code == codigo
 
 
 def test_confirmar_llegada_requiere_admin(monkeypatch):
@@ -466,7 +472,8 @@ def test_confirmar_llegada_requiere_admin(monkeypatch):
     for rol in ("productor", "comprador", "verificador", "repartidor"):
         _auth(str(uuid.uuid4()), rol=rol)
         resp = client.patch(
-            f"/productos/{producto.id}/confirmar-llegada-almacen", json={"cantidad_recibida": 1}, headers=HEADERS_AUTH
+            f"/productos/{producto.id}/confirmar-llegada-almacen",
+            json={"cantidad_recibida": 1, "cantidad_declarada": 1}, headers=HEADERS_AUTH
         )
         assert resp.status_code == 403, (rol, resp.text)
     assert _estado_y_stock(producto.id)[0] == "en_transito"
@@ -501,7 +508,9 @@ def test_confirmar_llegada_publica_un_evento_por_cada_reserva(monkeypatch):
     # envio_almacen_id (2026-12-21): cada envío al almacén tiene su llegada; este es el primero, nacido al confirmar.
     assert uuid.UUID(llegada.pop("envio_almacen_id"))
     assert llegada == {"evento": "llegada_almacen", "producto_id": str(producto.id), "productor_id": str(producto.productor_id),
-                       "cantidad_recibida": producto.stock}
+                       "cantidad_recibida": producto.stock, "cantidad": producto.stock, "nombre": producto.nombre,
+                       "productor_nombre": "Productor Test", "unidad_medida": "kg", "equivalencia_kg": None,
+                       "unidades_alternativas": []}
     for evento in eventos:
         assert evento["evento"] == "producto_disponible"
         assert evento["producto_id"] == str(producto.id)

@@ -1347,7 +1347,12 @@ class RecojoBajar(BaseModel):
 def _recojo_que_se_puede_bajar(db: Session, recojo_id, productor: dict, cantidad: int) -> models.Recojo:
     """Con su fila tomada. Uno que ya lleva esa cantidad pasa: es una orden repetida."""
     recojo = _recojo_del_agricultor(db, recojo_id, productor)
-    if logica_recojos.ya_estaba_bajado(recojo, cantidad) or recojo.estado in logica_recojos.ESTADOS_CANCELABLES:
+    if logica_recojos.ya_estaba_bajado(recojo, cantidad):
+        return recojo
+    if recojo.estado in logica_recojos.ESTADOS_CANCELABLES:
+        if logica_recojos.lo_estan_pesando(recojo):
+            raise HTTPException(status_code=409, detail="El almacén está recibiendo esta cosecha en este momento. Si en unos "
+                                                        "minutos sigue en camino, intenta de nuevo.")
         return recojo
     if recojo.estado in logica_recojos.ESTADOS_EN_CURSO:
         raise HTTPException(status_code=409, detail="Ya recogieron tu cosecha: ya no puedes bajar lo que mandas.")
@@ -1390,6 +1395,13 @@ def bajar_lo_que_mando(recojo_id: uuid.UUID, datos: RecojoBajar, db: Session = D
     elif recojo.estado == "pendiente_asignacion":  # con menos peso, quizá ahora sí hay quién lo cargue
         logica_recojos.proponer_recojo(db, recojo.id)
     return logica_recojos.recojo_para_mostrar(db, recojo)
+
+
+@app.post("/recojos/envio/{envio_almacen_id}/pesar")
+def pesar_un_envio(envio_almacen_id: uuid.UUID, db: Session = Depends(get_db), usuario: dict = Depends(requiere_rol("admin"))):
+    """Lo pide Productos, con el token del admin, justo antes de sellar la llegada de ese envío al almacén: cuánto manda ahora
+    el agricultor, que pudo bajarlo hace un instante. Mientras se sella, ya no lo puede bajar (ver logica_recojos.pesar)."""
+    return {"cantidad": logica_recojos.pesar(db, envio_almacen_id)}
 
 
 def _recojo_del_repartidor(db: Session, recojo_id, usuario: dict, estado_esperado: str) -> tuple:

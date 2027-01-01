@@ -180,8 +180,10 @@ def comprar(quien, **kg_por_producto) -> str:
 
 
 def envio_de(quien, pedido):
-    """El envío de su pedido, cuando Transporte ya lo creó. El comprador ve ahí el código que dicta al recibirlo."""
-    return esperar(lambda: (lambda r: r[1] if r[0] == 200 else None)(quien("GET", f"{TRANSPORTE}/envios/{pedido}")))
+    """El envío de su pedido, cuando Transporte ya lo creó y decidió quién lo lleva (hasta ahí está "pendiente"). El comprador
+    ve ahí el código que dicta al recibirlo."""
+    return esperar(lambda: (lambda r: r[1] if r[0] == 200 and r[1]["estado"] != "pendiente" else None)(
+        quien("GET", f"{TRANSPORTE}/envios/{pedido}")))
 
 
 def por_entregar(quien) -> list:
@@ -238,7 +240,9 @@ def el_repartidor(que, recojo):
 
 
 def llega(envio, kg):
-    return admin("PATCH", f"{PRODUCTOS}/productos/envios-almacen/{envio['id']}/confirmar-llegada", json={"cantidad_recibida": kg})
+    """El admin lo pesa con esa pantalla a la vista: su cantidad declarada es la que tenía el envío al mirarlo."""
+    return admin("PATCH", f"{PRODUCTOS}/productos/envios-almacen/{envio['id']}/confirmar-llegada",
+                 json={"cantidad_recibida": kg, "cantidad_declarada": envio["cantidad"]})
 
 
 canal = pika.BlockingConnection(pika.ConnectionParameters(
@@ -466,7 +470,7 @@ ok("con el envío gratis paga solo lo que compra", r[0] == 200 and float(r[1]["c
 arrepentirse(comprador, r[1]["id"])
 entrega_a_domicilio(otro_agricultor, si=False)
 ok("si deja de entregar, desaparece", [a["productor_id"] for a in quien_entrega(comprador, CERCA)[1]["agricultores"]] == [yo])
-r = admin("PATCH", f"{PRODUCTOS}/productos/{papa}/confirmar-llegada-almacen", json={"cantidad_recibida": 58})
+r = admin("PATCH", f"{PRODUCTOS}/productos/{papa}/confirmar-llegada-almacen", json={"cantidad_recibida": 58, "cantidad_declarada": 60})
 ok("llegan al almacén 58 de los 60 kg: la oferta directa no cambia", r[0] == 200 and (en_almacen(papa), en_directo(papa)) == (58, 25), r)
 r = pedir(comprador, origen="almacen", papa=10)
 ok("compra del almacén: baja solo el almacén, y no lo entrega el agricultor",
@@ -551,6 +555,76 @@ ok("la publica otra vez, con 30 kg", (r[0], r[1].get("estado"), manda_y_le_queda
 r = (pedir_recojo(agricultor, quinua, modalidad="productor", fecha_estimada=f"{HOY}T15:00:00"),
      pedir_recojo(otro_agricultor, productos["oca"], modalidad="productor", fecha_estimada=f"{HOY}T15:00:00"))
 ok("la lleva él, y otro agricultor la suya", [(x[0], x[1].get("cantidad")) for x in r] == [(200, 30), (200, 100)], r)
+
+print("--- Baja lo que manda justo cuando el admin lo recibe")
+tarwi = productos["tarwi"] = cosechar(agricultor, yo, "Tarwi", al_almacen=10)
+agricultor("PATCH", f"{PRODUCTOS}/productos/{tarwi}/publicar")
+r = llega(mi_producto(tarwi)["fuera"]["envio_en_camino"], 10)
+ok("otra cosecha, con 10 kg ya en el almacén", r[0] == 200 and en_almacen(tarwi) == 10, r)
+
+
+def manda_8(**como) -> tuple:
+    """Manda 8 kg más al almacén. Devuelve el envío, como lo ve el admin en ese momento, y su recojo."""
+    envio = agricultor("POST", f"{PRODUCTOS}/productos/{tarwi}/envios-almacen", json={"cantidad": 8})[1]["envio"]
+    return envio, pedir_recojo(agricultor, tarwi, **(como or {"modalidad": "productor", "fecha_estimada": f"{HOY}T15:00:00"}))[1]
+
+
+def lo_sellado() -> list:
+    """Cómo quedó escrita en la cadena cada llegada, después de la primera: sin merma o con cuánta."""
+    bloques = web.get(f"{CERTIFICACION}/certificacion/{tarwi}/historial").json()
+    return ["completa" if "la cantidad completa" in b["datos"] else b["datos"].split(" Merma: ")[1]
+            for b in bloques if b["evento"] == "llegada_almacen"][1:]
+
+
+envio, suyo = manda_8()
+bajada = bajar(suyo, 5)
+r = llega(envio, 5)
+ok("baja de 8 a 5 y, antes de que Productos se entere, el admin confirma viendo 8: no se acepta, y se le dice cuánto es ahora",
+   bajada[0] == 200 and r[0] == 409 and "ahora son 5 kg, no 8" in r[1]["detail"] and lo_sellado() == [], (bajada, r))
+envio = mi_producto(tarwi)["fuera"]["envio_en_camino"]
+r = llega(envio, 5)
+ok("lo confirma con la cantidad de ahora: llegó completo, no hay merma", r[0] == 200 and lo_sellado() == ["completa"], (r, lo_sellado()))
+
+
+def a_la_vez(ventaja) -> tuple:
+    """El agricultor baja a 5 lo que manda justo cuando el admin lo recibe: lo que les contestan a los dos. `ventaja`: cuántos
+    segundos antes empieza él (negativa: empieza el admin)."""
+    def dentro_de(segundos, hacer, *con):
+        time.sleep(max(segundos, 0))
+        return hacer(*con)[0]
+    envio, suyo = manda_8()
+    with ThreadPoolExecutor(2) as hilos:
+        codigos = [x.result() for x in (hilos.submit(dentro_de, -ventaja, bajar, suyo, 5), hilos.submit(dentro_de, ventaja, llega, envio, 5))]
+    if codigos[1] == 409:
+        llega({**envio, "cantidad": 5}, 5)
+    return tuple(codigos)
+
+
+vueltas = [a_la_vez(ventaja) for ventaja in (-0.2, -0.03, 0, 0.02, 0.05, 0.3)]
+ok(f"los dos a la vez, seis veces: siempre vale uno solo ({vueltas.count((200, 409))} el agricultor y {vueltas.count((409, 200))} el almacén)",
+   set(vueltas) == {(200, 409), (409, 200)}, vueltas)
+r = lo_sellado()[1:]
+ok("y la cadena dice la verdad: merma solo donde no llegó a bajarlo", r == ["3 kg." if del_admin == 200 else "completa" for _, del_admin in vueltas], (vueltas, r))
+# La red: una bajada que Transporte aceptara cuando Productos ya lo recibió. No hay cómo provocarla desde fuera, así que se
+# escribe en su base antes de que le llegue el aviso de la llegada (casi siempre se alcanza a la primera).
+for _ in range(5):
+    envio, suyo = manda_8(modalidad="repartidor", telefono="912345678", **CHACRA)
+    debia = debe_de_recojos()
+    el_repartidor("aceptar", suyo)
+    llega(envio, 8)
+    with SessionLocal() as db:
+        a_tiempo = db.query(models.Recojo).filter(models.Recojo.id == suyo["id"], models.Recojo.estado == "asignado").update(
+            {"cantidad": 5, "peso_kg": 5, "costo": 1})
+        db.commit()
+    if a_tiempo:
+        break
+avisado = [(m["usuario_id"], m["recojo_id"], m["cantidad"], m["cantidad_declarada"]) for m in esperar_avisos("envios", "bajada_no_aplicada")]
+ok("una bajada aceptada cuando ya lo habían recibido se deshace, y el agricultor se entera",
+   avisado == [(agricultor.id, suyo["id"], 5, 8)]
+   and esperar(lambda: [(x["estado"], x["cantidad"], x["peso_kg"], x["costo"]) for x in agricultor("GET", f"{TRANSPORTE}/recojos/mios")[1]
+                        if x["id"] == suyo["id"]] == [("completado", 8, 8, suyo["costo"])]), (avisado, suyo))
+ok("el recojo cuesta lo que costaba", esperar(lambda: debe_de_recojos() == round(debia + suyo["costo"], 2)), (debia, suyo["costo"], debe_de_recojos()))
+costo = debe_de_recojos()
 
 print("--- El pedido del almacén que ningún vehículo carga")
 grande = comprar(vecino, origen="almacen", papa=50)

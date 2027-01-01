@@ -254,7 +254,7 @@ def registrar_llegada_almacen(
     recibida y sin evento en la cadena que escanea el comprador.
 
     Idempotente: un producto tiene una sola PRIMERA llegada, así que un reintento (por ejemplo, tras un fallo de
-    Productos justo después de esta llamada) no duplica el bloque. Las llegadas de cada «Mandar al almacén» van por
+    Productos justo después de esta llamada) no duplica el bloque: recibe lo que ya dice (datos). Las llegadas de cada «Mandar al almacén» van por
     /eventos-productos con su referencia y no cuentan aquí. Falla cerrado si el secreto no está configurado."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTOS_A_CERTIFICACION_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
@@ -265,10 +265,10 @@ def registrar_llegada_almacen(
         models.Bloque.referencia.is_(None),
     ).first()
     if existente:
-        return {"creado": False, "indice": existente.indice}
+        return {"creado": False, "indice": existente.indice, "datos": existente.datos}
 
     bloque = crear_bloque(db, str(producto_id), "llegada_almacen", datos.datos)
-    return {"creado": True, "indice": bloque.indice}
+    return {"creado": True, "indice": bloque.indice, "datos": bloque.datos}
 
 @app.post("/certificacion/{producto_id}/eventos-productos")
 def registrar_evento_de_productos(
@@ -279,11 +279,11 @@ def registrar_evento_de_productos(
 ):
     """Llamado por Productos para sellar lo que ocurre con el producto después de su primera llegada al almacén (ver
     EVENTOS_DE_PRODUCTOS). Idempotente por referencia: un reintento, o dos a la vez, dejan un solo bloque y devuelven su
-    índice. Falla cerrado si el secreto no está configurado."""
+    índice y lo que dice. Falla cerrado si el secreto no está configurado."""
     if not secreto_de_servicio_valido(x_servicio_secreto, PRODUCTOS_A_CERTIFICACION_SECRETO):
         raise HTTPException(status_code=403, detail="No autorizado")
     bloque, creado = crear_bloque_unico(db, str(producto_id), datos.evento, datos.datos, datos.referencia)
-    return {"creado": creado, "indice": bloque.indice}
+    return {"creado": creado, "indice": bloque.indice, "datos": bloque.datos}
 
 @app.get("/salud")
 def salud():

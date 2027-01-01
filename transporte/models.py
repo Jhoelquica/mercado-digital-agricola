@@ -198,6 +198,8 @@ class Recojo(Base):
     envio_almacen_id = Column(UUID(as_uuid=True), nullable=True)
     cantidad = Column(Integer, nullable=True)
     unidad_medida = Column(String, nullable=True)
+    # Cuándo empezó a recibirlo el almacén: mientras Productos sella cuánto llegó, ya no se puede bajar (logica_recojos.pesar).
+    pesaje_desde = Column(DateTime, nullable=True)
     productor_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     # El usuario del agricultor (quien lo pidió): a él le llegan los avisos de cómo va su recojo.
     productor_usuario_id = Column(UUID(as_uuid=True), nullable=True)
