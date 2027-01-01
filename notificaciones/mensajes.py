@@ -1,13 +1,16 @@
-"""Los textos que recibe el comprador. Un aviso dice qué pasó y qué tiene que hacer él, si algo: la clave del estado sola
+"""Los textos de los avisos. Cada uno dice qué pasó y qué tiene que hacer quien lo recibe, si algo: la clave del estado sola
 ("en_destino") no le dice a nadie que tiene que pagar su saldo para que descarguen su pedido.
 
 Funciones puras (sin base ni RabbitMQ): reciben el evento tal como llega y devuelven el texto.
 """
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from comun.unidades import nombre_de_unidad
 
 GRACIAS = "¡Gracias por comprar en ChakraShop!"
+LO_ENTREGO_YO = "«En ChakraShop, lo entrego yo»"
+HORAS_PERU = timedelta(hours=-5)  # Perú no cambia de hora: UTC-5 todo el año
 
 ESTADOS_LEGIBLES = {
     "pendiente": "pendiente",
@@ -18,6 +21,7 @@ ESTADOS_LEGIBLES = {
     "esperando_camion": "esperando que se llene el camión",
     "en_destino": "el camión llegó a tu ciudad",
     "en_agencia": "en la agencia de tu ciudad",
+    "por_confirmar": "el agricultor tiene que decir qué día te lo lleva",
     "entregado": "entregado",
     "cancelado": "cancelado",
 }
@@ -82,6 +86,9 @@ def mensaje_envio(datos):
             return "Un repartidor aceptó tu pedido y lo va a recoger del almacén."
         if estado == "pendiente_entrega_directa":
             return "Tu pedido es grande y ningún repartidor puede cargarlo: te lo lleva el propio agricultor. Te avisamos cuando salga."
+        if estado == "confirmado":  # solo un pedido directo: el agricultor dijo qué día (o lo cambió)
+            dia = fecha_corta(datos.get("dia_entrega"))
+            return f"El agricultor {f'te lleva tu pedido el {dia}' if dia else 'confirmó tu pedido'}. Te avisamos cuando salga."
         if estado == "en_camino" and datos.get("productor_id"):  # no hay repartidor: lo lleva el propio agricultor
             return "El agricultor ya salió a llevarte tu pedido. Ten a mano tu código de entrega de 4 dígitos: te lo pedirá al entregártelo."
         if estado == "en_camino":
@@ -107,12 +114,20 @@ DIAS_SEMANA = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", 
 
 def fecha_y_hora(iso):
     """"jueves 16/10 a las 8:00" de "2026-10-16T08:00:00" (hora de Perú tal como la escribió el admin), o None."""
-    from datetime import datetime
     try:
         f = datetime.fromisoformat(str(iso))
     except (TypeError, ValueError):
         return None
     return f"{DIAS_SEMANA[f.weekday()]} {f.day:02d}/{f.month:02d} a las {f.hour}:{f.minute:02d}"
+
+
+def hasta_cuando(iso_utc):
+    """"las 18:40 del jueves 01/01", en hora de Perú, de una hora en UTC sin zona (así manda los plazos Transporte), o None."""
+    try:
+        f = datetime.fromisoformat(str(iso_utc)) + HORAS_PERU
+    except (TypeError, ValueError):
+        return None
+    return f"{'la' if f.hour == 1 else 'las'} {f.hour}:{f.minute:02d} del {DIAS_SEMANA[f.weekday()]} {f.day:02d}/{f.month:02d}"
 
 
 def mensaje_recojo(datos):
@@ -210,6 +225,16 @@ def mensaje_recojo_bajado_contratado(datos):
             "tránsito.")
 
 
+def mensaje_bajada_no_aplicada(datos):
+    """Para el agricultor: mandó menos al almacén, pero lo que había mandado ya estaba recibido y escrito en la cadena."""
+    producto = datos.get("producto_nombre") or "tu cosecha"
+    bajo_a = _cantidad_con_unidad(datos.get("cantidad"), datos.get("unidad_medida"))
+    vale = _cantidad_con_unidad(datos.get("cantidad_declarada"), datos.get("unidad_medida"))
+    que_hizo = (f"Bajaste a {bajo_a} lo que mandas de {producto}" if bajo_a and datos.get("cantidad")
+                else f"Sacaste todo lo que mandabas de {producto}")
+    return f"{que_hizo}, pero el almacén ya lo había recibido: vale lo que habías mandado{f', {vale}' if vale else ''}."
+
+
 def mensaje_reserva_sin_envio(datos):
     """Para quien reservó algo que venía en camino: el agricultor ya no lo manda. Su reserva sigue."""
     producto = datos.get("nombre_producto") or "el producto"
@@ -272,6 +297,70 @@ def mensaje_retiro(datos):
     return None
 
 
+SI_NO = "se cancela y le devolvemos el dinero al comprador"
+
+
+def mensaje_entrega(datos):
+    """Un pedido que lleva el propio agricultor, contado a él: le tocó uno, se le acaba un plazo, tiene 3 horas más, o ya no
+    tiene que llevarlo. Los plazos son los de transporte/entrega_agricultor.py. None si el evento no es de estos."""
+    evento = datos.get("evento")
+    pedido = f"el pedido #{str(datos.get('pedido_id') or '')[:8]}"
+    hasta = hasta_cuando(datos.get("entregar_antes_de")) or "que venza su plazo"
+    if evento == "pedido_por_entregar":
+        que = ", ".join(datos.get("productos") or [])
+        if datos.get("origen") == "directo":
+            confirmar = hasta_cuando(datos.get("confirmar_antes_de")) or "que venza su plazo"
+            return (f"Te compraron {que or 'un producto'} {LO_ENTREGO_YO}. Di qué día lo llevas antes de {confirmar}; para "
+                    f"entregarlo tienes hasta {hasta}. Si se te pasa uno de los dos plazos, el pedido {SI_NO}.")
+        kilos = _kilos(datos.get("peso_total_kg"))
+        carga = ", ".join(dato for dato in (que, f"{kilos} kg" if kilos else "") if dato)
+        return (f"Te toca llevar un pedido grande{f': {carga}' if carga else ''}. Ningún repartidor puede cargarlo, así que "
+                "recógelo en el almacén y llévaselo tú al comprador: el envío que pagó es para ti. A dónde va está en "
+                "«Pedidos que llevas tú».")
+    if evento == "entrega_por_vencer":
+        confirmar = datos.get("plazo") == "confirmacion"
+        que_falta = f"decir qué día llevas {pedido}" if confirmar else f"entregar {pedido}"
+        # Solo al que ya va en camino se le dan las 3 horas más.
+        y_marcalo = "" if confirmar or datos.get("estado") == "en_camino" else " Si ya saliste con él, márcalo ahora en la aplicación."
+        return (f"Te quedan menos de 2 horas para {que_falta}: tienes hasta {hasta_cuando(datos.get('vence_en')) or hasta}. "
+                f"Si no, {SI_NO}.{y_marcalo}")
+    if evento == "entrega_prorrogada":
+        return (f"Se cumplieron las 48 horas y {pedido} va en camino: te damos 3 horas más, hasta {hasta}. Es la única vez: "
+                f"si no lo entregas, {SI_NO}.")
+    if evento == "entrega_cancelada" and not datos.get("plazo"):
+        return f"ChakraShop canceló {pedido}: ya no lo lleves."
+    if evento == "entrega_cancelada":
+        por_que = ("pasaron 12 horas sin que dijeras qué día lo llevabas" if datos["plazo"] == "confirmacion"
+                   else "se cumplió el plazo y no se entregó")
+        return (f"Se canceló {pedido}: {por_que}. No lo lleves: le devolvemos el dinero al comprador. Si se te vencen varios "
+                "pedidos, tus entregas quedan en pausa.")
+    if evento == "entrega_a_un_repartidor":
+        return (f"Ya no vayas por {pedido}: encontramos un repartidor que puede cargarlo. Si al final no lo toma, te "
+                "avisamos.")
+    return None
+
+
+def mensaje_demora(datos):
+    """Para el comprador: se cumplieron las 48 horas y el agricultor todavía va en camino."""
+    return (f"El agricultor va en camino con tu pedido: tiene hasta {hasta_cuando(datos.get('entregar_antes_de')) or 'dentro de 3 horas'} "
+            "para entregártelo. Si no llega, cancelamos el pedido y te devolvemos tu dinero.")
+
+
+def mensaje_entregas_en_pausa(datos, para_los_admins=False):
+    vencidos = datos.get("vencidos") or "varios"
+    cuantos = f"{'venció' if vencidos == 1 else 'vencieron'} {vencidos} pedido{'' if vencidos == 1 else 's'}"
+    en_dias = f" en {datos['dias']} días" if datos.get("dias") else ""
+    if para_los_admins:
+        quien = (datos.get("productor_nombre") or "un agricultor").strip()
+        return f"Pausamos las entregas de {quien}: se le {cuantos}{en_dias}. Habla con el agricultor antes de reactivarlas."
+    return (f"Pausamos tus entregas: se te {cuantos}{en_dias}. Por ahora nadie te puede comprar {LO_ENTREGO_YO}; lo del "
+            "almacén se sigue vendiendo. Los pedidos que ya tienes, entrégalos igual.")
+
+
+def mensaje_entregas_reactivadas(datos):
+    return f"Reactivamos tus entregas: ya te pueden volver a comprar {LO_ENTREGO_YO}."
+
+
 def mensaje_pago(datos):
     """El texto de un evento de Pagos, o None si no es uno que se le avise al comprador."""
     evento = datos.get("evento")
@@ -282,6 +371,9 @@ def mensaje_pago(datos):
             saldo = soles(datos.get("saldo"))
             return (f"Recibimos tu adelanto{de_monto}. Tu pedido ya está en un camión compartido: sale cuando junte su carga "
                     f"y te avisamos. El resto{f' ({saldo})' if saldo else ''} lo pagas al llegar, antes de descargar.")
+        if datos.get("origen") == "directo":  # los plazos, en transporte/entrega_agricultor.py
+            return (f"Recibimos tu pago{de_monto}. Tu pedido te lo lleva el propio agricultor: tiene 12 horas para decirte qué "
+                    "día y 48 horas para entregártelo. Si no cumple, te devolvemos todo tu dinero.")
         return f"Recibimos tu pago{de_monto}. Tu pedido está confirmado y ya buscamos quién lo lleve."
     if evento == "saldo_pagado":
         return f"Recibimos tu saldo{de_monto}. Ya pueden descargar tu pedido: dale tu código de entrega al chofer."

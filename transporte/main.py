@@ -30,7 +30,7 @@ from comun.imagenes import leer_imagen_validada, LIMITE_CUERPO_BYTES, MENSAJE_MU
 from comun.database import Base, engine, SessionLocal, get_db
 import models
 from comun.migraciones import agregar_columnas_faltantes
-from migraciones import asegurar_indice_unico_de_envios, asegurar_indice_unico_de_recojos
+from migraciones import asegurar_indice_unico_de_envios, asegurar_indice_unico_de_recojos, recordar_cuentas_de_los_recojos
 from minio_client import subir_foto_entrega, subir_documento_transportista, leer_documento_transportista
 from comun.documentos import leer_documento_validado, limite_del_cuerpo
 from fastapi import Response
@@ -45,7 +45,7 @@ from logica_repartidores import reofrecer_entregas_directas
 from logica_liquidacion_repartidor import notificar_liquidacion_repartidor
 from logica_certificacion import notificar_entrega_a_certificacion
 from rabbitmq_consumer import lanzar_consumidor_en_hilo
-from eventos import EXCHANGE as EXCHANGE_DE_EVENTOS, registrar_evento
+from eventos import EXCHANGE as EXCHANGE_DE_EVENTOS, evento_envio_actualizado, registrar_evento
 from comun import bandeja_salida
 from reintento_huerfanos import lanzar_reintento_huerfanos_en_hilo
 from reintento_liquidacion_repartidor import lanzar_reintento_liquidacion_repartidor_en_hilo
@@ -60,6 +60,7 @@ Base.metadata.create_all(bind=engine)
 agregar_columnas_faltantes(engine, Base)
 asegurar_indice_unico_de_envios(engine)
 asegurar_indice_unico_de_recojos(engine)
+recordar_cuentas_de_los_recojos(engine)
 bandeja_salida.asegurar_esquema(engine, EXCHANGE_DE_EVENTOS)  # los índices de la bandeja de salida
 
 # Un transportista de carga sube tres documentos: licencia, tarjeta de propiedad y SOAT.
@@ -229,27 +230,6 @@ class DiaDeEntrega(BaseModel):
     dia: date
 
 
-def evento_envio_actualizado(envio) -> dict:
-    """envio_actualizado con lo que Notificaciones necesita para escribirle al comprador un aviso claro (la ciudad, si
-    va por agencia o en camión, la guía de la agencia): "en_destino" solo no le dice que tiene que pagar su saldo.
-    Con productor_id, solo si lo lleva el propio agricultor: él se lo entrega, y a él se le paga el envío."""
-    del_agricultor = {
-        "productor_id": str(envio.productor_id),
-        "dia_entrega": envio.dia_entrega.isoformat() if envio.dia_entrega else None,
-    } if envio.lo_lleva_el_agricultor else {}
-    return {
-        **del_agricultor,
-        "evento": "envio_actualizado",
-        "pedido_id": str(envio.pedido_id),
-        "estado": envio.estado,
-        "modalidad_envio": envio.modalidad_envio or "local",
-        "destino_ciudad": envio.destino_ciudad,
-        "sacos": envio.sacos,
-        "agencia_nombre": envio.agencia_nombre,
-        "numero_guia": envio.numero_guia,
-    }
-
-
 @app.get("/salud")
 def salud():
     return {"estado": "ok", "servicio": "transporte"}
@@ -374,6 +354,7 @@ def envios_por_entregar(db: Session = Depends(get_db), usuario: dict = Depends(r
     """Los pedidos que el agricultor tiene que llevar él mismo (los directos y los grandes del almacén que ningún
     repartidor puede cargar), con qué lleva, a quién y dónde. Sin el código del comprador. Primero el que vence antes."""
     productor = _resolver_productor_autenticado(credenciales.credentials)
+    entrega_agricultor.recordar_cuenta(db, productor["id"], usuario.get("sub"))
     envios = (db.query(models.Envio)
               .filter(models.Envio.productor_id == productor["id"], models.Envio.repartidor_id.is_(None),
                       models.Envio.estado.in_(entrega_agricultor.EN_CURSO))
@@ -1610,8 +1591,7 @@ def cancelar_envio_de_pedido(pedido_id: uuid.UUID, solo_revisar: bool = False, d
             repartidor.estado_disponibilidad = "disponible"
     if viaje and viaje.estado == "listo" and logica_viajes.sacos_cargados(db, viaje) < viaje.sacos_para_salir:
         viaje.estado = "abierto"  # sin esos sacos ya no junta lo necesario para salir
-    if cancelado.anterior in entrega_agricultor.DIRECTOS_EN_CURSO:
-        entrega_agricultor.avisar_que_se_cancelo(db, db.get(models.Envio, cancelado.id))
+    entrega_agricultor.avisar_que_se_cancelo(db, db.get(models.Envio, cancelado.id))
     db.commit()
     if repartidor_id:
         intentar_resolver_envio_huerfano(db)

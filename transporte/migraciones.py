@@ -2,6 +2,8 @@
 envío al almacén). create_all no agrega índices a una tabla que ya existe.
 
 La de las columnas nuevas de una tabla que ya existe es común: agregar_columnas_faltantes, en comun/migraciones.py.
+
+Y las cuentas de los agricultores que dicen sus recojos de antes (recordar_cuentas_de_los_recojos).
 """
 import logging
 
@@ -40,3 +42,19 @@ def asegurar_indice_unico_de_recojos(engine) -> bool:
                                "recojos (envio_almacen_id) WHERE estado NOT IN ('completado', 'cancelado')",
                                "Si hay envíos al almacén con dos recojos en curso hay que resolverlos a mano; mientras tanto "
                                "un doble clic puede crear dos.")
+
+
+def recordar_cuentas_de_los_recojos(engine) -> bool:
+    """Un recojo de antes ya dice con qué cuenta entra su agricultor (ver CuentaDeAgricultor, en models.py): así se le avisa
+    lo que le toca llevar sin esperar a que vuelva a entrar. No toca a quien ya tiene la suya anotada. Nunca lanza."""
+    try:
+        with engine.begin() as conexion:
+            conexion.execute(text(
+                "INSERT INTO cuentas_agricultores (productor_id, usuario_id) "
+                "SELECT DISTINCT ON (productor_id) productor_id, productor_usuario_id FROM recojos "
+                "WHERE productor_usuario_id IS NOT NULL ORDER BY productor_id, fecha_creacion DESC "
+                "ON CONFLICT (productor_id) DO NOTHING"))
+    except Exception:
+        logger.exception("No se pudieron anotar las cuentas de los agricultores que dicen sus recojos")
+        return False
+    return True

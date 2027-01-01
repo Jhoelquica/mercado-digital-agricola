@@ -77,11 +77,14 @@ class Envio(Base):
     foto_guia_url = Column(String, nullable=True)
     fecha_despacho = Column(DateTime, nullable=True)
     fecha_recibido = Column(DateTime, nullable=True)
-    # ---- Pedidos directos: «En ChakraShop, lo entrego yo» (ver entrega_agricultor.py) ----
+    # ---- Lo que lleva el propio agricultor (ver entrega_agricultor.py) ----
+    # La cuenta del agricultor al que ya se le avisó que le toca llevarlo; nulo si todavía no, o si ya no le toca.
+    productor_usuario_id = Column(UUID(as_uuid=True), nullable=True)
+    # Cuándo le tocó llevarlo por primera vez, si es uno grande del almacén: recién ahí se le dice al comprador quién se lo lleva.
+    al_agricultor_en = Column(DateTime, nullable=True)
+    # ---- Pedidos directos: «En ChakraShop, lo entrego yo» ----
     # ORIGEN_DIRECTO, u ORIGEN_ALMACEN (también si es nulo).
     origen = Column(String, nullable=True)
-    # La cuenta del agricultor, para avisarle. La dice Pedidos; nulo mientras no conteste.
-    productor_usuario_id = Column(UUID(as_uuid=True), nullable=True)
     # Hasta cuándo tiene para decir qué día lo entrega, y para entregarlo. Se guardan: no se recalculan.
     confirmar_antes_de = Column(DateTime, nullable=True)
     entregar_antes_de = Column(DateTime, nullable=True)
@@ -105,6 +108,16 @@ class Envio(Base):
     @property
     def lo_lleva_el_agricultor(self) -> bool:
         return self.productor_id is not None and self.repartidor_id is None
+
+
+class CuentaDeAgricultor(Base):
+    """Con qué cuenta entra cada agricultor. Un pedido grande del almacén solo dice su productor_id, y de quién es eso lo sabe
+    nada más que Productores: Transporte lo anota cuando él mira en su panel lo que le toca llevar
+    (entrega_agricultor.recordar_cuenta)."""
+    __tablename__ = "cuentas_agricultores"
+
+    productor_id = Column(UUID(as_uuid=True), primary_key=True)
+    usuario_id = Column(UUID(as_uuid=True), nullable=False)
 
 
 class Viaje(Base):

@@ -4,9 +4,11 @@ from comun import inbox, rabbitmq
 from comun.database import SessionLocal
 import avisos_externos
 import models
-from mensajes import (mensaje_cobro, mensaje_devolucion_a_mano, mensaje_envio, mensaje_pago, mensaje_pedido_creado,
-                      mensaje_recojo, mensaje_recojo_anulado, mensaje_recojo_anulado_contratado, mensaje_recojo_bajado,
-                      mensaje_recojo_bajado_contratado, mensaje_recojo_sin_vehiculo, mensaje_reserva_sin_envio, mensaje_retiro)
+from mensajes import (mensaje_bajada_no_aplicada, mensaje_cobro, mensaje_demora, mensaje_devolucion_a_mano, mensaje_entrega,
+                      mensaje_entregas_en_pausa, mensaje_entregas_reactivadas, mensaje_envio, mensaje_pago,
+                      mensaje_pedido_creado, mensaje_recojo, mensaje_recojo_anulado, mensaje_recojo_anulado_contratado,
+                      mensaje_recojo_bajado, mensaje_recojo_bajado_contratado, mensaje_recojo_sin_vehiculo,
+                      mensaje_reserva_sin_envio, mensaje_retiro)
 
 
 # Un evento llega por una sola de las 4 colas (cada uno se publica en un solo exchange): basta el nombre del servicio.
@@ -14,43 +16,48 @@ CONSUMIDOR = "notificaciones"
 
 # Lo que le pasa a un retiro del almacén, contado al agricultor que lo pidió (Productos manda su usuario).
 EVENTOS_DE_RETIRO_PARA_EL_AGRICULTOR = ("retiro_cancelado", "retiro_entregado", "retiro_por_vencer", "retiro_vencido")
+# Lo que le pasa a un pedido que lleva el propio agricultor, contado a él (Transporte manda su usuario).
+EVENTOS_DE_ENTREGA_PARA_EL_AGRICULTOR = ("pedido_por_entregar", "entrega_por_vencer", "entrega_prorrogada", "entrega_cancelada",
+                                         "entrega_a_un_repartidor")
 
 
-def _guardar_notificacion(tipo: str, mensaje: str, pedido_id: str = None, producto_id: str = None, usuario_id: str = None,
-                          estado: str = None, rol_destino: str = None, evento_id=None) -> bool:
-    """Guarda el aviso y lo manda fuera de la aplicación (push o correo). Devuelve si lo guardó: el mismo evento repetido
-    (mismo evento_id) no guarda otro aviso ni vuelve a mandar el push o el correo."""
+def _comprador_de(db, pedido_id):
+    """De quién es un aviso sobre un pedido cuando el evento no lo dice (el estado de su envío, los de Pagos): de quien
+    recibió el de pedido_creado. Los demás avisos de ese pedido pueden ser del agricultor que lo lleva."""
+    return (db.query(models.Notificacion.usuario_id)
+            .filter(models.Notificacion.pedido_id == pedido_id, models.Notificacion.tipo == "pedido_creado",
+                    models.Notificacion.usuario_id.isnot(None))
+            .limit(1).scalar())
+
+
+def _guardar(evento_id, *avisos: dict) -> bool:
+    """Guarda los avisos de un evento (las columnas de cada uno) y los manda fuera de la aplicación (push o correo). Devuelve
+    si los guardó: el mismo evento repetido (mismo evento_id) no guarda nada ni vuelve a mandar el push o el correo."""
     db = SessionLocal()
     try:
-        # La marca del evento y el aviso van en la misma transacción (comun/inbox.py).
+        # La marca del evento y los avisos van en la misma transacción (comun/inbox.py).
         if inbox.ya_procesado(db, CONSUMIDOR, evento_id):
             print(f"[Notificaciones] El evento {evento_id} ya tiene su aviso: no se repite")
             return False
-        # La inferencia por pedido_id (cuando el evento no trae usuario_id, ej.
-        # envio_actualizado) solo tiene sentido si el evento es de un pedido — un evento de
-        # producto siempre trae su propio usuario_id (la reserva ya lo tiene), así que acá no
-        # hace falta ni tiene con qué inferirlo. Un aviso para un rol tampoco se infiere: con el
-        # comprador del pedido como dueño, le llegaría a él lo que es para los admins. Y como ese
-        # aviso queda sin usuario, se busca en los que sí lo tienen.
-        if usuario_id is None and rol_destino is None and pedido_id is not None:
-            anterior = db.query(models.Notificacion.usuario_id).filter(
-                models.Notificacion.pedido_id == pedido_id, models.Notificacion.usuario_id.isnot(None)
-            ).first()
-            usuario_id = anterior.usuario_id if anterior else None
-
-        nueva = models.Notificacion(
-            pedido_id=pedido_id, producto_id=producto_id, tipo=tipo, mensaje=mensaje, usuario_id=usuario_id, estado=estado,
-            rol_destino=rol_destino,
-        )
-        db.add(nueva)
+        for aviso in avisos:
+            # El de un rol no es de nadie en particular: con el comprador como dueño, le llegaría a él lo que es para los admins.
+            if aviso.get("usuario_id") is None and aviso.get("rol_destino") is None and aviso.get("pedido_id") is not None:
+                aviso["usuario_id"] = _comprador_de(db, aviso["pedido_id"])
+            db.add(models.Notificacion(**aviso))
         db.commit()
-        print(f"[Notificaciones] {mensaje}")
     finally:
         db.close()
     # H6: además, al celular (Web Push) o, de respaldo, por correo. En otro hilo y sin poder romper este consumo. Solo
     # llega aquí un aviso recién guardado.
-    avisos_externos.despachar(usuario_id, tipo, mensaje, rol=rol_destino)
+    for aviso in avisos:
+        print(f"[Notificaciones] {aviso['mensaje']}")
+        avisos_externos.despachar(aviso.get("usuario_id"), aviso["tipo"], aviso["mensaje"], rol=aviso.get("rol_destino"))
     return True
+
+
+def _guardar_notificacion(tipo: str, mensaje: str, evento_id=None, **columnas) -> bool:
+    """Un evento con un solo aviso, que es lo de casi siempre."""
+    return _guardar(evento_id, {"tipo": tipo, "mensaje": mensaje, **columnas})
 
 
 def _procesar_mensaje(ch, method, properties, body):
@@ -111,6 +118,24 @@ def _procesar_mensaje(ch, method, properties, body):
     elif evento in EVENTOS_DE_RETIRO_PARA_EL_AGRICULTOR and datos.get("usuario_id") and datos.get("producto_id"):
         _guardar_notificacion(producto_id=datos["producto_id"], usuario_id=datos["usuario_id"], tipo=evento,
                               mensaje=mensaje_retiro(datos), evento_id=evento_id)
+    elif evento == "bajada_no_aplicada" and datos.get("usuario_id") and datos.get("producto_id"):
+        # Al agricultor: quiso mandar menos al almacén justo cuando se lo recibían.
+        _guardar_notificacion(producto_id=datos["producto_id"], usuario_id=datos["usuario_id"], tipo=evento,
+                              mensaje=mensaje_bajada_no_aplicada(datos), evento_id=evento_id)
+    elif evento in EVENTOS_DE_ENTREGA_PARA_EL_AGRICULTOR and datos.get("usuario_id") and datos.get("pedido_id"):
+        _guardar_notificacion(pedido_id=datos["pedido_id"], usuario_id=datos["usuario_id"], tipo=evento,
+                              mensaje=mensaje_entrega(datos), evento_id=evento_id)
+    elif evento == "entrega_demorada" and datos.get("pedido_id"):
+        # Al comprador, como los del envío: Transporte no sabe quién es.
+        _guardar_notificacion(pedido_id=datos["pedido_id"], tipo=evento, mensaje=mensaje_demora(datos), evento_id=evento_id)
+    elif evento == "entregas_en_pausa" and datos.get("usuario_id"):
+        # Al agricultor y a todos los admins, que son quienes las reactivan.
+        _guardar(evento_id,
+                 {"usuario_id": datos["usuario_id"], "tipo": evento, "mensaje": mensaje_entregas_en_pausa(datos)},
+                 {"rol_destino": "admin", "tipo": evento, "mensaje": mensaje_entregas_en_pausa(datos, para_los_admins=True)})
+    elif evento == "entregas_reactivadas" and datos.get("usuario_id"):
+        _guardar_notificacion(usuario_id=datos["usuario_id"], tipo=evento, mensaje=mensaje_entregas_reactivadas(datos),
+                              evento_id=evento_id)
     elif evento == "pago_a_beneficiario" and datos.get("usuario_id"):
         # El pago semanal a un agricultor o repartidor: Pagos manda a quién avisarle.
         _guardar_notificacion(usuario_id=datos["usuario_id"], tipo=evento, mensaje=mensaje_cobro(datos), evento_id=evento_id)

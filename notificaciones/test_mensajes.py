@@ -1,6 +1,9 @@
 """Textos de los avisos (mensajes.py): funciones puras, sin base de datos."""
-from mensajes import (mensaje_devolucion_a_mano, mensaje_envio, mensaje_pago, mensaje_pedido_creado, mensaje_recojo,
-                      soles)
+import pytest
+
+from mensajes import (hasta_cuando, mensaje_bajada_no_aplicada, mensaje_demora, mensaje_devolucion_a_mano, mensaje_entrega,
+                      mensaje_entregas_en_pausa, mensaje_entregas_reactivadas, mensaje_envio, mensaje_pago,
+                      mensaje_pedido_creado, mensaje_recojo, soles)
 
 
 def test_la_agencia_da_la_guia_donde_recoger_y_que_el_flete_se_paga_al_recoger():
@@ -190,3 +193,104 @@ def test_los_avisos_de_un_retiro_ponen_bien_las_unidades():
     uno = mensaje_retiro({"evento": "retiro_vencido", "producto_nombre": "Oca", "cantidad": 1, "unidad": "saco"})
     assert "1 saco de Oca" in uno and "el 1 saco vuelve" in uno
     assert mensaje_retiro({"evento": "otra_cosa"}) is None
+
+
+# ============ Lo que entrega el propio agricultor ============
+
+PEDIDO = "1a2b3c4d-0000-4000-8000-000000000000"
+# Transporte manda las horas en UTC, sin zona: en Perú son 5 menos.
+DIRECTO = {"pedido_id": PEDIDO, "confirmar_antes_de": "2027-01-01T20:00:00.123456", "entregar_antes_de": "2027-01-03T08:05:00",
+           "dia_entrega": None, "origen": "directo", "productos": ["Papa nativa", "Oca"], "peso_total_kg": 12.0}
+
+
+@pytest.mark.parametrize("utc, en_peru", [
+    ("2027-01-01T20:00:00.123456", "las 15:00 del viernes 01/01"),
+    ("2027-01-01T04:59:00", "las 23:59 del jueves 31/12"),  # en UTC ya es otro día (y otro año)
+    ("2027-01-01T06:05:00", "la 1:05 del viernes 01/01"),
+    (None, None), ("", None), ("mañana", None)])
+def test_hasta_cuando_va_en_hora_de_peru(utc, en_peru):
+    assert hasta_cuando(utc) == en_peru
+
+
+def test_a_quien_le_compran_directo_se_le_dice_que_hacer_y_hasta_cuando():
+    assert mensaje_entrega({"evento": "pedido_por_entregar", **DIRECTO}) == (
+        "Te compraron Papa nativa, Oca «En ChakraShop, lo entrego yo». Di qué día lo llevas antes de las 15:00 del viernes "
+        "01/01; para entregarlo tienes hasta las 3:05 del domingo 03/01. Si se te pasa uno de los dos plazos, el pedido se "
+        "cancela y le devolvemos el dinero al comprador.")
+
+
+def test_a_quien_le_toca_un_pedido_grande_del_almacen_se_le_dice_de_donde_lo_recoge_y_que_gana():
+    grande = {**DIRECTO, "evento": "pedido_por_entregar", "origen": "almacen", "confirmar_antes_de": None,
+              "entregar_antes_de": None, "productos": ["Papa blanca"], "peso_total_kg": 3100.0}
+    assert mensaje_entrega(grande) == (
+        "Te toca llevar un pedido grande: Papa blanca, 3 100 kg. Ningún repartidor puede cargarlo, así que recógelo en el "
+        "almacén y llévaselo tú al comprador: el envío que pagó es para ti. A dónde va está en «Pedidos que llevas tú».")
+    sin_datos = mensaje_entrega({**grande, "productos": [], "peso_total_kg": None})
+    assert sin_datos.startswith("Te toca llevar un pedido grande. Ningún repartidor") and "None" not in sin_datos
+
+
+def test_antes_de_que_venza_un_plazo_se_dice_cual_y_que_pasa_si_no():
+    por_vencer = {"evento": "entrega_por_vencer", **DIRECTO}
+    assert mensaje_entrega({**por_vencer, "plazo": "confirmacion", "vence_en": DIRECTO["confirmar_antes_de"],
+                            "estado": "por_confirmar"}) == (
+        "Te quedan menos de 2 horas para decir qué día llevas el pedido #1a2b3c4d: tienes hasta las 15:00 del viernes 01/01. "
+        "Si no, se cancela y le devolvemos el dinero al comprador.")
+    sin_salir = mensaje_entrega({**por_vencer, "plazo": "entrega", "vence_en": DIRECTO["entregar_antes_de"], "estado": "confirmado"})
+    assert sin_salir == (
+        "Te quedan menos de 2 horas para entregar el pedido #1a2b3c4d: tienes hasta las 3:05 del domingo 03/01. Si no, se "
+        "cancela y le devolvemos el dinero al comprador. Si ya saliste con él, márcalo ahora en la aplicación.")
+    en_camino = mensaje_entrega({**por_vencer, "plazo": "entrega", "vence_en": DIRECTO["entregar_antes_de"], "estado": "en_camino"})
+    assert en_camino == sin_salir.replace(" Si ya saliste con él, márcalo ahora en la aplicación.", "")
+
+
+def test_la_prorroga_se_le_dice_al_agricultor_y_al_comprador_con_su_hora():
+    prorroga = {**DIRECTO, "entregar_antes_de": "2027-01-03T23:40:00"}
+    assert mensaje_entrega({"evento": "entrega_prorrogada", **prorroga}) == (
+        "Se cumplieron las 48 horas y el pedido #1a2b3c4d va en camino: te damos 3 horas más, hasta las 18:40 del domingo "
+        "03/01. Es la única vez: si no lo entregas, se cancela y le devolvemos el dinero al comprador.")
+    assert mensaje_demora({"pedido_id": PEDIDO, "entregar_antes_de": "2027-01-03T23:40:00"}) == (
+        "El agricultor va en camino con tu pedido: tiene hasta las 18:40 del domingo 03/01 para entregártelo. Si no llega, "
+        "cancelamos el pedido y te devolvemos tu dinero.")
+
+
+def test_lo_que_ya_no_hay_que_llevar_dice_por_que():
+    def porque(plazo):
+        return mensaje_entrega({"evento": "entrega_cancelada", **DIRECTO, "plazo": plazo})
+
+    cuidado = (" No lo lleves: le devolvemos el dinero al comprador. Si se te vencen varios pedidos, tus entregas quedan en pausa.")
+    assert porque("confirmacion") == "Se canceló el pedido #1a2b3c4d: pasaron 12 horas sin que dijeras qué día lo llevabas." + cuidado
+    assert porque("entrega") == "Se canceló el pedido #1a2b3c4d: se cumplió el plazo y no se entregó." + cuidado
+    assert porque(None) == "ChakraShop canceló el pedido #1a2b3c4d: ya no lo lleves."
+    assert mensaje_entrega({"evento": "entrega_a_un_repartidor", "pedido_id": PEDIDO}) == (
+        "Ya no vayas por el pedido #1a2b3c4d: encontramos un repartidor que puede cargarlo. Si al final no lo toma, te avisamos.")
+    assert mensaje_entrega({"evento": "otro", **DIRECTO}) is None
+
+
+def test_la_pausa_se_le_cuenta_distinto_al_agricultor_y_a_los_admins():
+    pausa = {"productor_nombre": "Rosa Quispe", "vencidos": 2, "dias": 30}
+    assert mensaje_entregas_en_pausa(pausa) == (
+        "Pausamos tus entregas: se te vencieron 2 pedidos en 30 días. Por ahora nadie te puede comprar «En ChakraShop, lo "
+        "entrego yo»; lo del almacén se sigue vendiendo. Los pedidos que ya tienes, entrégalos igual.")
+    assert mensaje_entregas_en_pausa(pausa, para_los_admins=True) == (
+        "Pausamos las entregas de Rosa Quispe: se le vencieron 2 pedidos en 30 días. Habla con el agricultor antes de "
+        "reactivarlas.")
+    assert mensaje_entregas_reactivadas({}) == (
+        "Reactivamos tus entregas: ya te pueden volver a comprar «En ChakraShop, lo entrego yo».")
+
+
+def test_el_comprador_de_un_pedido_directo_sabe_quien_se_lo_lleva_cuando_y_que_pasa_si_no():
+    assert mensaje_pago({"evento": "pago_confirmado", "monto": "45.5", "origen": "directo"}) == (
+        "Recibimos tu pago de S/ 45.50. Tu pedido te lo lleva el propio agricultor: tiene 12 horas para decirte qué día y 48 "
+        "horas para entregártelo. Si no cumple, te devolvemos todo tu dinero.")
+    assert "buscamos quién lo lleve" in mensaje_pago({"evento": "pago_confirmado", "monto": "45.5", "origen": "almacen"})
+    confirmado = {"estado": "confirmado", "productor_id": "p1", "dia_entrega": "2027-01-02"}
+    assert mensaje_envio(confirmado) == "El agricultor te lleva tu pedido el sábado 02/01. Te avisamos cuando salga."
+    assert mensaje_envio({**confirmado, "dia_entrega": None}) == "El agricultor confirmó tu pedido. Te avisamos cuando salga."
+
+
+def test_la_bajada_que_llego_tarde_dice_cuanto_vale():
+    tarde = {"producto_nombre": "Tarwi", "cantidad": 5, "cantidad_declarada": 8, "unidad_medida": "kg"}
+    assert mensaje_bajada_no_aplicada(tarde) == (
+        "Bajaste a 5 kg lo que mandas de Tarwi, pero el almacén ya lo había recibido: vale lo que habías mandado, 8 kg.")
+    assert mensaje_bajada_no_aplicada({**tarde, "cantidad": 0, "cantidad_declarada": 1, "unidad_medida": "saco"}) == (
+        "Sacaste todo lo que mandabas de Tarwi, pero el almacén ya lo había recibido: vale lo que habías mandado, 1 saco.")

@@ -280,10 +280,12 @@ def test_todo_aviso_que_sale_al_celular_tiene_su_titulo(monkeypatch):
                    "recojo_anulado_contratado", "retiro_solicitado", "retiro_cancelado", "retiro_entregado", "retiro_por_vencer",
                    "retiro_vencido", "pago_a_beneficiario", "pago_confirmado", "saldo_pagado", "pago_rechazado", "saldo_rechazado",
                    "pago_reembolsado", "devolucion_a_mano", "devolucion_hecha", "recojo_bajado", "recojo_anulado",
-                   "recojo_bajado_contratado", "reserva_sin_envio"):
+                   "recojo_bajado_contratado", "reserva_sin_envio", "pedido_por_entregar", "entrega_por_vencer",
+                   "entrega_prorrogada", "entrega_demorada", "entrega_cancelada", "entrega_a_un_repartidor", "entregas_en_pausa",
+                   "entregas_reactivadas", "bajada_no_aplicada"):
         _procesar({"evento": evento, "pedido_id": str(uuid.uuid4()), "producto_id": str(uuid.uuid4()),
                    "usuario_id": str(uuid.uuid4()), "evento_id": str(uuid.uuid4())})
-    assert len(tipos) == 23 and tipos == set(avisos_externos.TITULOS)
+    assert len(tipos) == 32 and tipos == set(avisos_externos.TITULOS)
 
 
 def test_lo_que_baja_un_recojo_se_le_dice_solo_a_quien_le_toca():
@@ -307,3 +309,59 @@ def test_lo_que_baja_un_recojo_se_le_dice_solo_a_quien_le_toca():
             ("recojo_bajado_contratado", None, "admin"), ("reserva_sin_envio", comprador, None)])
     finally:
         db.close()
+
+
+# ============ Lo que entrega el propio agricultor: cada aviso, solo a quien le toca ============
+
+DE_LA_ENTREGA = ("pedido_por_entregar", "entrega_por_vencer", "entrega_prorrogada", "entrega_cancelada", "entrega_a_un_repartidor")
+
+
+def test_los_avisos_de_la_entrega_son_del_agricultor_y_los_del_pedido_siguen_siendo_del_comprador():
+    """Los dos tienen avisos del mismo pedido: los que no dicen de quién son (los de Pagos y los del envío) son del comprador,
+    también si el agricultor recibió el suyo antes."""
+    pedido_id, comprador, agricultor = (str(uuid.uuid4()) for _ in range(3))
+    for tipo in DE_LA_ENTREGA:
+        _procesar({"evento": tipo, "pedido_id": pedido_id, "usuario_id": agricultor, "evento_id": str(uuid.uuid4())})
+    _procesar({"evento": "pedido_creado", "pedido_id": pedido_id, "usuario_id": comprador, "evento_id": str(uuid.uuid4())})
+    del_comprador = ("pago_confirmado", "envio_actualizado", "entrega_demorada", "pago_reembolsado")
+    for tipo in del_comprador:
+        _procesar({"evento": tipo, "pedido_id": pedido_id, "estado": "confirmado", "evento_id": str(uuid.uuid4())})
+    _procesar({"evento": "pedido_por_entregar", "pedido_id": pedido_id, "evento_id": str(uuid.uuid4())})  # sin decir a quién: nada
+
+    de_quien = {(a.tipo, str(a.usuario_id), a.rol_destino) for a in _avisos_de(pedido_id)}
+    assert de_quien == ({(tipo, agricultor, None) for tipo in DE_LA_ENTREGA}
+                        | {(tipo, comprador, None) for tipo in ("pedido_creado", *del_comprador)})
+
+
+def test_la_pausa_le_llega_al_agricultor_y_a_los_admins_y_una_sola_vez(monkeypatch):
+    import avisos_externos
+    mandados = []
+    monkeypatch.setattr(avisos_externos, "despachar", lambda usuario_id, tipo, mensaje, rol=None: mandados.append((usuario_id, rol)))
+    agricultor, evento_id = str(uuid.uuid4()), str(uuid.uuid4())
+    for _ in range(2):  # RabbitMQ lo reentrega
+        _procesar({"evento": "entregas_en_pausa", "usuario_id": agricultor, "productor_id": str(uuid.uuid4()),
+                   "productor_nombre": f"Rosa {agricultor}", "vencidos": 2, "dias": 30, "evento_id": evento_id})
+    _procesar({"evento": "entregas_reactivadas", "usuario_id": agricultor, "productor_nombre": "Rosa", "evento_id": str(uuid.uuid4())})
+    db = SessionLocal()
+    try:
+        suyos = db.query(models.Notificacion.tipo).filter(models.Notificacion.usuario_id == agricultor).all()
+        de_los_admins = db.query(models.Notificacion).filter(models.Notificacion.rol_destino == "admin",
+                                                             models.Notificacion.mensaje.contains(agricultor)).all()
+    finally:
+        db.close()
+    assert sorted(t for (t,) in suyos) == ["entregas_en_pausa", "entregas_reactivadas"]
+    assert [(a.tipo, a.usuario_id) for a in de_los_admins] == [("entregas_en_pausa", None)]
+    assert mandados == [(agricultor, None), (None, "admin"), (agricultor, None)]
+
+
+def test_la_bajada_que_llego_tarde_se_le_dice_al_agricultor_con_su_producto():
+    agricultor, producto_id = str(uuid.uuid4()), str(uuid.uuid4())
+    _procesar({"evento": "bajada_no_aplicada", "recojo_id": str(uuid.uuid4()), "producto_id": producto_id, "usuario_id": agricultor,
+               "producto_nombre": "Tarwi", "cantidad": 5, "cantidad_declarada": 8, "unidad_medida": "kg", "evento_id": str(uuid.uuid4())})
+    db = SessionLocal()
+    try:
+        [aviso] = db.query(models.Notificacion).filter(models.Notificacion.producto_id == producto_id).all()
+    finally:
+        db.close()
+    assert (aviso.tipo, str(aviso.usuario_id), aviso.pedido_id) == ("bajada_no_aplicada", agricultor, None)
+    assert aviso.mensaje.startswith("Bajaste a 5 kg lo que mandas de Tarwi")

@@ -22,6 +22,7 @@ import logica_certificacion
 import logica_liquidacion_repartidor
 import logica_repartidores
 import main
+import migraciones
 import models
 import rabbitmq_consumer
 import trabajos
@@ -44,6 +45,7 @@ class Red:
     def __init__(self):
         self.productor_id, self.cuenta = str(uuid.uuid4()), str(uuid.uuid4())
         self.pedidos_caido, self.sin_cuenta, self.enviado, self.al_preguntar = False, False, [], None
+        self.preguntas_a_pedidos = 0
         self.pagos = 200  # lo que contesta Pagos a una devolución; None: no contesta
 
     def __enter__(self):
@@ -58,7 +60,10 @@ class Red:
     def get(self, url, **kwargs):
         if url.endswith("/productores/me"):
             return self._responder("GET", url, {"id": self.productor_id})
+        if "/productos/" in url:
+            return self._responder("GET", url, {"productor_id": self.productor_id})
         assert "/pedidos/interno/" in url, url
+        self.preguntas_a_pedidos += 1
         if self.pedidos_caido:
             raise httpx.ConnectError("Pedidos caído")
         if self.al_preguntar:
@@ -205,7 +210,7 @@ def test_el_pago_de_un_pedido_directo_crea_su_envio_y_le_avisa_al_agricultor(red
     assert {k: v for k, v in aviso.items() if k != "evento_id"} == {
         "evento": "pedido_por_entregar", "usuario_id": red.cuenta, "productor_id": red.productor_id, "pedido_id": pedido_id,
         "confirmar_antes_de": envio.confirmar_antes_de.isoformat(), "entregar_antes_de": envio.entregar_antes_de.isoformat(),
-        "dia_entrega": None, "productos": ["Papa nativa"]}
+        "dia_entrega": None, "origen": "directo", "productos": ["Papa nativa"], "peso_total_kg": 120.0}
 
     # Nunca se le ofrece a un repartidor, por ninguno de los caminos que le buscan uno.
     def buscarle_repartidor(db):
@@ -655,7 +660,7 @@ def test_dos_horas_antes_se_le_avisa_que_el_plazo_vence_una_sola_vez(red, bandej
     [aviso] = _avisos(bandeja, por_vencer, "entrega_por_vencer")
     envio = _envio(por_vencer)
     assert (aviso["plazo"], aviso["vence_en"]) == (plazo, getattr(envio, f"{cual}_antes_de").isoformat())
-    assert (aviso["usuario_id"], envio.estado) == (red.cuenta, estado)
+    assert (aviso["usuario_id"], aviso["estado"], envio.estado) == (red.cuenta, estado, estado)
     assert _avisos(bandeja, todavia_no, "entrega_por_vencer") == []
 
 
@@ -683,6 +688,108 @@ def test_el_grande_del_almacen_ya_no_se_cierra_sin_codigo_ni_foto(red, bandeja):
     assert _entregar(pedido_id, **AL_ENTREGAR).status_code == 200
     [aviso] = _avisos(bandeja, pedido_id, "envio_actualizado")
     assert (aviso["estado"], aviso["productor_id"], aviso["dia_entrega"]) == ("entregado", red.productor_id, None)
+
+
+def _entra_a_su_panel(red) -> list:
+    """Mira lo que le toca llevar, con su sesión. Devuelve los pedidos que ve."""
+    _como("productor", red.cuenta)
+    return [envio["pedido_id"] for envio in client.get("/envios/por-entregar").json()]
+
+
+def _grande_pagado(red) -> str:
+    """Un pedido del almacén recién pagado que ningún vehículo puede cargar. Devuelve el id del pedido."""
+    pedido_id = str(uuid.uuid4())
+    rabbitmq_consumer.crear_envio_si_falta(pedido_id)
+    return pedido_id
+
+
+def test_el_grande_se_le_avisa_una_sola_vez_y_el_comprador_sabe_quien_se_lo_lleva(red, bandeja):
+    _entra_a_su_panel(red)  # desde que entra a su panel se sabe cuál es su cuenta
+    _repartidor(capacidad=30)
+    pedido_id = _grande_pagado(red)
+    assert _envio(pedido_id).estado == "pendiente_entrega_directa"
+    [al_comprador] = _avisos(bandeja, pedido_id, "envio_actualizado")
+    assert (al_comprador["estado"], al_comprador["productor_id"]) == ("pendiente_entrega_directa", red.productor_id)
+    for _ in range(2):
+        trabajos.una_pasada()
+    [aviso] = _avisos(bandeja, pedido_id, "pedido_por_entregar")
+    assert {k: v for k, v in aviso.items() if k != "evento_id"} == {
+        "evento": "pedido_por_entregar", "usuario_id": red.cuenta, "productor_id": red.productor_id, "pedido_id": pedido_id,
+        "confirmar_antes_de": None, "entregar_antes_de": None, "dia_entrega": None, "origen": "almacen",
+        "productos": ["Papa nativa"], "peso_total_kg": 120.0}
+    assert len(_avisos(bandeja, pedido_id, "envio_actualizado")) == 1
+
+
+def test_el_grande_de_un_agricultor_sin_cuenta_conocida_espera_a_que_entre_a_su_panel(red, bandeja):
+    pedido_id = _grande_pagado(red)
+    red.preguntas_a_pedidos = 0
+    trabajos.una_pasada()
+    assert _avisos(bandeja, pedido_id, "pedido_por_entregar") == [] and red.preguntas_a_pedidos == 0  # ni lo pregunta
+    assert _entra_a_su_panel(red) == [pedido_id]
+    for _ in range(2):
+        trabajos.una_pasada()
+    assert [a["usuario_id"] for a in _avisos(bandeja, pedido_id, "pedido_por_entregar")] == [red.cuenta]
+
+
+def test_tres_replicas_a_la_vez_avisan_el_grande_una_sola_vez(red, bandeja, monkeypatch):
+    _entra_a_su_panel(red)
+    pedido_id = _grande_pagado(red)
+    _mas_lento(monkeypatch, entrega_agricultor, "registrar_evento")
+    _a_la_vez(*[trabajos.una_pasada] * 3)
+    assert len(_avisos(bandeja, pedido_id, "pedido_por_entregar")) == 1
+
+
+def test_si_lo_toma_un_repartidor_se_le_dice_que_ya_no_lo_lleve_y_si_vuelve_a_tocarle_tambien(red, bandeja):
+    _entra_a_su_panel(red)
+    pedido_id, sin_avisar = _grande_pagado(red), _del_almacen(red, productor_id=uuid.uuid4())
+    trabajos.una_pasada()
+    _con_db(logica_repartidores.reofrecer_entregas_directas)
+    assert _avisos(bandeja, pedido_id, "entrega_a_un_repartidor") == []  # no hay quién: sigue siendo suyo
+
+    repartidor, otro = _repartidor(), _repartidor()
+    _con_db(logica_repartidores.reofrecer_entregas_directas)
+    assert {_envio(p).estado for p in (pedido_id, sin_avisar)} == {"propuesto"}
+    [aviso] = _avisos(bandeja, pedido_id, "entrega_a_un_repartidor")
+    assert {k: v for k, v in aviso.items() if k not in ("evento", "evento_id")} == {"usuario_id": red.cuenta, "pedido_id": pedido_id}
+    assert _avisos(bandeja, sin_avisar, "entrega_a_un_repartidor") == []  # nunca supo que le tocaba
+
+    while (envio := _envio(pedido_id)).estado == "propuesto":  # lo rechazan todos: le vuelve a tocar
+        _como("repartidor", next(r.usuario_id for r in (repartidor, otro) if r.id == envio.repartidor_id))
+        assert client.post(f"/envios/{envio.id}/rechazar").status_code == 200
+    assert _envio(pedido_id).estado == "pendiente_entrega_directa"
+    trabajos.una_pasada()
+    assert len(_avisos(bandeja, pedido_id, "pedido_por_entregar")) == 2
+    assert len(_avisos(bandeja, pedido_id, "entrega_a_un_repartidor")) == 1
+    assert _estados_avisados(bandeja, pedido_id) == ["pendiente_entrega_directa"]  # al comprador no se le repite
+
+
+def test_si_el_admin_cancela_el_grande_el_agricultor_se_entera(red, bandeja):
+    _entra_a_su_panel(red)
+    pedido_id = _grande_pagado(red)
+    trabajos.una_pasada()
+    _como("admin")
+    for _ in range(2):
+        assert client.post(f"/envios/pedido/{pedido_id}/cancelar").json()["estado"] == "cancelado"
+    [aviso] = _avisos(bandeja, pedido_id, "entrega_cancelada")
+    assert (aviso["usuario_id"], aviso["plazo"], aviso["entregar_antes_de"]) == (red.cuenta, None, None)
+
+
+def test_la_cuenta_de_quien_ya_pidio_un_recojo_se_sabe_sin_que_vuelva_a_entrar(red):
+    """Al actualizar el servicio: los recojos de antes ya dicen qué cuenta usa cada agricultor."""
+    def la_cuenta(db):
+        return db.query(models.CuentaDeAgricultor.usuario_id).filter_by(productor_id=red.productor_id).scalar()
+
+    for cuenta, hace in ((uuid.uuid4(), 9), (red.cuenta, 1), (None, 0)):
+        _con_db(lambda db, c=cuenta, h=hace: db.add(models.Recojo(
+            producto_id=uuid.uuid4(), productor_id=red.productor_id, productor_usuario_id=c, modalidad="productor",
+            estado="completado", fecha_creacion=datetime.utcnow() - timedelta(days=h))))
+    for _ in range(2):  # en cada arranque
+        migraciones.recordar_cuentas_de_los_recojos(main.engine)
+    assert str(_con_db(la_cuenta)) == red.cuenta  # la del último
+    red.cuenta = str(uuid.uuid4())
+    _entra_a_su_panel(red)  # entró con otra: vale la de ahora, y un arranque no la pisa
+    migraciones.recordar_cuentas_de_los_recojos(main.engine)
+    assert str(_con_db(la_cuenta)) == red.cuenta
 
 
 def test_cuando_el_agricultor_sale_con_el_grande_ya_no_se_le_ofrece_a_un_repartidor(red):

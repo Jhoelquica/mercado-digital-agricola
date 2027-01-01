@@ -19,7 +19,8 @@ from datetime import date, datetime, timedelta
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, exists, or_
+from sqlalchemy.dialects.postgresql import insert
 
 import models
 from eventos import registrar_evento
@@ -101,15 +102,28 @@ def ubicacion_al_entregar(latitud, longitud) -> tuple[str | None, str | None]:
 
 # ---------------------------------------------------------------- lo que se le avisa
 
+def recordar_cuenta(db, productor_id, usuario_id) -> None:
+    """Con qué cuenta entra ese agricultor (ver CuentaDeAgricultor). Solo escribe la primera vez, o si cambió."""
+    anotada = db.get(models.CuentaDeAgricultor, productor_id)
+    if anotada is None or str(anotada.usuario_id) != str(usuario_id):
+        db.execute(insert(models.CuentaDeAgricultor).values(productor_id=productor_id, usuario_id=usuario_id)
+                   .on_conflict_do_update(index_elements=["productor_id"], set_={"usuario_id": usuario_id}))
+        db.commit()
+
+
 def datos_del_aviso(envio) -> dict:
-    """Lo que lleva cada aviso al agricultor sobre un pedido que le toca entregar. Las horas van en UTC, sin zona."""
+    """Lo que lleva cada aviso al agricultor sobre un pedido que le toca entregar. Las horas van en UTC, sin zona; el grande
+    del almacén no tiene plazos."""
+    def texto(momento):
+        return momento.isoformat() if momento else None
+
     return {
         "usuario_id": str(envio.productor_usuario_id),
         "productor_id": str(envio.productor_id),
         "pedido_id": str(envio.pedido_id),
-        "confirmar_antes_de": envio.confirmar_antes_de.isoformat(),
-        "entregar_antes_de": envio.entregar_antes_de.isoformat(),
-        "dia_entrega": envio.dia_entrega.isoformat() if envio.dia_entrega else None,
+        "confirmar_antes_de": texto(envio.confirmar_antes_de),
+        "entregar_antes_de": texto(envio.entregar_antes_de),
+        "dia_entrega": texto(envio.dia_entrega),
     }
 
 
@@ -131,37 +145,46 @@ def _ids(db, *condiciones) -> list:
 
 
 def _sin_avisar():
-    return (models.Envio.origen == models.ORIGEN_DIRECTO, models.Envio.productor_usuario_id.is_(None),
-            models.Envio.estado.in_(DIRECTOS_EN_CURSO))
+    # Los del almacén, recién cuando se sabe la cuenta de su agricultor: los demás no ocupan el lote ni se preguntan en vano.
+    se_sabe_su_cuenta = exists().where(models.CuentaDeAgricultor.productor_id == models.Envio.productor_id)
+    return (models.Envio.productor_usuario_id.is_(None),
+            or_(and_(models.Envio.origen == models.ORIGEN_DIRECTO, models.Envio.estado.in_(DIRECTOS_EN_CURSO)),
+                and_(models.Envio.estado == DEL_ALMACEN, se_sabe_su_cuenta)))
 
 
 def avisar_pedido_nuevo(db, envio_id) -> bool:
     """Le avisa al agricultor que tiene un pedido por entregar, una sola vez: el aviso sale en la misma transacción que
-    anota su cuenta en el envío. Esa cuenta la dice Pedidos; si no contesta, se reintenta en la próxima pasada (trabajos.py).
-    Devuelve si le avisó."""
+    anota su cuenta en el envío. La de un pedido directo la dice Pedidos. Si Pedidos no contesta, se reintenta en la próxima
+    pasada (trabajos.py). Devuelve si le avisó."""
     pedido_id = db.query(models.Envio.pedido_id).filter(models.Envio.id == envio_id, *_sin_avisar()).scalar()
     db.rollback()  # nada abierto mientras contesta Pedidos
-    pedido = (_obtener_pedido(pedido_id) if pedido_id else None) or {}
-    if not pedido.get("productor_usuario_id"):
+    pedido = _obtener_pedido(pedido_id) if pedido_id else None
+    envio = _tomar(db, envio_id, *_sin_avisar()) if pedido else None
+    if envio is None:  # no contestó, o lo tiene otra réplica, o ya se le avisó
         return False
-    envio = _tomar(db, envio_id, *_sin_avisar())
-    if envio is None:  # otra réplica le está avisando, o ya le avisó
+    cuenta = (pedido.get("productor_usuario_id") if envio.es_directo
+              else db.get(models.CuentaDeAgricultor, envio.productor_id).usuario_id)
+    if not cuenta:
+        db.rollback()
         return False
-    envio.productor_usuario_id = pedido["productor_usuario_id"]
+    envio.productor_usuario_id = cuenta
     productos = [item["producto_nombre"] for item in pedido.get("items") or [] if item.get("producto_nombre")]
-    registrar_evento(db, "pedido_por_entregar", {**datos_del_aviso(envio), "productos": productos})
+    registrar_evento(db, "pedido_por_entregar", {
+        **datos_del_aviso(envio), "origen": envio.origen or models.ORIGEN_ALMACEN, "productos": productos,
+        "peso_total_kg": pedido.get("peso_total_kg")})
     db.commit()
     return True
 
 
 def avisar_pedidos_nuevos(db) -> int:
-    """Los que se quedaron sin avisar porque Pedidos no contestó cuando nacieron. Devuelve a cuántos les avisó."""
+    """Los grandes del almacén que le tocaron desde la última pasada, y los directos que se quedaron sin avisar porque Pedidos
+    no contestó cuando nacieron. Devuelve a cuántos les avisó."""
     return sum(avisar_pedido_nuevo(db, envio_id) for envio_id in _ids(db, *_sin_avisar()))
 
 
 def avisar_que_se_cancelo(db, envio, plazo: str | None = None) -> None:
-    """Que ya no lo lleve, en la transacción que lo cancela: se le venció ese plazo o, sin plazo, lo canceló un admin. Si nunca
-    se supo su cuenta, tampoco supo que lo tenía."""
+    """Que ya no lo lleve, en la transacción que lo cancela: se le venció ese plazo o, sin plazo, lo canceló un admin. Si no se
+    le había avisado que lo tenía (o lo lleva un repartidor), no hay nada que decirle."""
     if envio.productor_usuario_id:
         registrar_evento(db, "entrega_cancelada", {**datos_del_aviso(envio), "plazo": plazo})
 
@@ -232,7 +255,7 @@ def avisar_por_vencer(db) -> int:
                   .order_by(vence).with_for_update(skip_locked=True).limit(LOTE).all())
         for envio in envios:
             setattr(envio, avisado.key, ahora)
-            registrar_evento(db, "entrega_por_vencer", {**datos_del_aviso(envio), "plazo": plazo,
+            registrar_evento(db, "entrega_por_vencer", {**datos_del_aviso(envio), "plazo": plazo, "estado": envio.estado,
                                                         "vence_en": getattr(envio, vence.key).isoformat()})
         db.commit()
         cuantos += len(envios)

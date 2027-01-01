@@ -6,6 +6,7 @@ from sqlalchemy import case, func, or_
 from pedidos_interno import cabecera_pedidos
 
 import models
+from eventos import evento_envio_actualizado, registrar_evento
 
 # Cuánto espera una propuesta la respuesta del repartidor antes de pasar al siguiente.
 PLAZO_RESPUESTA_MINUTOS = int(os.getenv("PLAZO_RESPUESTA_PROPUESTA_MINUTOS", "30"))
@@ -168,6 +169,9 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
         if productor_id_unico:
             envio.estado = "pendiente_entrega_directa"
             envio.motivo_pendiente = None  # ya no aplica: es un estado distinto, no una espera
+            if envio.al_agricultor_en is None:  # al comprador, una vez; al agricultor le avisa entrega_agricultor.py
+                envio.al_agricultor_en = datetime.utcnow()
+                registrar_evento(db, "envio_actualizado", evento_envio_actualizado(envio))
             db.commit()
             print(f"[Transporte] Envío {envio_id} sin repartidor con capacidad suficiente — un solo productor, marcado para entrega directa")
             return
@@ -189,8 +193,11 @@ def proponer_envio_a_repartidor(envio_id, db, excluir_id=None):
         print(f"[Transporte] Sin repartidores disponibles para el envío {envio_id} (motivo: {motivo})")
         return
 
+    if envio.productor_usuario_id:  # al agricultor ya se le había avisado que le tocaba: que no vaya por él
+        registrar_evento(db, "entrega_a_un_repartidor", {"usuario_id": str(envio.productor_usuario_id),
+                                                         "pedido_id": str(envio.pedido_id)})
     envio.repartidor_id = repartidor.id
-    envio.productor_id = None  # ya no lo lleva el agricultor, si le había tocado a él
+    envio.productor_id = envio.productor_usuario_id = None  # si le vuelve a tocar, se le avisa otra vez
     envio.estado = "propuesto"
     envio.motivo_pendiente = None
     envio.fecha_propuesta = datetime.utcnow()
