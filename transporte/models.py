@@ -89,6 +89,9 @@ class Envio(Base):
     # Cuándo se le avisó que cada plazo está por vencer: una sola vez.
     aviso_confirmar_en = Column(DateTime, nullable=True)
     aviso_entregar_en = Column(DateTime, nullable=True)
+    # Cuándo se le dio la única prórroga, porque al vencer el plazo de entrega ya iba en camino: entregar_antes_de pasa a ser
+    # la hora nueva.
+    prorroga_en = Column(DateTime, nullable=True)
     # Si se canceló porque dejó vencer un plazo: cuál ("confirmacion" o "entrega", como en Pagos), y cuándo se le pidió a
     # Pagos la devolución por última vez y cuándo la tomó.
     plazo_vencido = Column(String, nullable=True)

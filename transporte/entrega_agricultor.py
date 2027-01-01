@@ -9,9 +9,10 @@ Los dos se cierran como los del repartidor: con el código del comprador y una f
 ubicación del agricultor es opcional: nunca se muestra en vivo, y la del momento de entregar solo la ve el admin.
 
 Los plazos de un pedido directo corren desde que nace su envío, segundos después de aprobarse el pago: si ese aviso llega
-tarde por una caída nuestra, el agricultor no pierde tiempo. Si vence uno, el pedido se cancela y se devuelve todo, en tres
-pasos que se pueden repetir sin efectos dobles: aquí se cancela el envío (vencer_plazos), Pagos devuelve el dinero
-(devolver_lo_vencido) y, con su aviso, Pedidos cancela el pedido.
+tarde por una caída nuestra, el agricultor no pierde tiempo. Al que ya va en camino cuando vence el de entregar se le dan 3
+horas más, una sola vez (dar_prorroga; decisión del usuario del 2026-12-31). Si vence uno, el pedido se cancela y se devuelve
+todo, en tres pasos que se pueden repetir sin efectos dobles: aquí se cancela el envío (vencer_plazos), Pagos devuelve el
+dinero (devolver_lo_vencido) y, con su aviso, Pedidos cancela el pedido.
 """
 import logging
 from datetime import date, datetime, timedelta
@@ -29,6 +30,7 @@ logger = logging.getLogger("transporte.entrega_agricultor")
 
 PLAZO_CONFIRMAR = timedelta(hours=12)  # para decir qué día lo entrega
 PLAZO_ENTREGAR = timedelta(hours=48)   # para entregarlo
+PRORROGA = timedelta(hours=3)          # una sola, si al vencer el de entregar ya va en camino
 AVISAR_ANTES = timedelta(hours=2)      # de que venza cada uno
 CONFIRMACION, ENTREGA = "confirmacion", "entrega"  # cómo se llama cada plazo, también en Pagos y en Pedidos
 ESPERA_A_PAGOS = 60                         # segundos: Pagos le pide cada devolución a Culqi antes de contestar
@@ -166,15 +168,44 @@ def avisar_que_se_cancelo(db, envio, plazo: str | None = None) -> None:
 
 # ---------------------------------------------------------------- los plazos
 
+def _vence_en_camino(ahora: datetime):
+    return (models.Envio.origen == models.ORIGEN_DIRECTO, models.Envio.estado == EN_CAMINO,
+            models.Envio.entregar_antes_de <= ahora, models.Envio.prorroga_en.is_(None))
+
+
+def dar_prorroga(db) -> int:
+    """A los que ya van en camino cuando se les cumplen las 48 h, PRORROGA más: se le avisa al agricultor y al comprador hasta
+    qué hora. Cuenta desde ahora y no desde que venció: si este trabajo estuvo parado, no se le da una hora que ya pasó.
+    Devuelve a cuántos se la dio."""
+    ahora = datetime.utcnow()
+    condiciones, cuantos = _vence_en_camino(ahora), 0
+    for envio_id in _ids(db, *condiciones):
+        envio = _tomar(db, envio_id, *condiciones)
+        if envio is None:
+            continue
+        envio.prorroga_en, envio.entregar_antes_de = ahora, ahora + PRORROGA
+        envio.aviso_entregar_en = ahora  # este aviso ya le dice hasta cuándo tiene
+        if envio.productor_usuario_id:
+            registrar_evento(db, "entrega_prorrogada", datos_del_aviso(envio))
+        registrar_evento(db, "entrega_demorada", {"pedido_id": str(envio.pedido_id),
+                                                  "entregar_antes_de": envio.entregar_antes_de.isoformat()})
+        db.commit()
+        cuantos += 1
+    return cuantos
+
+
 def _vencidos(ahora: datetime):
+    tuvo_su_tiempo = or_(models.Envio.estado == CONFIRMADO,
+                         and_(models.Envio.estado == EN_CAMINO, models.Envio.prorroga_en.isnot(None)))
     return (models.Envio.origen == models.ORIGEN_DIRECTO,
             or_(and_(models.Envio.estado == POR_CONFIRMAR, models.Envio.confirmar_antes_de <= ahora),
-                and_(models.Envio.estado.in_((CONFIRMADO, EN_CAMINO)), models.Envio.entregar_antes_de <= ahora)))
+                and_(tuvo_su_tiempo, models.Envio.entregar_antes_de <= ahora)))
 
 
 def vencer_plazos(db) -> int:
-    """Los que pasaron 12 h sin que dijera qué día, o 48 h sin entregarse (aunque ya haya salido): el envío se cancela y se le
-    avisa. Bloquea la misma fila que la entrega: o se entregó o venció, nunca las dos cosas. Devuelve cuántos vencieron."""
+    """Los que pasaron 12 h sin que dijera qué día, o 48 h sin entregarse (si ya iba en camino, también su prórroga): el envío
+    se cancela y se le avisa. Bloquea la misma fila que la entrega: o se entregó o venció, nunca las dos cosas. Devuelve
+    cuántos vencieron."""
     condiciones, cuantos = _vencidos(datetime.utcnow()), 0
     for envio_id in _ids(db, *condiciones):
         envio = _tomar(db, envio_id, *condiciones)
@@ -250,4 +281,4 @@ def _pedir_la_devolucion(pedido_id, plazo: str) -> bool:
 
 
 # Primero los que no dependen de otro servicio: que uno no conteste no atrasa los plazos ni sus avisos.
-PASOS = (vencer_plazos, avisar_por_vencer, devolver_lo_vencido, avisar_pedidos_nuevos)
+PASOS = (dar_prorroga, vencer_plazos, avisar_por_vencer, devolver_lo_vencido, avisar_pedidos_nuevos)

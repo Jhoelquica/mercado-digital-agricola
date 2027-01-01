@@ -414,7 +414,16 @@ dice_el_dia(agricultor, envio_dos, HOY)
 sale(envio_dos)
 le_faltan(dos, "entregar_antes_de", horas=-1)
 tres_pasadas()
-ok("no entregó el segundo, aunque ya había salido: sus entregas quedan en pausa",
+r = envio_de(vecino, dos)
+quedan = datetime.fromisoformat(r["entregar_antes_de"]) - datetime.utcnow()
+ok("el segundo ya iba en camino a las 48 horas: no se cancela, tiene 3 horas más",
+   r["estado"] == "en_camino" and timedelta(hours=2, minutes=58) < quedan <= timedelta(hours=3), (r, quedan))
+r = [(tipo, m.get("usuario_id"), m["pedido_id"]) for tipo in ("entrega_prorrogada", "entrega_demorada") for m in esperar_avisos("envios", tipo)]
+ok("se les avisa una vez al agricultor y una al comprador, con tres réplicas a la vez",
+   r == [("entrega_prorrogada", agricultor.id, dos), ("entrega_demorada", None, dos)], r)
+le_faltan(dos, "entregar_antes_de", horas=-1)
+tres_pasadas()
+ok("tampoco lo entregó en esas 3 horas: se cancela, y con dos sus entregas quedan en pausa",
    esperar(lambda: agricultor("GET", f"{PEDIDOS}/entregas/perfil/estado")[1]["pausada"]), envio_de(vecino, dos))
 tres_pasadas()
 devolver_por_plazo(dos, "entrega")

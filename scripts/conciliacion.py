@@ -21,9 +21,9 @@ Cruza las bases de Pagos, Pedidos, Transporte y Productos (cada servicio tiene l
      productos ya volvieron al catálogo y no sale, así que hay que devolver el dinero. Se ve en Pedidos (cancelado con
      fecha y sin motivo) o en Pagos (el pago tiene cancelado_en). No espera a ningún evento: nada lo arregla solo. Un
      pedido así no cuenta además en las reglas 1 ni 5 (no hay que confirmarlo ni crearle un envío);
- 12. pedidos directos a los que se les venció un plazo (12 h para confirmar, 48 h para entregar) hace más de
-     MINUTOS_EN_PROCESO minutos y siguen en curso o sin devolver: el trabajo de plazos de Transporte no corre, o Pagos no
-     toma la devolución;
+ 12. pedidos directos a los que se les venció un plazo (12 h para confirmar; 48 h para entregar, más 3 si ya iba en camino)
+     hace más de MINUTOS_EN_PROCESO minutos y siguen en curso o sin devolver: el trabajo de plazos de Transporte no corre, o
+     Pagos no toma la devolución;
  13. envíos al almacén en camino que declaran una cantidad distinta de la que lleva su recojo: el agricultor bajó lo que
      manda y uno de los dos no se enteró (envio_almacen_bajado no llegó), o justo ya lo habían recogido con la de antes.
 

@@ -477,11 +477,11 @@ def test_entregar_y_cancelar_a_la_vez_solo_gana_uno(red, bandeja):
 PASADO = timedelta(seconds=-1)
 
 
-def _con_plazos(red, estado="por_confirmar", confirmar=timedelta(hours=12), entregar=timedelta(hours=48)) -> str:
-    """Un pedido directo en ese estado al que le falta ese tiempo para cada plazo."""
+def _con_plazos(red, estado="por_confirmar", confirmar=timedelta(hours=12), entregar=timedelta(hours=48), con_prorroga=False) -> str:
+    """Un pedido directo en ese estado al que le falta ese tiempo para cada plazo. con_prorroga: ya tuvo la suya."""
     pedido_id, ahora = _pagar(red), datetime.utcnow()
     _cambiar(pedido_id, estado=estado, confirmar_antes_de=ahora + confirmar, entregar_antes_de=ahora + entregar,
-             dia_entrega=None if estado == "por_confirmar" else _hoy())
+             dia_entrega=None if estado == "por_confirmar" else _hoy(), **({"prorroga_en": ahora} if con_prorroga else {}))
     return pedido_id
 
 
@@ -504,7 +504,7 @@ def _mas_lento(monkeypatch, modulo, nombre, segundos=0.05):
 @pytest.mark.parametrize("estado, vence, plazo", [
     ("por_confirmar", {"confirmar": PASADO}, "confirmacion"),
     ("confirmado", {"confirmar": PASADO, "entregar": PASADO}, "entrega"),
-    ("en_camino", {"confirmar": PASADO, "entregar": PASADO}, "entrega"),
+    ("en_camino", {"confirmar": PASADO, "entregar": PASADO, "con_prorroga": True}, "entrega"),
 ])
 def test_el_plazo_que_vence_cancela_avisa_y_devuelve_una_sola_vez(red, bandeja, estado, vence, plazo):
     vencido = _con_plazos(red, estado, **vence)
@@ -545,6 +545,62 @@ def test_tres_replicas_a_la_vez_no_cancelan_ni_avisan_ni_devuelven_dos_veces(red
         assert (_envio(pedido_id).estado, len(_avisos(bandeja, pedido_id, "entrega_por_vencer"))) == ("por_confirmar", 1)
 
 
+def test_si_a_las_48_horas_ya_va_en_camino_tiene_3_horas_mas_una_sola_vez(red, bandeja):
+    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO)
+    assert _con_db(entrega_agricultor.vencer_plazos) == 0  # aunque falle el paso que da la prórroga, no se cancela sin ella
+    for _ in range(3):
+        trabajos.una_pasada()
+    envio = _envio(pedido_id)
+    assert (envio.estado, envio.plazo_vencido, _devoluciones(red, pedido_id)) == ("en_camino", None, [])
+    # Desde ahora, no desde que venció: si el trabajo estuvo parado, no se le da una hora que ya pasó.
+    assert abs(envio.entregar_antes_de - datetime.utcnow() - timedelta(hours=3)) < timedelta(seconds=30)
+    [al_agricultor] = _avisos(bandeja, pedido_id, "entrega_prorrogada")
+    [al_comprador] = _avisos(bandeja, pedido_id, "entrega_demorada")
+    hasta = envio.entregar_antes_de.isoformat()
+    assert (al_agricultor["usuario_id"], al_agricultor["entregar_antes_de"]) == (red.cuenta, hasta)
+    assert {k: v for k, v in al_comprador.items() if k not in ("evento", "evento_id")} == {"pedido_id": pedido_id, "entregar_antes_de": hasta}
+
+    _cambiar(pedido_id, entregar_antes_de=datetime.utcnow() + timedelta(hours=1))
+    trabajos.una_pasada()
+    assert _avisos(bandeja, pedido_id, "entrega_por_vencer") == []  # ya sabe hasta qué hora tiene
+    _cambiar(pedido_id, entregar_antes_de=datetime.utcnow() + PASADO)
+    for _ in range(2):
+        trabajos.una_pasada()
+    assert (_envio(pedido_id).estado, _envio(pedido_id).plazo_vencido) == ("cancelado", "entrega")
+    assert _devoluciones(red, pedido_id) == [{"plazo": "entrega"}]
+    assert [len(_avisos(bandeja, pedido_id, tipo)) for tipo in ("entrega_prorrogada", "entrega_demorada", "entrega_cancelada")] == [1, 1, 1]
+
+
+def test_en_la_prorroga_lo_entrega_como_siempre(red, bandeja):
+    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO)
+    trabajos.una_pasada()
+    _como("productor")
+    assert [e["pedido_id"] for e in client.get("/envios/por-entregar").json()] == [pedido_id]
+    assert _entregar(pedido_id).status_code == 200
+    _cambiar(pedido_id, entregar_antes_de=datetime.utcnow() + PASADO)
+    trabajos.una_pasada()
+    assert (_envio(pedido_id).estado, _devoluciones(red, pedido_id)) == ("entregado", [])
+    assert _avisos(bandeja, pedido_id, "entrega_cancelada") == []
+
+
+def test_la_prorroga_la_ve_el_comprador_aunque_no_se_sepa_la_cuenta_del_agricultor(red, bandeja):
+    red.pedidos_caido = True
+    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO)
+    trabajos.una_pasada()
+    assert _envio(pedido_id).estado == "en_camino" and len(_avisos(bandeja, pedido_id, "entrega_demorada")) == 1
+    assert _avisos(bandeja, pedido_id, "entrega_prorrogada") == []
+
+
+def test_tres_replicas_a_la_vez_dan_una_sola_prorroga(red, bandeja, monkeypatch):
+    pedidos = [_con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO) for _ in range(5)]
+    _mas_lento(monkeypatch, entrega_agricultor, "registrar_evento")
+    for _ in range(2):
+        _a_la_vez(*[trabajos.una_pasada] * 3)
+    for pedido_id in pedidos:
+        assert _envio(pedido_id).estado == "en_camino"
+        assert [len(_avisos(bandeja, pedido_id, tipo)) for tipo in ("entrega_prorrogada", "entrega_demorada", "entrega_cancelada")] == [1, 1, 0]
+
+
 @pytest.mark.parametrize("contesta", [None, 500, 409])
 def test_si_pagos_no_devuelve_se_reintenta_sin_cancelar_ni_avisar_otra_vez(red, bandeja, contesta):
     pedidos, red.pagos = [_con_plazos(red, confirmar=PASADO) for _ in range(2)], contesta
@@ -567,7 +623,7 @@ def test_si_pagos_no_devuelve_se_reintenta_sin_cancelar_ni_avisar_otra_vez(red, 
 
 @pytest.mark.parametrize("primero", ["el agricultor", "el plazo"])
 def test_entregar_y_vencer_a_la_vez_solo_gana_uno(red, bandeja, monkeypatch, primero):
-    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO)
+    pedido_id = _con_plazos(red, "en_camino", confirmar=PASADO, entregar=PASADO, con_prorroga=True)
     _como("productor")
     # El que gana tiene la fila tomada cuando llega el otro.
     _mas_lento(monkeypatch, *((main, "subir_foto_entrega") if primero == "el agricultor" else (entrega_agricultor, "registrar_evento")), 0.4)
